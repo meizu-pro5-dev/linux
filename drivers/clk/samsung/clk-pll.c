@@ -840,8 +840,9 @@ static unsigned long samsung_pll46xx_recalc_rate(struct clk_hw *hw,
 				unsigned long parent_rate)
 {
 	struct samsung_clk_pll *pll = to_clk_pll(hw);
-	u32 mdiv, pdiv, sdiv, kdiv, pll_con0, pll_con1, shift;
+	u32 mdiv, pdiv, sdiv, pll_con0, pll_con1, shift;
 	u64 fvco = parent_rate;
+	s32 kdiv;
 
 	pll_con0 = readl_relaxed(pll->con_reg);
 	pll_con1 = readl_relaxed(pll->con_reg + 4);
@@ -850,8 +851,13 @@ static unsigned long samsung_pll46xx_recalc_rate(struct clk_hw *hw,
 				PLL1460X_MDIV_MASK : PLL46XX_MDIV_MASK);
 	pdiv = (pll_con0 >> PLL46XX_PDIV_SHIFT) & PLL46XX_PDIV_MASK;
 	sdiv = (pll_con0 >> PLL46XX_SDIV_SHIFT) & PLL46XX_SDIV_MASK;
-	kdiv = pll->type == pll_4650c ? pll_con1 & PLL4650C_KDIV_MASK :
-					pll_con1 & PLL46XX_KDIV_MASK;
+	if (pll->type == pll_4650c)
+		kdiv = pll_con1 & PLL4650C_KDIV_MASK;
+	else if (pll->type == pll_1460x)
+		/* the 1460X K divider is 16-bit two's complement */
+		kdiv = (s16)(pll_con1 & PLL46XX_KDIV_MASK);
+	else
+		kdiv = pll_con1 & PLL46XX_KDIV_MASK;
 
 	shift = ((pll->type == pll_4600) || (pll->type == pll_1460x) ||
 		 (pll->type == pll_1460x_signed)) ? 16 : 10;
