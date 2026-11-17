@@ -1166,8 +1166,9 @@ static void brcmf_core_bus_reset(struct work_struct *work)
 {
 	struct brcmf_pub *drvr = container_of(work, struct brcmf_pub,
 					      bus_reset);
+	struct brcmf_bus *bus_if = drvr->bus_if;
 
-	brcmf_bus_reset(drvr->bus_if);
+	brcmf_bus_reset(bus_if);
 }
 
 static ssize_t bus_reset_write(struct file *file, const char __user *user_buf,
@@ -1269,8 +1270,11 @@ static int brcmf_bus_started(struct brcmf_pub *drvr, struct cfg80211_ops *ops)
 
 	/* populate debugfs */
 	brcmf_debugfs_add_entry(drvr, "revinfo", brcmf_revinfo_read);
-	debugfs_create_file("reset", 0600, brcmf_debugfs_get_devdir(drvr), drvr,
-			    &bus_reset_fops);
+	debugfs_create_file("reset", 0600,
+			    IS_ERR_OR_NULL(brcmf_debugfs_get_devdir(drvr)) ?
+			    drvr->wiphy->debugfsdir :
+			    brcmf_debugfs_get_devdir(drvr),
+			    drvr, &bus_reset_fops);
 	brcmf_feat_debugfs_create(drvr);
 	brcmf_proto_debugfs_create(drvr);
 	brcmf_bus_debugfs_create(bus_if);

@@ -1552,20 +1552,37 @@ static int brcmf_pcie_reset(struct device *dev)
 	struct brcmf_fw_request *fwreq;
 	int err;
 
+	brcmf_pcie_fwcon_timer(devinfo, false);
+	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	brcmf_pcie_intr_disable(devinfo);
 
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	brcmf_detach(dev);
+	brcmf_free(dev);
 
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	brcmf_pcie_reset_device(devinfo);
 
+	kfree(bus_if->msgbuf->flowrings);
+	bus_if->msgbuf->flowrings = NULL;
+	release_firmware(devinfo->clm_fw);
+	devinfo->clm_fw = NULL;
+	release_firmware(devinfo->txcap_fw);
+	devinfo->txcap_fw = NULL;
+
+	err = brcmf_alloc(dev, devinfo->settings);
+	if (err) {
+		dev_err(dev, "Failed to allocate brcmf instance on reset\n");
+		return err;
+	}
+
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
 		dev_err(dev, "Failed to prepare FW request\n");
+		brcmf_free(dev);
 		return -ENOMEM;
 	}
 
@@ -1573,6 +1590,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
+		brcmf_free(dev);
 	}
 
 	return err;

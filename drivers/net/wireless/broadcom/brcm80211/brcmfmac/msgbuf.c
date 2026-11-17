@@ -72,6 +72,8 @@
 #define BRCMF_MSGBUF_UPDATE_RX_PTR_THRS		48
 
 #define BRCMF_MAX_TXSTATUS_WAIT_RETRIES		10
+#define BRCMF_MSGBUF_MAX_OUTSTANDING_TX		128
+#define BRCMF_MSGBUF_MAX_IOCTL_TIMEOUTS		3
 
 struct msgbuf_common_hdr {
 	u8				msgtype;
@@ -260,6 +262,8 @@ struct brcmf_msgbuf {
 	u32 reqid;
 	wait_queue_head_t ioctl_resp_wait;
 	bool ctl_completed;
+	u8 ioctl_timeouts;
+	bool fw_crashed;
 
 	struct brcmf_msgbuf_pktids *tx_pktids;
 	struct brcmf_msgbuf_pktids *rx_pktids;
@@ -428,6 +432,14 @@ static void brcmf_msgbuf_release_pktids(struct brcmf_msgbuf *msgbuf)
 }
 
 
+static void brcmf_msgbuf_schedule_fw_reset(struct brcmf_msgbuf *msgbuf)
+{
+	if (READ_ONCE(msgbuf->fw_crashed))
+		return;
+	WRITE_ONCE(msgbuf->fw_crashed, true);
+	brcmf_fw_crashed(msgbuf->drvr->bus_if->dev);
+}
+
 static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 				 uint cmd, void *buf, uint len)
 {
@@ -444,6 +456,7 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 	if (!ret_ptr) {
 		bphy_err(drvr, "Failed to reserve space in commonring\n");
 		brcmf_commonring_unlock(commonring);
+		brcmf_msgbuf_schedule_fw_reset(msgbuf);
 		return -ENOMEM;
 	}
 
@@ -499,6 +512,8 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 
 	brcmf_dbg(MSGBUF, "ifidx=%d, cmd=%d, len=%d\n", ifidx, cmd, len);
 	*fwerr = 0;
+	if (READ_ONCE(msgbuf->fw_crashed))
+		return -EIO;
 	msgbuf->ctl_completed = false;
 	err = brcmf_msgbuf_tx_ioctl(drvr, ifidx, cmd, buf, len);
 	if (err)
@@ -507,8 +522,11 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
 	if (!timeout) {
 		bphy_err(drvr, "Timeout on response for query command\n");
+		if (++msgbuf->ioctl_timeouts >= BRCMF_MSGBUF_MAX_IOCTL_TIMEOUTS)
+			brcmf_msgbuf_schedule_fw_reset(msgbuf);
 		return -EIO;
 	}
+	msgbuf->ioctl_timeouts = 0;
 
 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
 				     msgbuf->rx_pktids,
@@ -715,7 +733,9 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 	brcmf_commonring_lock(commonring);
 
 	count = BRCMF_MSGBUF_TX_FLUSH_CNT2 - BRCMF_MSGBUF_TX_FLUSH_CNT1;
-	while (brcmf_flowring_qlen(flow, flowid)) {
+	while (brcmf_flowring_qlen(flow, flowid) &&
+	       atomic_read(&commonring->outstanding_tx) <
+	       BRCMF_MSGBUF_MAX_OUTSTANDING_TX) {
 		skb = brcmf_flowring_dequeue(flow, flowid);
 		if (skb == NULL) {
 			bphy_err(drvr, "No SKB, but qlen %d\n",
