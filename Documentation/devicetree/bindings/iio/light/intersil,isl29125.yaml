@@ -25,6 +25,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Panel-specific illuminance calibration coefficient.
 
+  meizu,white-lux-coef:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Optional illuminance calibration coefficient for white glass panels.
+
 required:
   - compatible
   - reg

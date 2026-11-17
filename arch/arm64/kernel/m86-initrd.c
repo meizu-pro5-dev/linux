@@ -119,6 +119,26 @@ static void __init m86_import_firmware_memory(void *builtin, const void *firmwar
 		  M86_HIGH_DRAM_START, high_end, high_size, high_size >> 20);
 }
 
+static void __init m86_import_firmware_bootinfo(void *builtin,
+						const void *firmware)
+{
+	int fw_node, bi_node, len;
+	const fdt32_t *fw_ver;
+
+	fw_node = fdt_path_offset(firmware, "/bootinfo");
+	bi_node = fdt_path_offset(builtin, "/bootinfo");
+	if (fw_node < 0 || bi_node < 0)
+		return;
+
+	fw_ver = fdt_getprop(firmware, fw_node, "board_version", &len);
+	if (fw_ver && len == sizeof(fdt32_t)) {
+		if (!fdt_setprop_inplace(builtin, bi_node, "board_version",
+					 fw_ver, sizeof(fdt32_t)))
+			pr_notice("firmware bootinfo: board_version=%u\n",
+				  fdt32_to_cpu(*fw_ver));
+	}
+}
+
 static bool __init m86_dram_range(u64 start, u64 size)
 {
 	return size && start >= M86_DRAM_START && start < M86_DRAM_END &&
@@ -292,6 +312,7 @@ int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 	pr_notice("firmware initrd=[%#llx,%#llx) expected_size=%#llx\n",
 		  start, end, expected_size);
 	m86_import_firmware_memory(builtin, firmware);
+	m86_import_firmware_bootinfo(builtin, firmware);
 	early_memunmap((void *)firmware, total);
 	firmware = NULL;
 	reason = "initrd range/length outside build contract";

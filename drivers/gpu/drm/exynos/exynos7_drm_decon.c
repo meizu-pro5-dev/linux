@@ -27,6 +27,7 @@
 #include <video/of_display_timing.h>
 #include <video/of_videomode.h>
 
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_vblank.h>
@@ -87,6 +88,8 @@ struct decon_context {
 	/* Start of the frame in flight (0 if none), under te_lock. */
 	ktime_t				xfer_start;
 	bool				xfer_retried;
+	bool				dpu_enabled;
+	bool				crc_enabled;
 
 	struct drm_encoder *encoder;
 	struct device			*bus_dev;
@@ -226,6 +229,98 @@ static u32 decon_calc_clkdiv(struct decon_context *ctx,
 	return (clkdiv < 0x100) ? clkdiv : 0xff;
 }
 
+static u16 decon_lut_channel(const struct drm_color_lut *entry, unsigned int ch)
+{
+	switch (ch) {
+	case 0:
+		return entry->red;
+	case 1:
+		return entry->green;
+	default:
+		return entry->blue;
+	}
+}
+
+static void decon_apply_dpu_gamma(struct decon_context *ctx,
+				  struct drm_crtc_state *crtc_state)
+{
+	const struct drm_color_lut *lut;
+	unsigned int c, k;
+	u32 ctrl, w, h;
+
+	if (!pm_runtime_active(ctx->dev))
+		return;
+
+	if (!crtc_state || !crtc_state->gamma_lut) {
+		if (ctx->dpu_enabled) {
+			ctrl = readl(ctx->regs + ENHANCER_MIC_CTRL);
+			ctrl |= ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE;
+			writel(ctrl, ctx->regs + ENHANCER_MIC_CTRL);
+			(void)readl(ctx->regs + ENHANCER_MIC_CTRL);
+
+			writel(1, ctx->regs + DECON_DPU_BASE + DPU_MASK_CTRL);
+			writel(0, ctx->regs + DECON_DPU_BASE + DPUCON);
+			writel(0, ctx->regs + DECON_DPU_BASE + DPU_MASK_CTRL);
+
+			ctrl &= ~ENHANCER_MIC_CTRL_DPU_ON_F;
+			writel(ctrl, ctx->regs + ENHANCER_MIC_CTRL);
+			ctx->dpu_enabled = false;
+		}
+		return;
+	}
+
+	if (drm_color_lut_size(crtc_state->gamma_lut) != DPU_GAMMA_LUT_SIZE)
+		return;
+
+	w = crtc_state->adjusted_mode.hdisplay;
+	h = crtc_state->adjusted_mode.vdisplay;
+	if (!w || !h)
+		return;
+
+	lut = crtc_state->gamma_lut->data;
+
+	ctrl = readl(ctx->regs + ENHANCER_MIC_CTRL);
+	ctrl |= ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE;
+	writel(ctrl, ctx->regs + ENHANCER_MIC_CTRL);
+	/* Flush the APB gate write before accessing DECON_DPU_BASE (+0x4000). */
+	(void)readl(ctx->regs + ENHANCER_MIC_CTRL);
+
+	writel((w / 2) * h, ctx->regs + DPU_PIXEL_COUNT_SE);
+	writel((((w / 2) - 1) << 16) | (h - 1), ctx->regs + DPU_IMG_SIZE_SE);
+	writel(4000, ctx->regs + DPU_VTIME1_SE);
+	writel(0, ctx->regs + DPU_VTIME0_SE);
+	writel(0, ctx->regs + DPU_HTIME1_SE);
+	writel(0, ctx->regs + DPU_HTIME0_SE);
+	writel(0x2, ctx->regs + DPU_BIT_ORDER_SE);
+
+	writel(1, ctx->regs + DECON_DPU_BASE + DPU_MASK_CTRL);
+	writel((h << 16) | w, ctx->regs + DECON_DPU_BASE + DPUIMG_SIZESET);
+
+	for (c = 0; c < 3; c++) {
+		for (k = 0; k < 33; k++) {
+			u32 even = DIV_ROUND_CLOSEST(
+				(u32)decon_lut_channel(&lut[2 * k], c) * 256,
+				65535);
+			u32 odd = (2 * k + 1 < DPU_GAMMA_LUT_SIZE) ?
+				DIV_ROUND_CLOSEST(
+					(u32)decon_lut_channel(&lut[2 * k + 1], c) * 256,
+					65535) : 0;
+
+			writel(DPU_GAMMA_LUT_X(odd) | DPU_GAMMA_LUT_Y(even),
+			       ctx->regs + DECON_DPU_BASE +
+			       DPUGAMMALUT_X_Y_BASE +
+			       c * DPU_GAMMA_CH_STRIDE + k * 4);
+		}
+	}
+
+	writel(DPU_GAMMA_ON_MASK, ctx->regs + DECON_DPU_BASE + DPUCON);
+	writel(0, ctx->regs + DECON_DPU_BASE + DPU_MASK_CTRL);
+
+	ctrl |= ENHANCER_MIC_CTRL_DPU_ON_F;
+	writel(ctrl, ctx->regs + ENHANCER_MIC_CTRL);
+	ctx->dpu_enabled = true;
+}
+
 static void decon_commit(struct exynos_drm_crtc *crtc)
 {
 	struct decon_context *ctx = crtc->ctx;
@@ -287,6 +382,8 @@ static void decon_commit(struct exynos_drm_crtc *crtc)
 		writel(readl(ctx->regs + ENHANCER_MIC_CTRL) |
 		       ENHANCER_MIC_CTRL_MIC_ON_F, ctx->regs + ENHANCER_MIC_CTRL);
 	}
+
+	decon_apply_dpu_gamma(ctx, crtc->base.state);
 
 	/*
 	 * fields of register with prefix '_F' would be updated
@@ -766,6 +863,9 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 	for (i = 0; i < WINDOWS_NR; i++)
 		decon_shadow_protect_win(ctx, i, false);
 
+	if (crtc->base.state && crtc->base.state->color_mgmt_changed)
+		decon_apply_dpu_gamma(ctx, crtc->base.state);
+
 	writel(readl(ctx->regs + DECON_UPDATE) |
 	       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
 
@@ -870,8 +970,13 @@ static void decon_i80_init(struct decon_context *ctx)
 	val |= VIDOUTCON0_I80IF | VIDOUTCON0_DISP_IF_0_ON;
 	writel(val, ctx->regs + VIDOUTCON0);
 
-	writel(readl(ctx->regs + CRCCTRL) & ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
-	       CRCCTRL_CRCSTART_F), ctx->regs + CRCCTRL);
+	ctx->dpu_enabled = false;
+	val = readl(ctx->regs + CRCCTRL);
+	if (ctx->crc_enabled)
+		val |= CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F;
+	else
+		val &= ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F);
+	writel(val, ctx->regs + CRCCTRL);
 
 	val = readl(ctx->regs + VIDCON1(0));
 	val &= ~(VIDCON1_VCLK_MASK | VIDCON1_RGB_ORDER_O_MASK);
@@ -986,15 +1091,80 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
 		icc_set_bw(ctx->icc, 0, 0);
 }
 
+static int decon_atomic_check(struct exynos_drm_crtc *crtc,
+			      struct drm_crtc_state *state)
+{
+	if (state->gamma_lut &&
+	    drm_color_lut_size(state->gamma_lut) != DPU_GAMMA_LUT_SIZE)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int decon_verify_crc_source(struct exynos_drm_crtc *crtc,
+				   const char *source_name,
+				   size_t *values_cnt)
+{
+	if (!values_cnt)
+		return -EINVAL;
+
+	*values_cnt = 2;
+	if (!source_name || !strcmp(source_name, "auto") ||
+	    !strcmp(source_name, "enhancer"))
+		return 0;
+
+	return -EINVAL;
+}
+
+static int decon_set_crc_source(struct exynos_drm_crtc *crtc,
+				const char *source_name)
+{
+	struct decon_context *ctx = crtc->ctx;
+	bool enable;
+	u32 val;
+
+	if (!source_name)
+		enable = false;
+	else if (!strcmp(source_name, "auto") ||
+		 !strcmp(source_name, "enhancer"))
+		enable = true;
+	else
+		return -EINVAL;
+
+	WRITE_ONCE(ctx->crc_enabled, enable);
+
+	if (pm_runtime_active(ctx->dev)) {
+		val = readl(ctx->regs + CRCCTRL);
+		if (enable)
+			val |= CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
+			       CRCCTRL_CRCSTART_F;
+		else
+			val &= ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
+				 CRCCTRL_CRCSTART_F);
+		writel(val, ctx->regs + CRCCTRL);
+		writel(readl(ctx->regs + DECON_UPDATE) |
+		       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
+		if (enable && ctx->i80_if) {
+			atomic_set(&ctx->frame_pending, 1);
+			decon_enable_te_irq(ctx);
+		}
+	}
+
+	return 0;
+}
+
 static const struct exynos_drm_crtc_ops decon_crtc_ops = {
 	.atomic_enable = decon_atomic_enable,
 	.atomic_disable = decon_atomic_disable,
 	.enable_vblank = decon_enable_vblank,
 	.disable_vblank = decon_disable_vblank,
+	.atomic_check = decon_atomic_check,
 	.atomic_begin = decon_atomic_begin,
 	.update_plane = decon_update_plane,
 	.disable_plane = decon_disable_plane,
 	.atomic_flush = decon_atomic_flush,
+	.set_crc_source = decon_set_crc_source,
+	.verify_crc_source = decon_verify_crc_source,
 };
 
 
@@ -1014,6 +1184,15 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 		ctx->xfer_retried = false;
 	}
 	spin_unlock(&ctx->te_lock);
+
+	if ((val & clear_bit) && READ_ONCE(ctx->crc_enabled) && ctx->drm_dev) {
+		u32 crcs[2] = {
+			readl(ctx->regs + CRCRDATA_E),
+			readl(ctx->regs + CRCRDATA_V),
+		};
+
+		drm_crtc_add_crc_entry(&ctx->crtc->base, false, 0, crcs);
+	}
 
 	/* check the crtc is detached already from encoder */
 	if (!ctx->drm_dev)
@@ -1102,6 +1281,10 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 		decon_ctx_remove(ctx);
 		return PTR_ERR(ctx->crtc);
 	}
+
+	drm_mode_crtc_set_gamma_size(&ctx->crtc->base, DPU_GAMMA_LUT_SIZE);
+	drm_crtc_enable_color_mgmt(&ctx->crtc->base, 0, false,
+				   DPU_GAMMA_LUT_SIZE);
 
 	if (ctx->encoder)
 		exynos_dpi_bind(drm_dev, ctx->encoder);

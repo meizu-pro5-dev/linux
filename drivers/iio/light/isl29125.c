@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/delay.h>
+#include <linux/m86-panel-info.h>
 #include <linux/pm.h>
 #include <linux/mod_devicetable.h>
 #include <linux/regulator/consumer.h>
@@ -55,6 +56,7 @@ struct isl29125_data {
 	struct i2c_client *client;
 	u8 conf1;
 	u32 lux_coef;
+	u32 white_lux_coef;
 	/* Ensure timestamp is naturally aligned */
 	struct {
 		u16 chans[3];
@@ -133,6 +135,13 @@ fail:
 	return ret;
 }
 
+static u32 isl29125_effective_lux_coef(const struct isl29125_data *data)
+{
+	if (data->white_lux_coef && m86_panel_is_white_glass() == 1)
+		return data->white_lux_coef;
+	return data->lux_coef;
+}
+
 static int isl29125_read_raw(struct iio_dev *indio_dev,
 			   struct iio_chan_spec const *chan,
 			   int *val, int *val2, long mask)
@@ -154,9 +163,10 @@ static int isl29125_read_raw(struct iio_dev *indio_dev,
 		if (ret < 0)
 			return ret;
 		if (mask == IIO_CHAN_INFO_PROCESSED) {
+			u32 base_coef = isl29125_effective_lux_coef(data);
 			u32 coef = (data->conf1 & ISL29125_MODE_RANGE) ?
-				data->lux_coef :
-				((u64)data->lux_coef * 615) / 16399;
+				base_coef :
+				((u64)base_coef * 615) / 16399;
 			*val = ((u64)ret * coef) / 2560;
 		} else {
 			*val = ret;
@@ -164,9 +174,10 @@ static int isl29125_read_raw(struct iio_dev *indio_dev,
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		if (chan->type == IIO_LIGHT) {
+			u32 base_coef = isl29125_effective_lux_coef(data);
 			u32 coef = (data->conf1 & ISL29125_MODE_RANGE) ?
-				data->lux_coef :
-				((u64)data->lux_coef * 615) / 16399;
+				base_coef :
+				((u64)base_coef * 615) / 16399;
 			*val = coef / 2560;
 			*val2 = ((u64)(coef % 2560) * 1000000) / 2560;
 			return IIO_VAL_INT_PLUS_MICRO;
@@ -293,6 +304,8 @@ static int isl29125_probe(struct i2c_client *client)
 
 	if (device_property_read_u32(&client->dev, "meizu,lux-coef", &data->lux_coef))
 		data->lux_coef = 16399; /* PRO 5 default (BLACK_HIGH_LUX_COEF) */
+	device_property_read_u32(&client->dev, "meizu,white-lux-coef",
+				 &data->white_lux_coef);
 
 	ret = devm_regulator_get_enable_optional(&client->dev, "vdd");
 	if (ret && ret != -ENODEV)

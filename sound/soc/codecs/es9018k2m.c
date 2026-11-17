@@ -94,7 +94,23 @@ struct es9018k2m_priv {
 	unsigned int sysclk;
 	bool master;
 	bool is_v_version;
+	u32 board_version;
+	bool invert_mute_sel;
 };
+
+#define ES9018K2M_MUTE_VER2	5
+
+static void es9018k2m_set_mute(struct es9018k2m_priv *priv, bool muted)
+{
+	gpiod_set_value_cansleep(priv->mute_gpio,
+				 priv->invert_mute_sel ? !muted : muted);
+}
+
+static void es9018k2m_set_outsel(struct es9018k2m_priv *priv, bool hifi)
+{
+	gpiod_set_value_cansleep(priv->out_select_gpio,
+				 priv->invert_mute_sel ? !hifi : hifi);
+}
 
 static bool es9018k2m_readable(struct device *dev, unsigned int reg)
 {
@@ -293,7 +309,7 @@ static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 		regcache_cache_only(priv->regmap, false);
 
 		/* Mute analog switch and assert VCCA (low_gain_gpio=1) with bank settle delay */
-		gpiod_set_value_cansleep(priv->mute_gpio, 1);
+		es9018k2m_set_mute(priv, true);
 		usleep_range(1000, 1500);
 		gpiod_set_value_cansleep(priv->low_gain_gpio, 1);
 		usleep_range(1000, 1500);
@@ -333,7 +349,7 @@ static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 			goto err_power_on;
 
 		usleep_range(5000, 6000);
-		gpiod_set_value_cansleep(priv->mute_gpio, 0);
+		es9018k2m_set_mute(priv, false);
 		usleep_range(1000, 1500);
 		return 0;
 
@@ -354,7 +370,7 @@ err_power_on:
 		return ret;
 	} else {
 		/* Pop-free power-off sequence */
-		gpiod_set_value_cansleep(priv->mute_gpio, 1);
+		es9018k2m_set_mute(priv, true);
 		usleep_range(1000, 1500);
 		regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET, 0x03, 0x03);
 		regmap_update_bits(priv->regmap, ES9018K2M_SOFT_START, 0x80, 0x00);
@@ -362,7 +378,7 @@ err_power_on:
 
 		/* Return analog headphone switch to WM8998 before cutting OPA1612 rails */
 		priv->out_select = false;
-		gpiod_set_value_cansleep(priv->out_select_gpio, 0);
+		es9018k2m_set_outsel(priv, false);
 		usleep_range(5000, 6000);
 
 		gpiod_set_value_cansleep(priv->reset_gpio, 0);
@@ -373,7 +389,7 @@ err_power_on:
 		usleep_range(1000, 1500);
 		gpiod_set_value_cansleep(priv->open_gpio, 0);
 		gpiod_set_value_cansleep(priv->dvdd18_gpio, 0);
-		gpiod_set_value_cansleep(priv->mute_gpio, 0);
+		es9018k2m_set_mute(priv, false);
 		usleep_range(1000, 1500);
 
 		priv->power_state = false;
@@ -388,12 +404,12 @@ static void es9018k2m_select_output_locked(struct es9018k2m_priv *priv, bool hif
 	if (hifi == priv->out_select)
 		return;
 
-	gpiod_set_value_cansleep(priv->mute_gpio, 1);
+	es9018k2m_set_mute(priv, true);
 	usleep_range(5000, 6000);
 	priv->out_select = hifi;
-	gpiod_set_value_cansleep(priv->out_select_gpio, hifi ? 1 : 0);
+	es9018k2m_set_outsel(priv, hifi);
 	usleep_range(5000, 6000);
-	gpiod_set_value_cansleep(priv->mute_gpio, 0);
+	es9018k2m_set_mute(priv, false);
 }
 
 static const DECLARE_TLV_DB_SCALE(es9018k2m_vol_tlv, -12750, 50, 1);
@@ -488,7 +504,7 @@ static int es9018k2m_gain_put(struct snd_kcontrol *kcontrol,
 	if (val != priv->gain) {
 		priv->gain = val;
 		if (priv->power_state) {
-			gpiod_set_value_cansleep(priv->mute_gpio, 1);
+			es9018k2m_set_mute(priv, true);
 			usleep_range(1000, 1500);
 			regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET,
 					   0x03, 0x03);
@@ -501,7 +517,7 @@ static int es9018k2m_gain_put(struct snd_kcontrol *kcontrol,
 			usleep_range(5000, 6000);
 			regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET,
 					   0x03, 0x00);
-			gpiod_set_value_cansleep(priv->mute_gpio, 0);
+			es9018k2m_set_mute(priv, false);
 			usleep_range(1000, 1500);
 		}
 		changed = true;
@@ -627,7 +643,7 @@ static int es9018k2m_set_dai_sysclk(struct snd_soc_dai *dai,
 		priv->sysclk = freq;
 		if (priv->power_state) {
 			/* Re-sequence oscillator and reset on clock family switch */
-			gpiod_set_value_cansleep(priv->mute_gpio, 1);
+			es9018k2m_set_mute(priv, true);
 			usleep_range(1000, 1500);
 			gpiod_set_value_cansleep(priv->low_gain_gpio, 1);
 			usleep_range(1000, 1500);
@@ -655,7 +671,7 @@ static int es9018k2m_set_dai_sysclk(struct snd_soc_dai *dai,
 			if (ret)
 				goto err_sysclk;
 			usleep_range(5000, 6000);
-			gpiod_set_value_cansleep(priv->mute_gpio, 0);
+			es9018k2m_set_mute(priv, false);
 			usleep_range(1000, 1500);
 		}
 	}
@@ -828,7 +844,9 @@ static struct snd_soc_dai_driver es9018k2m_dai = {
 static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
+	struct device_node *bootinfo;
 	struct es9018k2m_priv *priv;
+	enum gpiod_flags idle_flags;
 	unsigned int reg64 = 0;
 	int ret;
 
@@ -842,6 +860,16 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	priv->sysclk = 49152000;
 	priv->master = true;
 	priv->is_v_version = true;
+
+	bootinfo = of_find_node_by_path("/bootinfo");
+	if (bootinfo) {
+		of_property_read_u32(bootinfo, "board_version",
+				     &priv->board_version);
+		of_node_put(bootinfo);
+	}
+	priv->invert_mute_sel = priv->board_version > 0 &&
+				priv->board_version < ES9018K2M_MUTE_VER2;
+	idle_flags = priv->invert_mute_sel ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW;
 	i2c_set_clientdata(i2c, priv);
 
 	/* Parse GPIOs */
@@ -857,8 +885,8 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	if (IS_ERR(priv->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(priv->reset_gpio), "failed to get reset-gpio\n");
 
-	/* Keep mute_gpio deasserted (0) at idle so WM8998 headphone path is not muted */
-	priv->mute_gpio = devm_gpiod_get_optional(dev, "mute", GPIOD_OUT_LOW);
+	/* Keep mute_gpio deasserted at idle so WM8998 headphone path is not muted */
+	priv->mute_gpio = devm_gpiod_get_optional(dev, "mute", idle_flags);
 	if (IS_ERR(priv->mute_gpio))
 		return dev_err_probe(dev, PTR_ERR(priv->mute_gpio), "failed to get mute-gpio\n");
 
@@ -870,7 +898,7 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	if (IS_ERR(priv->low_gain_gpio))
 		return dev_err_probe(dev, PTR_ERR(priv->low_gain_gpio), "failed to get low-gain-gpio\n");
 
-	priv->out_select_gpio = devm_gpiod_get_optional(dev, "out-select", GPIOD_OUT_LOW);
+	priv->out_select_gpio = devm_gpiod_get_optional(dev, "out-select", idle_flags);
 	if (IS_ERR(priv->out_select_gpio))
 		return dev_err_probe(dev, PTR_ERR(priv->out_select_gpio), "failed to get out-select-gpio\n");
 
@@ -897,7 +925,8 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	if (ret == 0) {
 		unsigned int rev = (reg64 >> 2) & 0x0f;
 		priv->is_v_version = (rev == 0xc);
-		dev_info(dev, "ES9018K2M Hi-Fi DAC detected (reg64=0x%02x rev=0x%x)\n", reg64, rev);
+		dev_info(dev, "ES9018K2M Hi-Fi DAC detected (reg64=0x%02x rev=0x%x board_ver=%u)\n",
+			 reg64, rev, priv->board_version);
 	} else {
 		dev_warn(dev, "failed to read ES9018K2M reg64: %d\n", ret);
 	}
@@ -911,9 +940,9 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	usleep_range(1000, 1500);
 	gpiod_set_value_cansleep(priv->open_gpio, 0);
 	gpiod_set_value_cansleep(priv->dvdd18_gpio, 0);
-	gpiod_set_value_cansleep(priv->out_select_gpio, 0);
+	es9018k2m_set_outsel(priv, false);
 	usleep_range(1000, 1500);
-	gpiod_set_value_cansleep(priv->mute_gpio, 0);
+	es9018k2m_set_mute(priv, false);
 	priv->power_state = false;
 	priv->out_select = false;
 	regcache_mark_dirty(priv->regmap);

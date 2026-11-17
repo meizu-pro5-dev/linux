@@ -336,7 +336,9 @@
 /* LINECNT OP THRSHOLD*/
 #define LINECNT_OP_THRESHOLD			0x630
 
-/* CRCCTRL */
+/* CRCCTRL / CRCRDATA (Exynos7420 DECON Enhancer & Video CRC) */
+#define CRCRDATA_E				0x6C0
+#define CRCRDATA_V				0x6C4
 #define CRCCTRL					0x6C8
 #define CRCCTRL_CRCCLKEN			(0x1 << 2)
 #define CRCCTRL_CRCSTART_F			(0x1 << 1)
@@ -379,9 +381,31 @@
 #define VIDTCON6_HOZVAL(_x)			(((_x) & 0x1fff) << 0)
 #define ENHANCER_MIC_CTRL			0x6D0
 #define ENHANCER_MIC_CTRL_MIC_ON_F		(1 << 16)
+#define ENHANCER_MIC_CTRL_DPU_ON_F		(1 << 12)
+#define ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE	(1 << 10)
 #define DECON_MIC_CON0				0x2404
 #define DECON_MIC_CON0_WIDTH_C(_x)		(((_x) & 0x7fff) << 8)
 #define DECON_MIC_CON0_MIC_PIXEL_ORDER_F	(1 << 4)
 #define DECON_MIC_CON0_MIC_PARA_CR_CTRL_F	(1 << 1)
+
+/* DPU Shadow Engine & Enhancer Core (Exynos7420 vendor regs-decon.h / regs-dpu.h) */
+#define DPU_PIXEL_COUNT_SE			0x2600
+#define DPU_IMG_SIZE_SE				0x2604
+#define DPU_VTIME0_SE				0x2608
+#define DPU_VTIME1_SE				0x260C
+#define DPU_HTIME0_SE				0x2610
+#define DPU_HTIME1_SE				0x2614
+#define DPU_BIT_ORDER_SE			0x2618
+
+#define DECON_DPU_BASE				0x4000
+#define DPUCON					0x0000
+#define DPU_GAMMA_ON_MASK			(0x1 << 2)
+#define DPUIMG_SIZESET				0x0004
+#define DPUGAMMALUT_X_Y_BASE			0x0028
+#define DPU_GAMMA_LUT_SIZE			65
+#define DPU_GAMMA_CH_STRIDE			132
+#define DPU_GAMMA_LUT_Y(_v)			(((_v) & 0x1ff) << 2)
+#define DPU_GAMMA_LUT_X(_v)			(((_v) & 0x1ff) << 18)
+#define DPU_MASK_CTRL				0x0500
 
 #endif /* EXYNOS_REGS_DECON7_H */

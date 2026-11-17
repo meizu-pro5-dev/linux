@@ -1148,6 +1148,10 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
 	reg = DSIM_BTA_TIMEOUT(0xff) | DSIM_LPDR_TIMEOUT(0xffff);
 	samsung_dsim_write(dsi, DSIM_TIMEOUT_REG, reg);
 
+	/* Vendor dsim_reg_set_packet_ctrl(): configure multi-packet counter on 7420. */
+	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420)
+		writel(0xffff, dsi->reg_base + 0x78);
+
 	return 0;
 }
 
@@ -1282,12 +1286,16 @@ static int samsung_dsim_wait_for_hdr_fifo(struct samsung_dsim *dsi)
 
 static void samsung_dsim_set_cmd_lpm(struct samsung_dsim *dsi, bool lpm)
 {
+	u32 bits = DSIM_CMD_LPDT_LP;
 	u32 v = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
 
+	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420)
+		bits |= DSIM_TX_LPDT_LP;
+
 	if (lpm)
-		v |= DSIM_CMD_LPDT_LP;
+		v |= bits;
 	else
-		v &= ~DSIM_CMD_LPDT_LP;
+		v &= ~bits;
 
 	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, v);
 }
@@ -1298,6 +1306,22 @@ static void samsung_dsim_force_bta(struct samsung_dsim *dsi)
 
 	v |= DSIM_FORCE_BTA;
 	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, v);
+}
+
+static void samsung_dsim_drain_rx_fifo(struct samsung_dsim *dsi)
+{
+	bool is_7420 = dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420;
+	u32 count = DSI_RX_FIFO_SIZE / 4;
+	u32 reg;
+
+	do {
+		if (is_7420 &&
+		    (samsung_dsim_read(dsi, DSIM_FIFOCTRL_REG) & DSIM_RX_DATA_EMPTY))
+			break;
+		reg = samsung_dsim_read(dsi, DSIM_RXFIFO_REG);
+		if (!is_7420 && reg == DSI_RX_FIFO_EMPTY)
+			break;
+	} while (--count);
 }
 
 static void samsung_dsim_send_to_fifo(struct samsung_dsim *dsi,
@@ -1356,9 +1380,18 @@ static void samsung_dsim_send_to_fifo(struct samsung_dsim *dsi,
 		dsi->state ^= DSIM_STATE_CMD_LPM;
 	}
 
+	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420 && xfer->rx_len) {
+		samsung_dsim_drain_rx_fifo(dsi);
+		samsung_dsim_write(dsi, DSIM_INTSRC_REG,
+				   DSIM_INT_RX_DONE | DSIM_INT_BTA |
+				   DSIM_INT_RX_TIMEOUT | DSIM_INT_BTA_TIMEOUT |
+				   DSIM_INT_RX_ECC_ERR | DSIM_INT_RX_CRC_ERR);
+	}
+
 	samsung_dsim_write(dsi, DSIM_PKTHDR_REG, reg);
 
-	if (xfer->flags & MIPI_DSI_MSG_REQ_ACK)
+	if ((xfer->flags & MIPI_DSI_MSG_REQ_ACK) &&
+	    dsi->plat_data->hw_type != DSIM_TYPE_EXYNOS7420)
 		samsung_dsim_force_bta(dsi);
 }
 
@@ -1373,15 +1406,29 @@ static void samsung_dsim_read_from_fifo(struct samsung_dsim *dsi,
 	u32 reg;
 
 	if (first) {
-		if (is_7420 &&
-		    (samsung_dsim_read(dsi, DSIM_FIFOCTRL_REG) & DSIM_RX_DATA_EMPTY))
-			return;
-		reg = samsung_dsim_read(dsi, DSIM_RXFIFO_REG);
 		if (is_7420) {
-			dev_info(dev, "DSI RX first word: 0x%08x\n", reg);
-			/* The empty sentinel also decodes as ACK/error 0x8000. */
-			if (reg == DSI_RX_FIFO_EMPTY)
+			u32 count = DSI_RX_FIFO_SIZE / 4;
+
+			reg = DSI_RX_FIFO_EMPTY;
+			do {
+				if (samsung_dsim_read(dsi, DSIM_FIFOCTRL_REG) &
+				    DSIM_RX_DATA_EMPTY)
+					break;
+				reg = samsung_dsim_read(dsi, DSIM_RXFIFO_REG);
+				if (reg != DSI_RX_FIFO_EMPTY)
+					break;
+			} while (--count);
+			dev_dbg(dev, "DSI RX first word: 0x%08x\n", reg);
+			/*
+			 * The empty sentinel also decodes as ACK/error 0x8000;
+			 * fail immediately instead of hanging for the full 100ms timeout.
+			 */
+			if (reg == DSI_RX_FIFO_EMPTY) {
+				xfer->result = -EIO;
 				return;
+			}
+		} else {
+			reg = samsung_dsim_read(dsi, DSIM_RXFIFO_REG);
 		}
 
 		switch (reg & 0x3f) {
@@ -1401,12 +1448,10 @@ static void samsung_dsim_read_from_fifo(struct samsung_dsim *dsi,
 			goto clear_fifo;
 		case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
 			dev_err(dev, "DSI Error Report: 0x%04x\n", (reg >> 8) & 0xffff);
-			if (is_7420) {
-				if ((reg >> 8) & 0xffff)
-					xfer->result = -EPROTO;
-			} else {
+			if (is_7420)
+				xfer->result = ((reg >> 8) & 0xffff) ? -EPROTO : -EIO;
+			else
 				xfer->result = 0;
-			}
 			goto clear_fifo;
 		}
 
@@ -1453,12 +1498,7 @@ static void samsung_dsim_read_from_fifo(struct samsung_dsim *dsi,
 		xfer->result = 0;
 
 clear_fifo:
-	length = DSI_RX_FIFO_SIZE / 4;
-	do {
-		reg = samsung_dsim_read(dsi, DSIM_RXFIFO_REG);
-		if (reg == DSI_RX_FIFO_EMPTY)
-			break;
-	} while (--length);
+	samsung_dsim_drain_rx_fifo(dsi);
 }
 
 static void samsung_dsim_transfer_start(struct samsung_dsim *dsi)
@@ -1514,6 +1554,9 @@ static bool samsung_dsim_transfer_finish(struct samsung_dsim *dsi, u32 status)
 
 	if (list_empty(&dsi->transfer_list)) {
 		spin_unlock_irqrestore(&dsi->transfer_lock, flags);
+		if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420 &&
+		    (status & DSIM_INT_RX_DONE))
+			samsung_dsim_drain_rx_fifo(dsi);
 		return false;
 	}
 
@@ -1531,15 +1574,26 @@ static bool samsung_dsim_transfer_finish(struct samsung_dsim *dsi, u32 status)
 		return true;
 
 	if (xfer->rx_done != xfer->rx_len) {
-		if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420 &&
-		    !(status & DSIM_INT_RX_DONE))
-			return false;
-		samsung_dsim_read_from_fifo(dsi, xfer);
+		if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420) {
+			if (status & (DSIM_INT_RX_TIMEOUT | DSIM_INT_BTA_TIMEOUT)) {
+				dev_warn_ratelimited(dsi->dev,
+						     "DSI RX hardware timeout: status=%#x\n",
+						     status);
+				samsung_dsim_drain_rx_fifo(dsi);
+				xfer->result = -EIO;
+			} else if (!(status & DSIM_INT_RX_DONE)) {
+				return false;
+			} else {
+				samsung_dsim_read_from_fifo(dsi, xfer);
+			}
+		} else {
+			samsung_dsim_read_from_fifo(dsi, xfer);
+		}
 	}
 
 	if (xfer->rx_done != xfer->rx_len &&
 	    !(dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420 &&
-	      xfer->result == -EPROTO))
+	      xfer->result != -ETIMEDOUT))
 		return dsi->plat_data->hw_type != DSIM_TYPE_EXYNOS7420;
 
 	spin_lock_irqsave(&dsi->transfer_lock, flags);
@@ -1642,7 +1696,7 @@ static irqreturn_t samsung_dsim_irq(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420)
-		dev_info_ratelimited(dsi->dev, "IRQ status=%#x fifo=%#x multi=%#x\n",
+		dev_dbg_ratelimited(dsi->dev, "IRQ status=%#x fifo=%#x multi=%#x\n",
 			status, samsung_dsim_read(dsi, DSIM_FIFOCTRL_REG),
 			readl(dsi->reg_base + 0x78));
 	samsung_dsim_write(dsi, DSIM_INTSRC_REG, status);
@@ -1653,13 +1707,19 @@ static irqreturn_t samsung_dsim_irq(int irq, void *dev_id)
 				       DSIM_INT_SFR_HDR_FIFO_EMPTY |
 				       DSIM_INT_RX_ECC_ERR |
 				       DSIM_INT_SW_RST_RELEASE);
+		if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420)
+			mask &= ~(DSIM_INT_RX_TIMEOUT |
+				  DSIM_INT_BTA_TIMEOUT |
+				  DSIM_INT_RX_CRC_ERR);
 		samsung_dsim_write(dsi, DSIM_INTMSK_REG, mask);
 		complete(&dsi->completed);
 		return IRQ_HANDLED;
 	}
 
 	if (!(status & (DSIM_INT_RX_DONE | DSIM_INT_SFR_FIFO_EMPTY |
-			DSIM_INT_PLL_STABLE)))
+			DSIM_INT_PLL_STABLE |
+			(dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS7420 ?
+			 (DSIM_INT_RX_TIMEOUT | DSIM_INT_BTA_TIMEOUT) : 0))))
 		return IRQ_HANDLED;
 
 	if (samsung_dsim_transfer_finish(dsi, status))

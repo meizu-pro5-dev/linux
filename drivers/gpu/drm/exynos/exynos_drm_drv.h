@@ -151,6 +151,9 @@ struct exynos_drm_crtc_ops {
 			      struct exynos_drm_plane *plane);
 	void (*atomic_flush)(struct exynos_drm_crtc *crtc);
 	void (*te_handler)(struct exynos_drm_crtc *crtc);
+	int (*set_crc_source)(struct exynos_drm_crtc *crtc, const char *source_name);
+	int (*verify_crc_source)(struct exynos_drm_crtc *crtc, const char *source_name,
+				 size_t *values_cnt);
 };
 
 struct exynos_drm_clk {

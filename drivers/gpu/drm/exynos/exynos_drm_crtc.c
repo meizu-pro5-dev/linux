@@ -10,6 +10,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -159,6 +160,29 @@ static void exynos_drm_crtc_disable_vblank(struct drm_crtc *crtc)
 		exynos_crtc->ops->disable_vblank(exynos_crtc);
 }
 
+static int exynos_drm_crtc_set_crc_source(struct drm_crtc *crtc, const char *source)
+{
+	struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
+
+	if (!exynos_crtc->ops->set_crc_source)
+		return -ENODEV;
+
+	return exynos_crtc->ops->set_crc_source(exynos_crtc, source);
+}
+
+static int exynos_drm_crtc_verify_crc_source(struct drm_crtc *crtc,
+					     const char *source,
+					     size_t *values_cnt)
+{
+	struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
+
+	if (!exynos_crtc->ops->verify_crc_source)
+		return -ENODEV;
+
+	return exynos_crtc->ops->verify_crc_source(exynos_crtc, source,
+						   values_cnt);
+}
+
 static const struct drm_crtc_funcs exynos_crtc_funcs = {
 	.set_config	= drm_atomic_helper_set_config,
 	.page_flip	= drm_atomic_helper_page_flip,
@@ -168,6 +192,8 @@ static const struct drm_crtc_funcs exynos_crtc_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank = exynos_drm_crtc_enable_vblank,
 	.disable_vblank = exynos_drm_crtc_disable_vblank,
+	.set_crc_source = exynos_drm_crtc_set_crc_source,
+	.verify_crc_source = exynos_drm_crtc_verify_crc_source,
 };
 
 struct exynos_drm_crtc *exynos_drm_crtc_create(struct drm_device *drm_dev,

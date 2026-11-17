@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Meizu PRO 5 S6E3FA3. Sequence from meizuosc/m576 ubuntu 5a0c442. */
+#include <linux/atomic.h>
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/kstrtox.h>
+#include <linux/m86-panel-info.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+
+static atomic_t m86_panel_glass_state = ATOMIC_INIT(-ENODEV);
+
+int m86_panel_is_white_glass(void)
+{
+	return atomic_read(&m86_panel_glass_state);
+}
+EXPORT_SYMBOL_GPL(m86_panel_is_white_glass);
 
 struct m86_panel {
 	struct drm_panel panel;
@@ -15,7 +28,14 @@ struct m86_panel {
 	struct gpio_desc *reset;
 	struct regulator_bulk_data supplies[2];
 	struct backlight_device *backlight;
+	struct mutex lock;
+	u8 lcd_id[3];
+	u8 last_rddpm;
+	u8 acl;
 	bool prepared;
+	bool id_valid;
+	bool rddpm_checked;
+	bool hbm;
 };
 
 static inline struct m86_panel *to_m86(struct drm_panel *p)
@@ -27,10 +47,14 @@ static int m86_brightness(struct backlight_device *bl)
 {
 	struct m86_panel *p = bl_get_data(bl);
 	u8 data[] = { 0x51, backlight_get_brightness(bl) };
+	int ret = 0;
 
-	if (!p->prepared)
-		return 0;
-	return mipi_dsi_dcs_write_buffer(p->dsi, data, sizeof(data)) < 0 ? -EIO : 0;
+	mutex_lock(&p->lock);
+	if (p->prepared)
+		ret = mipi_dsi_dcs_write_buffer(p->dsi, data, sizeof(data)) < 0 ?
+		      -EIO : 0;
+	mutex_unlock(&p->lock);
+	return ret;
 }
 
 static const struct backlight_ops m86_bl_ops = {
@@ -64,11 +88,16 @@ static int m86_prepare(struct drm_panel *panel)
 	struct m86_panel *p = to_m86(panel);
 	int ret, i;
 
-	if (p->prepared)
+	mutex_lock(&p->lock);
+	if (p->prepared) {
+		mutex_unlock(&p->lock);
 		return 0;
+	}
 	ret = regulator_bulk_enable(2, p->supplies);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&p->lock);
 		return ret;
+	}
 	gpiod_set_value_cansleep(p->reset, 0);
 	usleep_range(5000, 6000);
 	gpiod_set_value_cansleep(p->reset, 1);
@@ -77,30 +106,98 @@ static int m86_prepare(struct drm_panel *panel)
 	usleep_range(10000, 11000);
 	for (i = 0; i < ARRAY_SIZE(init_cmds); i++) {
 		const struct m86_cmd *c = &init_cmds[i];
+		u8 buf[3];
 
-		ret = c->generic ? mipi_dsi_generic_write(p->dsi, c->data, c->length) :
-				   mipi_dsi_dcs_write_buffer(p->dsi, c->data, c->length);
+		memcpy(buf, c->data, c->length);
+		if (!c->generic && c->length == 2) {
+			if (buf[0] == 0x53)
+				buf[1] = p->hbm ? 0xe0 : 0x20;
+			else if (buf[0] == 0x55)
+				buf[1] = p->acl;
+		}
+
+		ret = c->generic ? mipi_dsi_generic_write(p->dsi, buf, c->length) :
+				   mipi_dsi_dcs_write_buffer(p->dsi, buf, c->length);
 		if (ret < 0)
 			goto fail;
 		if (c->delay)
 			msleep(c->delay);
 	}
 	p->prepared = true;
+
+	if (!p->id_valid) {
+		ret = mipi_dsi_set_maximum_return_packet_size(p->dsi,
+							      sizeof(p->lcd_id));
+		if (ret >= 0)
+			ret = mipi_dsi_dcs_read(p->dsi, 0x04, p->lcd_id,
+						sizeof(p->lcd_id));
+		if (ret == sizeof(p->lcd_id)) {
+			bool white = !!(p->lcd_id[2] & 0x03);
+
+			p->id_valid = true;
+			atomic_set(&m86_panel_glass_state, white ? 1 : 0);
+			dev_info(panel->dev,
+				 "S6E3FA3 ID: %02x %02x %02x (%s front glass)\n",
+				 p->lcd_id[0], p->lcd_id[1], p->lcd_id[2],
+				 white ? "white" : "black");
+		} else {
+			dev_warn(panel->dev, "S6E3FA3 ID read (0x04) failed: %d\n",
+				 ret);
+		}
+	}
+
+	mutex_unlock(&p->lock);
 	return 0;
 fail:
 	gpiod_set_value_cansleep(p->reset, 1);
 	regulator_bulk_disable(2, p->supplies);
+	mutex_unlock(&p->lock);
 	return ret;
 }
 
 static int m86_enable(struct drm_panel *panel)
 {
-	return mipi_dsi_dcs_set_display_on(to_m86(panel)->dsi);
+	struct m86_panel *p = to_m86(panel);
+	int ret;
+
+	mutex_lock(&p->lock);
+	ret = mipi_dsi_dcs_set_display_on(p->dsi);
+	if (ret < 0) {
+		mutex_unlock(&p->lock);
+		return ret;
+	}
+
+	if (!p->rddpm_checked) {
+		u8 rddpm = 0;
+		int rret;
+
+		rret = mipi_dsi_set_maximum_return_packet_size(p->dsi, 1);
+		if (rret >= 0)
+			rret = mipi_dsi_dcs_read(p->dsi, 0x0a, &rddpm, 1);
+		if (rret == 1) {
+			p->last_rddpm = rddpm;
+			p->rddpm_checked = true;
+			dev_info(panel->dev,
+				 "S6E3FA3 power mode (0x0a): 0x%02x\n", rddpm);
+		} else {
+			dev_warn(panel->dev,
+				 "S6E3FA3 power mode read (0x0a) failed: %d\n",
+				 rret);
+		}
+	}
+
+	mutex_unlock(&p->lock);
+	return 0;
 }
 
 static int m86_disable(struct drm_panel *panel)
 {
-	int ret = mipi_dsi_dcs_set_display_off(to_m86(panel)->dsi);
+	struct m86_panel *p = to_m86(panel);
+	int ret;
+
+	mutex_lock(&p->lock);
+	ret = mipi_dsi_dcs_set_display_off(p->dsi);
+	mutex_unlock(&p->lock);
 
 	msleep(10);
 	return ret;
@@ -109,14 +206,20 @@ static int m86_disable(struct drm_panel *panel)
 static int m86_unprepare(struct drm_panel *panel)
 {
 	struct m86_panel *p = to_m86(panel);
+	int ret;
 
-	if (!p->prepared)
+	mutex_lock(&p->lock);
+	if (!p->prepared) {
+		mutex_unlock(&p->lock);
 		return 0;
+	}
 	mipi_dsi_dcs_enter_sleep_mode(p->dsi);
 	msleep(150);
 	gpiod_set_value_cansleep(p->reset, 1);
 	p->prepared = false;
-	return regulator_bulk_disable(2, p->supplies);
+	ret = regulator_bulk_disable(2, p->supplies);
+	mutex_unlock(&p->lock);
+	return ret;
 }
 
 static int m86_modes(struct drm_panel *panel, struct drm_connector *connector)
@@ -155,6 +258,157 @@ static const struct drm_panel_funcs m86_funcs = {
 	.get_modes = m86_modes,
 };
 
+static ssize_t panel_id_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&p->lock);
+	if (p->id_valid)
+		ret = sysfs_emit(buf, "%02x %02x %02x\n",
+				 p->lcd_id[0], p->lcd_id[1], p->lcd_id[2]);
+	else
+		ret = sysfs_emit(buf, "unknown\n");
+	mutex_unlock(&p->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(panel_id);
+
+static ssize_t panel_color_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&p->lock);
+	if (p->id_valid)
+		ret = sysfs_emit(buf, "%s\n",
+				 (p->lcd_id[2] & 0x03) ? "white" : "black");
+	else
+		ret = sysfs_emit(buf, "unknown\n");
+	mutex_unlock(&p->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(panel_color);
+
+static ssize_t power_mode_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	u8 val = 0;
+	int ret;
+
+	mutex_lock(&p->lock);
+	if (!p->prepared) {
+		mutex_unlock(&p->lock);
+		return sysfs_emit(buf, "off\n");
+	}
+	ret = mipi_dsi_set_maximum_return_packet_size(p->dsi, 1);
+	if (ret >= 0)
+		ret = mipi_dsi_dcs_read(p->dsi, 0x0a, &val, 1);
+	if (ret != 1) {
+		mutex_unlock(&p->lock);
+		return ret < 0 ? ret : -EIO;
+	}
+	p->last_rddpm = val;
+	p->rddpm_checked = true;
+	mutex_unlock(&p->lock);
+
+	return sysfs_emit(buf, "0x%02x\n", val);
+}
+static DEVICE_ATTR_RO(power_mode);
+
+static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&p->lock);
+	ret = sysfs_emit(buf, "%u\n", p->hbm ? 1 : 0);
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
+static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	mutex_lock(&p->lock);
+	if (p->prepared) {
+		u8 cmd[] = { 0x53, val ? 0xe0 : 0x20 };
+
+		ret = mipi_dsi_dcs_write_buffer(p->dsi, cmd, sizeof(cmd));
+		if (ret < 0) {
+			mutex_unlock(&p->lock);
+			return ret;
+		}
+	}
+	p->hbm = val;
+	mutex_unlock(&p->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(hbm);
+
+static ssize_t acl_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&p->lock);
+	ret = sysfs_emit(buf, "%u\n", p->acl);
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
+static ssize_t acl_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct m86_panel *p = dev_get_drvdata(dev);
+	u8 val;
+	int ret;
+
+	ret = kstrtou8(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val > 3)
+		return -EINVAL;
+
+	mutex_lock(&p->lock);
+	if (p->prepared) {
+		u8 cmd[] = { 0x55, val };
+
+		ret = mipi_dsi_dcs_write_buffer(p->dsi, cmd, sizeof(cmd));
+		if (ret < 0) {
+			mutex_unlock(&p->lock);
+			return ret;
+		}
+	}
+	p->acl = val;
+	mutex_unlock(&p->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(acl);
+
+static struct attribute *m86_attrs[] = {
+	&dev_attr_panel_id.attr,
+	&dev_attr_panel_color.attr,
+	&dev_attr_power_mode.attr,
+	&dev_attr_hbm.attr,
+	&dev_attr_acl.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(m86);
+
 static int m86_probe(struct mipi_dsi_device *dsi)
 {
 	struct m86_panel *p;
@@ -168,6 +422,7 @@ static int m86_probe(struct mipi_dsi_device *dsi)
 	p = devm_kzalloc(&dsi->dev, sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
+	mutex_init(&p->lock);
 	p->dsi = dsi;
 	p->supplies[0].supply = "vci";
 	p->supplies[1].supply = "vdd3";
@@ -186,6 +441,11 @@ static int m86_probe(struct mipi_dsi_device *dsi)
 	p->panel.prepare_prev_first = true;
 	drm_panel_add(&p->panel);
 	mipi_dsi_set_drvdata(dsi, p);
+	ret = devm_device_add_groups(&dsi->dev, m86_groups);
+	if (ret) {
+		drm_panel_remove(&p->panel);
+		return ret;
+	}
 	dsi->lanes = 2;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = 0; /* vendor uses HS command transfers */
