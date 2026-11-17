@@ -87,6 +87,7 @@
 #define BRCMF_ND_INFO_TIMEOUT		msecs_to_jiffies(2000)
 
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
+#define BRCMF_PM_SYNC_DELAY_MS		6000
 
 /* Dump obss definitions */
 #define ACS_MSRMNT_DELAY		80
@@ -1746,6 +1747,7 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		cancel_delayed_work(&cfg->pm_sync_work);
 		if (bus_up) {
 			brcmf_dbg(INFO, "Call WLC_DISASSOC to stop excess roaming\n");
 			err = brcmf_fil_cmd_data_set(vif->ifp,
@@ -2619,6 +2621,7 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	if (!check_vif_up(ifp->vif))
 		return -EIO;
 
+	cancel_delayed_work(&cfg->pm_sync_work);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
@@ -3330,6 +3333,35 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 done:
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
+}
+
+static void brcmf_cfg80211_pm_sync_work(struct work_struct *work)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	s32 pm;
+	s32 err;
+
+	cfg = container_of(work, struct brcmf_cfg80211_info,
+			   pm_sync_work.work);
+	if (!cfg->dongle_up)
+		return;
+
+	ifp = brcmf_get_ifp(cfg->pub, 0);
+	if (!ifp || !ifp->vif || !check_vif_up(ifp->vif))
+		return;
+	if (!test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state))
+		return;
+
+	pm = cfg->pwr_save ? PM_FAST : PM_OFF;
+	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)
+		pm = PM_OFF;
+
+	brcmf_dbg(INFO, "post-join power save sync: %s\n",
+		  pm ? "enabled" : "disabled");
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm);
+	if (err)
+		bphy_err(cfg->pub, "post-join PM sync error (%d)\n", err);
 }
 
 static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
@@ -6412,6 +6444,8 @@ done:
 	}
 
 	set_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
+	mod_delayed_work(system_wq, &cfg->pm_sync_work,
+			 msecs_to_jiffies(BRCMF_PM_SYNC_DELAY_MS));
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
 }
@@ -6436,6 +6470,8 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 			brcmf_update_bss_info(cfg, ifp);
 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
 				&ifp->vif->sme_state);
+			mod_delayed_work(system_wq, &cfg->pm_sync_work,
+					 msecs_to_jiffies(BRCMF_PM_SYNC_DELAY_MS));
 			conn_params.status = WLAN_STATUS_SUCCESS;
 		} else {
 			clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS,
@@ -6812,12 +6848,14 @@ static s32 wl_init_priv(struct brcmf_cfg80211_info *cfg)
 	brcmf_init_conf(cfg->conf);
 	brcmf_init_wmm_prio(cfg->ac_priority);
 	init_completion(&cfg->vif_disabled);
+	INIT_DELAYED_WORK(&cfg->pm_sync_work, brcmf_cfg80211_pm_sync_work);
 	return err;
 }
 
 static void wl_deinit_priv(struct brcmf_cfg80211_info *cfg)
 {
 	cfg->dongle_up = false;	/* dongle down */
+	cancel_delayed_work_sync(&cfg->pm_sync_work);
 	brcmf_abort_scanning(cfg);
 	brcmf_deinit_priv_mem(cfg);
 	brcmf_clear_assoc_ies(cfg);
@@ -7789,6 +7827,7 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 		brcmf_delay(500);
 	}
 
+	cancel_delayed_work_sync(&cfg->pm_sync_work);
 	brcmf_abort_scanning(cfg);
 	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
 

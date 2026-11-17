@@ -327,7 +327,10 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
 	}
 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_RSDB, "rsdb_mode");
 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_TDLS, "tdls_enable");
-	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
+	/* 802.11w MFP breaks BlockAck Action frames on BCM43455 PCIe */
+	if (drvr->bus_if->chip != BRCM_CC_4345_CHIP_ID ||
+	    drvr->bus_if->proto_type != BRCMF_PROTO_MSGBUF)
+		brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_MFP, "mfp");
 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_DUMP_OBSS, "dump_obss");
 
 	pfn_mac.version = BRCMF_PFN_MACADDR_CFG_VER;

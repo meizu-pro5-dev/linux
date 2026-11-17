@@ -8,6 +8,7 @@
 #include <linux/netdevice.h>
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <brcm_hw_ids.h>
 #include <brcmu_wifi.h>
 #include <brcmu_utils.h>
 #include "core.h"
@@ -447,6 +448,10 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 
 	/* Enable tx beamforming, errors can be ignored (not supported) */
 	(void)brcmf_fil_iovar_int_set(ifp, "txbf", 1);
+
+	/* Enable 2.4GHz VHT and extended VHT MCS rates as in vendor bcmdhd */
+	if (ifp->drvr->bus_if->chip == BRCM_CC_4345_CHIP_ID)
+		(void)brcmf_fil_iovar_int_set(ifp, "vht_features", 3);
 done:
 	return err;
 }
