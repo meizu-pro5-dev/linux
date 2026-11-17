@@ -90,6 +90,9 @@ struct decon_context {
 	bool				xfer_retried;
 	bool				dpu_enabled;
 	bool				crc_enabled;
+	bool				crc_armed;
+	bool				crtc_active;
+	atomic_t			dpu_frames;
 
 	struct drm_encoder *encoder;
 	struct device			*bus_dev;
@@ -262,7 +265,8 @@ static void decon_apply_dpu_gamma(struct decon_context *ctx,
 			writel(0, ctx->regs + DECON_DPU_BASE + DPUCON);
 			writel(0, ctx->regs + DECON_DPU_BASE + DPU_MASK_CTRL);
 
-			ctrl &= ~ENHANCER_MIC_CTRL_DPU_ON_F;
+			ctrl &= ~(ENHANCER_MIC_CTRL_DPU_ON_F |
+				  ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE);
 			writel(ctrl, ctx->regs + ENHANCER_MIC_CTRL);
 			ctx->dpu_enabled = false;
 		}
@@ -863,8 +867,11 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 	for (i = 0; i < WINDOWS_NR; i++)
 		decon_shadow_protect_win(ctx, i, false);
 
-	if (crtc->base.state && crtc->base.state->color_mgmt_changed)
+	if (crtc->base.state && crtc->base.state->color_mgmt_changed) {
 		decon_apply_dpu_gamma(ctx, crtc->base.state);
+		if (ctx->i80_if)
+			atomic_set(&ctx->dpu_frames, 1);
+	}
 
 	writel(readl(ctx->regs + DECON_UPDATE) |
 	       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
@@ -949,6 +956,7 @@ static void decon_i80_stop(struct decon_context *ctx)
  */
 static void decon_i80_init(struct decon_context *ctx)
 {
+	unsigned long flags;
 	u32 val;
 	int ret;
 
@@ -970,13 +978,18 @@ static void decon_i80_init(struct decon_context *ctx)
 	val |= VIDOUTCON0_I80IF | VIDOUTCON0_DISP_IF_0_ON;
 	writel(val, ctx->regs + VIDOUTCON0);
 
+	spin_lock_irqsave(&ctx->te_lock, flags);
 	ctx->dpu_enabled = false;
-	val = readl(ctx->regs + CRCCTRL);
-	if (ctx->crc_enabled)
+	val = readl(ctx->regs + CRCCTRL) &
+	      ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F);
+	if (ctx->crc_enabled) {
 		val |= CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F;
-	else
-		val &= ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F);
+		ctx->crc_armed = true;
+	} else {
+		ctx->crc_armed = false;
+	}
 	writel(val, ctx->regs + CRCCTRL);
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
 
 	val = readl(ctx->regs + VIDCON1(0));
 	val &= ~(VIDCON1_VCLK_MASK | VIDCON1_RGB_ORDER_O_MASK);
@@ -1044,6 +1057,7 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
 	if (ctx->i80_if)
 		writel(readl(ctx->regs + VIDINTCON0) | VIDINTCON0_INT_ENABLE |
 		       VIDINTCON0_INT_I80_EN, ctx->regs + VIDINTCON0);
+	WRITE_ONCE(ctx->crtc_active, true);
 	enable_irq(ctx->irq);
 
 	/* if vblank was enabled status, enable it again. */
@@ -1066,6 +1080,8 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
 	for (i = 0; i < WINDOWS_NR; i++)
 		decon_disable_plane(crtc, &ctx->planes[i]);
 
+	WRITE_ONCE(ctx->crtc_active, false);
+	atomic_set(&ctx->dpu_frames, 0);
 	atomic_set(&ctx->frame_pending, 0);
 	decon_disable_te_irq_nosync(ctx);
 	if (ctx->te_irq > 0)
@@ -1120,7 +1136,8 @@ static int decon_set_crc_source(struct exynos_drm_crtc *crtc,
 				const char *source_name)
 {
 	struct decon_context *ctx = crtc->ctx;
-	bool enable;
+	unsigned long flags;
+	bool active, enable;
 	u32 val;
 
 	if (!source_name)
@@ -1131,23 +1148,24 @@ static int decon_set_crc_source(struct exynos_drm_crtc *crtc,
 	else
 		return -EINVAL;
 
-	WRITE_ONCE(ctx->crc_enabled, enable);
-
-	if (pm_runtime_active(ctx->dev)) {
-		val = readl(ctx->regs + CRCCTRL);
+	spin_lock_irqsave(&ctx->te_lock, flags);
+	ctx->crc_enabled = enable;
+	ctx->crc_armed = false;
+	active = pm_runtime_active(ctx->dev);
+	if (active) {
+		val = readl(ctx->regs + CRCCTRL) &
+		      ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F);
 		if (enable)
-			val |= CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
-			       CRCCTRL_CRCSTART_F;
-		else
-			val &= ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
-				 CRCCTRL_CRCSTART_F);
+			val |= CRCCTRL_CRCCLKEN;
 		writel(val, ctx->regs + CRCCTRL);
 		writel(readl(ctx->regs + DECON_UPDATE) |
 		       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
-		if (enable && ctx->i80_if) {
-			atomic_set(&ctx->frame_pending, 1);
-			decon_enable_te_irq(ctx);
-		}
+	}
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
+
+	if (enable && active && ctx->i80_if && READ_ONCE(ctx->crtc_active)) {
+		atomic_set(&ctx->frame_pending, 1);
+		decon_enable_te_irq(ctx);
 	}
 
 	return 0;
@@ -1171,6 +1189,9 @@ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
 static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 {
 	struct decon_context *ctx = (struct decon_context *)dev_id;
+	bool emit_crc = false;
+	bool kick_i80 = false;
+	u32 crcs[2] = { 0, 0 };
 	u32 val, clear_bit;
 
 	/* Ack and end the transfer together, see decon_i80_frame_busy(). */
@@ -1182,16 +1203,40 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 		writel(clear_bit, ctx->regs + VIDINTCON1);
 		ctx->xfer_start = 0;
 		ctx->xfer_retried = false;
+
+		if (ctx->crc_enabled && ctx->drm_dev) {
+			u32 crcctl = readl(ctx->regs + CRCCTRL) &
+				     ~(CRCCTRL_CRCCLKEN | CRCCTRL_CRCEN |
+				       CRCCTRL_CRCSTART_F);
+
+			if (ctx->crc_armed) {
+				crcs[0] = readl(ctx->regs + CRCRDATA_E);
+				crcs[1] = readl(ctx->regs + CRCRDATA_V);
+				emit_crc = true;
+				ctx->crc_armed = false;
+				writel(crcctl | CRCCTRL_CRCCLKEN,
+				       ctx->regs + CRCCTRL);
+			} else {
+				ctx->crc_armed = true;
+				writel(crcctl | CRCCTRL_CRCCLKEN |
+				       CRCCTRL_CRCEN | CRCCTRL_CRCSTART_F,
+				       ctx->regs + CRCCTRL);
+			}
+			writel(readl(ctx->regs + DECON_UPDATE) |
+			       DECON_UPDATE_STANDALONE_F,
+			       ctx->regs + DECON_UPDATE);
+			kick_i80 = true;
+		}
 	}
 	spin_unlock(&ctx->te_lock);
 
-	if ((val & clear_bit) && READ_ONCE(ctx->crc_enabled) && ctx->drm_dev) {
-		u32 crcs[2] = {
-			readl(ctx->regs + CRCRDATA_E),
-			readl(ctx->regs + CRCRDATA_V),
-		};
-
+	if (emit_crc)
 		drm_crtc_add_crc_entry(&ctx->crtc->base, false, 0, crcs);
+
+	if ((val & clear_bit) && ctx->i80_if && READ_ONCE(ctx->crtc_active) &&
+	    (atomic_xchg(&ctx->dpu_frames, 0) || kick_i80)) {
+		atomic_set(&ctx->frame_pending, 1);
+		decon_enable_te_irq(ctx);
 	}
 
 	/* check the crtc is detached already from encoder */
@@ -1417,6 +1462,7 @@ static int decon_probe(struct platform_device *pdev)
 		}
 	}
 	atomic_set(&ctx->frame_pending, 0);
+	atomic_set(&ctx->dpu_frames, 0);
 
 	init_waitqueue_head(&ctx->wait_vsync_queue);
 	atomic_set(&ctx->wait_vsync_event, 0);
