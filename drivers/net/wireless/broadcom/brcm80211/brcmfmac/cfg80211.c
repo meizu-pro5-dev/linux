@@ -87,7 +87,7 @@
 #define BRCMF_ND_INFO_TIMEOUT		msecs_to_jiffies(2000)
 
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
-#define BRCMF_PM_SYNC_DELAY_MS		6000
+#define BRCMF_PM_SYNC_DELAY_MS		8000
 
 /* Dump obss definitions */
 #define ACS_MSRMNT_DELAY		80
