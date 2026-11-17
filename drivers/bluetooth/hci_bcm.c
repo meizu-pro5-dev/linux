@@ -624,6 +624,7 @@ static int bcm_setup(struct hci_uart *hu)
 	struct bcm_data *bcm = hu->priv;
 	bool fw_load_done = false;
 	bool use_autobaud_mode = (bcm->dev ? bcm->dev->use_autobaud_mode : 0);
+	bool powered_on = false;
 	unsigned int speed;
 	int err;
 
@@ -653,8 +654,17 @@ static int bcm_setup(struct hci_uart *hu)
 			mutex_unlock(&bcm_device_lock);
 			return err;
 		}
+		powered_on = true;
 	}
 	mutex_unlock(&bcm_device_lock);
+
+	if (powered_on && !bcm->dev->no_early_set_baudrate &&
+	    !use_autobaud_mode && bcm->dev->oper_speed) {
+		err = bcm_set_baudrate(hu, bcm->dev->oper_speed);
+		if (err)
+			goto err_power_off;
+		host_set_baudrate(hu, bcm->dev->oper_speed);
+	}
 
 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
 	if (err)
