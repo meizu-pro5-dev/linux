@@ -13,6 +13,7 @@
 #define pr_fmt(fmt) "exynos7420-cpuidle: " fmt
 
 #include <linux/init.h>
+#include <linux/context_tracking.h>
 #include <linux/cpu.h>
 #include <linux/cpuidle.h>
 #include <linux/cpumask.h>
@@ -294,6 +295,21 @@ static __cpuidle int exynos7420_enter_wfi(struct cpuidle_device *dev,
 	return index;
 }
 
+static __cpuidle void exynos7420_rcu_idle_wfi(void)
+{
+	ct_cpuidle_enter();
+	cpu_do_idle();
+	ct_cpuidle_exit();
+}
+
+static __cpuidle int exynos7420_enter_atlas_s2idle(struct cpuidle_device *dev,
+						   struct cpuidle_driver *drv,
+						   int index)
+{
+	exynos7420_rcu_idle_wfi();
+	return index;
+}
+
 static int exynos7420_psci_finisher(unsigned long psci_state)
 {
 	struct arm_smccc_res res;
@@ -321,14 +337,14 @@ static __cpuidle int exynos7420_enter_c2(struct cpuidle_device *dev,
 
 	if (READ_ONCE(exynos7420_atlas_suspend_wfi) &&
 	    cpumask_test_cpu(cpu, &exynos7420_atlas_cpumask)) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
 	/* 1. Save local CPU peripheral state (GIC Interface and local timers) */
 	ret = cpu_pm_enter();
 	if (ret) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
@@ -349,7 +365,7 @@ static __cpuidle int exynos7420_enter_c2(struct cpuidle_device *dev,
 	cpu_pm_exit();
 
 	if (ret) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
@@ -449,13 +465,13 @@ static __cpuidle int exynos7420_enter_cpd(struct cpuidle_device *dev,
 	int ret, entered_idx;
 
 	if (READ_ONCE(exynos7420_atlas_suspend_wfi)) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
 	ret = cpu_pm_enter();
 	if (ret) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
@@ -510,7 +526,7 @@ static __cpuidle int exynos7420_enter_cpd(struct cpuidle_device *dev,
 	cpu_pm_exit();
 
 	if (ret) {
-		cpu_do_idle();
+		exynos7420_rcu_idle_wfi();
 		return drv->safe_state_index;
 	}
 
@@ -561,12 +577,18 @@ static struct cpuidle_driver exynos7420_atlas_idle_driver = {
 			.desc			= "ARM64 Core Clock Gating (WFI)",
 		},
 		/*
-		 * Keep Atlas in WFI during s2idle (tick_freeze): entering C2 or
-		 * CPD on cpu4..7 inside s2idle resets the SoC on consecutive
-		 * wakeups, while Apollo C2 and runtime Atlas C2/CPD remain active.
+		 * Keep Atlas in WFI during s2idle while still entering
+		 * tick_freeze(): cpuidle_enter_s2idle() only calls
+		 * enter_s2idle_proper() when find_deepest_state() picks an
+		 * index > 0, so state 1 must stay enabled and point .enter_s2idle
+		 * at an RCU-safe WFI helper instead of disabling state 1.
+		 * Entering hardware C2 or CPD on cpu4..7 inside s2idle resets
+		 * the SoC on consecutive wakeups, while Apollo C2 and runtime
+		 * Atlas C2/CPD remain active.
 		 */
 		[1] = {
 			.enter			= exynos7420_enter_c2,
+			.enter_s2idle		= exynos7420_enter_atlas_s2idle,
 			.exit_latency		= 100,
 			.target_residency	= 1000,
 			.power_usage		= UINT_MAX,
@@ -648,8 +670,6 @@ static int exynos7420_pm_notify(struct notifier_block *nb,
 {
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		cpuidle_driver_state_disabled(&exynos7420_atlas_idle_driver, 1,
-					      true);
 		cpuidle_driver_state_disabled(&exynos7420_atlas_idle_driver, 2,
 					      true);
 		WRITE_ONCE(exynos7420_atlas_suspend_wfi, true);
@@ -661,8 +681,6 @@ static int exynos7420_pm_notify(struct notifier_block *nb,
 		WRITE_ONCE(exynos7420_atlas_suspend_wfi, false);
 		smp_mb();
 		cpuidle_driver_state_disabled(&exynos7420_atlas_idle_driver, 2,
-					      false);
-		cpuidle_driver_state_disabled(&exynos7420_atlas_idle_driver, 1,
 					      false);
 		return NOTIFY_OK;
 	}
