@@ -1279,7 +1279,9 @@ static int snd_seq_ioctl_set_client_info(struct snd_seq_client *client,
 
 	/* check validity of midi_version field */
 	if (client->user_pversion >= SNDRV_PROTOCOL_VERSION(1, 0, 3) &&
-	    client_info->midi_version > SNDRV_SEQ_CLIENT_UMP_MIDI_2_0)
+	    client_info->midi_version >
+	    (IS_ENABLED(CONFIG_SND_SEQ_UMP) ? SNDRV_SEQ_CLIENT_UMP_MIDI_2_0 :
+					      SNDRV_SEQ_CLIENT_LEGACY_MIDI))
 		return -EINVAL;
 
 	/* fill the info fields */
