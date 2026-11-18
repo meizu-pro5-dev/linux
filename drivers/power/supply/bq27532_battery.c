@@ -3,6 +3,7 @@
 #include <linux/i2c.h>
 #include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 
@@ -11,6 +12,7 @@ struct m86_gauge {
 	struct power_supply *psy;
 	struct delayed_work poll;
 	const char *manufacturer;
+	bool suspended;
 };
 
 static enum power_supply_property m86_props[] = {
@@ -78,9 +80,12 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 		return -EINVAL;
 	}
 
+	if (READ_ONCE(g->suspended))
+		return -EAGAIN;
+
 	v = m86_read(g, reg);
 	if (v < 0)
-		return v;
+		return v == -ESHUTDOWN ? -EAGAIN : v;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_PRESENT:
@@ -117,7 +122,8 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 		}
 		battery_current = m86_read(g, 0x14);
 		if (battery_current < 0)
-			return battery_current;
+			return battery_current == -ESHUTDOWN ?
+			       -EAGAIN : battery_current;
 		battery_current = (s16)battery_current;
 		supplied = power_supply_am_i_supplied(psy);
 		if (supplied < 0)
@@ -143,6 +149,9 @@ static void gauge_poll(struct work_struct *work)
 {
 	struct m86_gauge *g = container_of(to_delayed_work(work), struct m86_gauge, poll);
 
+	if (READ_ONCE(g->suspended))
+		return;
+
 	power_supply_changed(g->psy);
 	queue_delayed_work(system_power_efficient_wq, &g->poll, 5 * HZ);
 }
@@ -151,7 +160,8 @@ static void gauge_changed(struct power_supply *psy)
 {
 	struct m86_gauge *g = power_supply_get_drvdata(psy);
 
-	mod_delayed_work(system_power_efficient_wq, &g->poll, 0);
+	if (!READ_ONCE(g->suspended))
+		mod_delayed_work(system_power_efficient_wq, &g->poll, 0);
 }
 
 static void gauge_stop(void *data)
@@ -183,6 +193,7 @@ static int m86_probe(struct i2c_client *client)
 		return -ENOMEM;
 	g->client = client;
 	g->manufacturer = "Unknown";
+	i2c_set_clientdata(client, g);
 	ret = i2c_smbus_write_word_data(client, 0x00, 0x0008);
 	if (!ret) {
 		msleep(10);
@@ -213,6 +224,26 @@ static int m86_probe(struct i2c_client *client)
 	return 0;
 }
 
+static int m86_gauge_suspend(struct device *dev)
+{
+	struct m86_gauge *g = dev_get_drvdata(dev);
+
+	WRITE_ONCE(g->suspended, true);
+	cancel_delayed_work_sync(&g->poll);
+	return 0;
+}
+
+static int m86_gauge_resume(struct device *dev)
+{
+	struct m86_gauge *g = dev_get_drvdata(dev);
+
+	WRITE_ONCE(g->suspended, false);
+	mod_delayed_work(system_power_efficient_wq, &g->poll, 0);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(m86_gauge_pm_ops, m86_gauge_suspend, m86_gauge_resume);
+
 static const struct of_device_id m86_of[] = {
 	{ .compatible = "meizu,m86-bq27532-readonly" },
 	{}
@@ -223,6 +254,7 @@ static struct i2c_driver m86_driver = {
 	.driver = {
 		.name = "m86-bq27532-readonly",
 		.of_match_table = m86_of,
+		.pm = &m86_gauge_pm_ops,
 		/*
 		 * bq25890 holds this power supply through its phandle and keeps
 		 * polling it; unbinding would leave it calling a freed client.
