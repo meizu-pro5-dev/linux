@@ -692,17 +692,15 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 	 * with list_for_each_entry, so we assume no race condition
 	 * with regard to rndis_opts->bound access
 	 */
-	mutex_lock(&rndis_opts->lock);
-	gether_set_gadget(rndis_opts->net, cdev->gadget);
-	if (!rndis_opts->bound) {
-		status = gether_register_netdev(rndis_opts->net);
-		if (status) {
-			mutex_unlock(&rndis_opts->lock);
-			goto fail;
+	scoped_guard(mutex, &rndis_opts->lock) {
+		gether_set_gadget(rndis_opts->net, cdev->gadget);
+		if (!rndis_opts->bound) {
+			status = gether_register_netdev(rndis_opts->net);
+			if (status)
+				return status;
+			rndis_opts->bound = true;
 		}
-		rndis_opts->bound = true;
 	}
-	mutex_unlock(&rndis_opts->lock);
 
 	us = usb_gstrings_attach(cdev, rndis_strings,
 				 ARRAY_SIZE(rndis_string_defs));
