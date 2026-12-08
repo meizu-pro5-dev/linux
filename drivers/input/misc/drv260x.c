@@ -231,6 +231,10 @@ static void drv260x_worker(struct work_struct *work)
 					"Failed to set magnitude: %d\n", error);
 		}
 	} else {
+		/* Let closed-loop LRA active braking settle before standby. */
+		regmap_write(haptics->regmap, DRV260X_RT_PB_IN, 0);
+		usleep_range(5000, 6000);
+
 		error = regmap_write(haptics->regmap,
 				     DRV260X_MODE, DRV260X_STANDBY);
 		if (error)
@@ -245,14 +249,18 @@ static int drv260x_haptics_play(struct input_dev *input, void *data,
 				struct ff_effect *effect)
 {
 	struct drv260x_data *haptics = input_get_drvdata(input);
+	u16 mag = 0;
 
 	haptics->mode = DRV260X_LRA_NO_CAL_MODE;
 
-	/* Scale u16 magnitude into u8 register value */
+	/* Scale u16 magnitude into signed positive RTP (0x01..0x7f). */
 	if (effect->u.rumble.strong_magnitude > 0)
-		haptics->magnitude = effect->u.rumble.strong_magnitude >> 8;
+		mag = effect->u.rumble.strong_magnitude;
 	else if (effect->u.rumble.weak_magnitude > 0)
-		haptics->magnitude = effect->u.rumble.weak_magnitude >> 8;
+		mag = effect->u.rumble.weak_magnitude;
+
+	if (mag > 0)
+		haptics->magnitude = max_t(u8, 1, mag >> 9);
 	else
 		haptics->magnitude = 0;
 
@@ -292,11 +300,13 @@ static const struct reg_sequence drv260x_lra_init_regs[] = {
 	{ DRV260X_A_TO_V_MIN_OUT, DRV260X_AUDIO_HAPTICS_MIN_OUT_VOLT },
 	{ DRV260X_A_TO_V_MAX_OUT, DRV260X_AUDIO_HAPTICS_MAX_OUT_VOLT },
 	{ DRV260X_FEEDBACK_CTRL, DRV260X_FB_REG_LRA_MODE |
-		DRV260X_BRAKE_FACTOR_2X | DRV260X_LOOP_GAIN_MED |
+		DRV260X_BRAKE_FACTOR_4X | DRV260X_LOOP_GAIN_MED |
 		DRV260X_BEMF_GAIN_3 },
-	{ DRV260X_CTRL1, DRV260X_STARTUP_BOOST },
-	{ DRV260X_CTRL2, DRV260X_SAMP_TIME_250 },
-	{ DRV260X_CTRL3, DRV260X_NG_THRESH_2 | DRV260X_RTP_UNSIGNED_DATA | DRV260X_ANALOG_IN },
+	{ DRV260X_CTRL1, DRV260X_STARTUP_BOOST | 0x13 },
+	{ DRV260X_CTRL2, DRV260X_BIDIR_IN | DRV260X_BRAKE_STABILIZER |
+		DRV260X_SAMP_TIME_250 | DRV260X_BLANK_TIME_150 |
+		DRV260X_IDISS_TIME_150 },
+	{ DRV260X_CTRL3, DRV260X_NG_THRESH_4 },
 	{ DRV260X_CTRL4, DRV260X_AUTOCAL_TIME_500MS },
 };
 
