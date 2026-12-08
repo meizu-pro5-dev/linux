@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Preserve U-Boot's initrd placement while retaining the private m86 DT. */
-#define pr_fmt(fmt) "PRO5-INITRD-r2: " fmt
+/*
+ * Preserve S-Boot / U-Boot runtime handoff (memory, bootinfo, cmdline bootargs,
+ * and dynamic multi-format initrd) while retaining the private m86 DT.
+ *
+ * Bootargs merge order (written into builtin /chosen/bootargs before
+ * early_init_dt_scan):
+ *   1. Builtin exynos7420-m86.dts /chosen/bootargs base tokens (preserving
+ *      critical PRO 5 early bootargs such as earlycon, console=ttySAC0,
+ *      rdinit=/init, maxcpus=8, panic=5, oops=panic, drm.*), omitting any
+ *      token duplicated or overridden by firmware, and omitting Ubuntu-only
+ *      args (systemd.*, root=, splash, quiet) when firmware passes androidboot.*.
+ *   2. Firmware (S-Boot + boot.img/recovery.img BOARD_KERNEL_CMDLINE) tokens
+ *      in original order, with stock-3.10-incompatible tokens stripped
+ *      (no_console_suspend, console=ttyFIQ*) and internal duplicate/override
+ *      keys collapsed so the last value wins.
+ */
+#define pr_fmt(fmt) "PRO5-INITRD-r3: " fmt
 
 #include <linux/errno.h>
 #include <linux/init.h>
@@ -9,15 +24,32 @@
 #include <linux/libfdt.h>
 #include <linux/mm.h>
 #include <linux/sizes.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <asm/m86-initrd.h>
 #include <asm/page.h>
+#include <asm/setup.h>
 
 /* The conservative 3 GiB low map and 1 GiB high bank on 4 GiB SKUs. */
-#define M86_DRAM_START      0x40000000ULL
-#define M86_DRAM_END        0x100000000ULL
-#define M86_HIGH_DRAM_START 0x100000000ULL
-#define M86_HIGH_DRAM_MAX   0x40000000ULL
+#define M86_DRAM_START         0x40000000ULL
+#define M86_DRAM_END           0x100000000ULL
+#define M86_HIGH_DRAM_START    0x100000000ULL
+#define M86_HIGH_DRAM_MAX      0x40000000ULL
+
+#define M86_INITRD_MIN_SIZE    6ULL
+#define M86_INITRD_MAX_SIZE    SZ_64M
+#define M86_INITRD_MAGIC_LEN   6
+#define M86_MAX_CMDLINE_TOKENS 128
+
+struct m86_cmdline_tok {
+	const char *ptr;
+	size_t len;
+};
+
+static struct m86_cmdline_tok m86_fw_raw[M86_MAX_CMDLINE_TOKENS] __initdata;
+static struct m86_cmdline_tok m86_fw_toks[M86_MAX_CMDLINE_TOKENS] __initdata;
+static struct m86_cmdline_tok m86_bi_toks[M86_MAX_CMDLINE_TOKENS] __initdata;
+static char m86_merged_bootargs[COMMAND_LINE_SIZE] __initdata;
 
 static void __init m86_import_firmware_memory(void *builtin, const void *firmware)
 {
@@ -139,6 +171,247 @@ static void __init m86_import_firmware_bootinfo(void *builtin,
 	}
 }
 
+static bool __init m86_is_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static size_t __init m86_tokenize_cmdline(const char *s, size_t slen,
+					  struct m86_cmdline_tok *out,
+					  size_t max_toks)
+{
+	size_t i = 0, count = 0;
+
+	while (i < slen && s[i] != '\0') {
+		size_t start;
+		bool in_quote = false;
+
+		while (i < slen && s[i] != '\0' && m86_is_space(s[i]))
+			i++;
+		if (i >= slen || s[i] == '\0')
+			break;
+		start = i;
+		while (i < slen && s[i] != '\0') {
+			if (s[i] == '"')
+				in_quote = !in_quote;
+			else if (!in_quote && m86_is_space(s[i]))
+				break;
+			i++;
+		}
+		if (count < max_toks) {
+			out[count].ptr = s + start;
+			out[count].len = i - start;
+			count++;
+		}
+	}
+	return count;
+}
+
+static bool __init m86_tok_eq(const struct m86_cmdline_tok *t, const char *lit)
+{
+	size_t len = strlen(lit);
+
+	return t->len == len && !memcmp(t->ptr, lit, len);
+}
+
+static bool __init m86_tok_starts_with(const struct m86_cmdline_tok *t,
+				       const char *pfx)
+{
+	size_t plen = strlen(pfx);
+
+	return t->len >= plen && !memcmp(t->ptr, pfx, plen);
+}
+
+static bool __init m86_tok_same(const struct m86_cmdline_tok *a,
+				const struct m86_cmdline_tok *b)
+{
+	return a->len == b->len && !memcmp(a->ptr, b->ptr, a->len);
+}
+
+static size_t __init m86_tok_key_len(const struct m86_cmdline_tok *t)
+{
+	const char *eq = memchr(t->ptr, '=', t->len);
+
+	return eq ? (size_t)(eq - t->ptr + 1) : 0;
+}
+
+static bool __init m86_is_override_key(const struct m86_cmdline_tok *t)
+{
+	static const char * const keys[] __initconst = {
+		"root=",
+		"rdinit=",
+		"init=",
+		"earlycon=",
+		"loglevel=",
+		"panic=",
+		"oops=",
+		"maxcpus=",
+		"log_buf_len=",
+		"ro.hardware=",
+	};
+	size_t i;
+
+	if (m86_tok_starts_with(t, "androidboot.") && m86_tok_key_len(t))
+		return true;
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		if (m86_tok_starts_with(t, keys[i]))
+			return true;
+	}
+	return false;
+}
+
+static bool __init m86_tok_same_override_key(const struct m86_cmdline_tok *a,
+					     const struct m86_cmdline_tok *b)
+{
+	size_t ka = m86_tok_key_len(a);
+	size_t kb = m86_tok_key_len(b);
+
+	if (!ka || ka != kb)
+		return false;
+	if (!m86_is_override_key(a))
+		return false;
+	return !memcmp(a->ptr, b->ptr, ka);
+}
+
+static bool __init m86_drop_fw_token(const struct m86_cmdline_tok *t)
+{
+	/* Strip stock 3.10 S-Boot tokens incompatible with mainline 6.6 on PRO 5. */
+	if (m86_tok_eq(t, "no_console_suspend"))
+		return true;
+	if (m86_tok_starts_with(t, "console=ttyFIQ"))
+		return true;
+	return false;
+}
+
+static bool __init m86_is_ubuntu_only_token(const struct m86_cmdline_tok *t)
+{
+	return m86_tok_starts_with(t, "systemd.") ||
+	       m86_tok_starts_with(t, "root=") ||
+	       m86_tok_eq(t, "splash") ||
+	       m86_tok_eq(t, "quiet");
+}
+
+static bool __init m86_append_tok(char *dst, size_t *pos, size_t cap,
+				  const struct m86_cmdline_tok *t)
+{
+	size_t need = (*pos ? 1 : 0) + t->len;
+
+	if (*pos + need >= cap)
+		return false;
+	if (*pos)
+		dst[(*pos)++] = ' ';
+	memcpy(dst + *pos, t->ptr, t->len);
+	*pos += t->len;
+	dst[*pos] = '\0';
+	return true;
+}
+
+static void __init m86_import_firmware_bootargs(void *builtin,
+						const void *firmware)
+{
+	const char *fw_args, *bi_args;
+	int fw_chosen, bi_chosen, fw_len = 0, bi_len = 0, ret;
+	size_t fw_slen, bi_slen, raw_n, fw_n = 0, bi_n = 0, i, j, pos = 0;
+	bool fw_is_android = false, truncated = false;
+
+	fw_chosen = fdt_path_offset(firmware, "/chosen");
+	if (fw_chosen < 0)
+		return;
+	fw_args = fdt_getprop(firmware, fw_chosen, "bootargs", &fw_len);
+	if (!fw_args || fw_len <= 0) {
+		pr_notice("firmware bootargs: absent; keeping builtin bootargs\n");
+		return;
+	}
+	fw_slen = strnlen(fw_args, fw_len);
+	if (!fw_slen) {
+		pr_notice("firmware bootargs: empty; keeping builtin bootargs\n");
+		return;
+	}
+
+	raw_n = m86_tokenize_cmdline(fw_args, fw_slen, m86_fw_raw,
+				     ARRAY_SIZE(m86_fw_raw));
+	/* Filter stock-3.10-only tokens and collapse duplicates (last wins). */
+	for (i = 0; i < raw_n; i++) {
+		bool superseded = false;
+
+		if (m86_drop_fw_token(&m86_fw_raw[i]))
+			continue;
+		for (j = i + 1; j < raw_n; j++) {
+			if (m86_drop_fw_token(&m86_fw_raw[j]))
+				continue;
+			if (m86_tok_same(&m86_fw_raw[i], &m86_fw_raw[j]) ||
+			    m86_tok_same_override_key(&m86_fw_raw[i],
+						      &m86_fw_raw[j])) {
+				superseded = true;
+				break;
+			}
+		}
+		if (!superseded) {
+			if (m86_tok_starts_with(&m86_fw_raw[i], "androidboot."))
+				fw_is_android = true;
+			m86_fw_toks[fw_n++] = m86_fw_raw[i];
+		}
+	}
+
+	if (!fw_n) {
+		pr_notice("firmware bootargs: filtered to empty; keeping builtin bootargs\n");
+		return;
+	}
+
+	bi_chosen = fdt_path_offset(builtin, "/chosen");
+	if (bi_chosen < 0)
+		return;
+	bi_args = fdt_getprop(builtin, bi_chosen, "bootargs", &bi_len);
+	if (bi_args && bi_len > 0) {
+		bi_slen = strnlen(bi_args, bi_len);
+		bi_n = m86_tokenize_cmdline(bi_args, bi_slen, m86_bi_toks,
+					    ARRAY_SIZE(m86_bi_toks));
+	}
+
+	m86_merged_bootargs[0] = '\0';
+
+	/* 1. Builtin base tokens (unless overridden, duplicated, or Ubuntu-only on Android). */
+	for (i = 0; i < bi_n; i++) {
+		bool skip = false;
+
+		if (fw_is_android && m86_is_ubuntu_only_token(&m86_bi_toks[i]))
+			continue;
+		for (j = 0; j < fw_n; j++) {
+			if (m86_tok_same(&m86_bi_toks[i], &m86_fw_toks[j]) ||
+			    m86_tok_same_override_key(&m86_bi_toks[i],
+						      &m86_fw_toks[j])) {
+				skip = true;
+				break;
+			}
+		}
+		if (!skip && !m86_append_tok(m86_merged_bootargs, &pos,
+					     sizeof(m86_merged_bootargs),
+					     &m86_bi_toks[i])) {
+			truncated = true;
+			break;
+		}
+	}
+
+	/* 2. Filtered firmware / S-Boot / BOARD_KERNEL_CMDLINE tokens. */
+	for (j = 0; j < fw_n && !truncated; j++) {
+		if (!m86_append_tok(m86_merged_bootargs, &pos,
+				    sizeof(m86_merged_bootargs),
+				    &m86_fw_toks[j]))
+			truncated = true;
+	}
+
+	ret = fdt_setprop(builtin, bi_chosen, "bootargs", m86_merged_bootargs,
+			  pos + 1);
+	if (ret) {
+		pr_warn("failed to update builtin /chosen/bootargs (%d, len=%zu); keeping builtin bootargs\n",
+			ret, pos);
+		return;
+	}
+
+	pr_notice("merged bootargs (%zu bytes%s): %s\n",
+		  pos, truncated ? ", truncated" : "", m86_merged_bootargs);
+}
+
 static bool __init m86_dram_range(u64 start, u64 size)
 {
 	return size && start >= M86_DRAM_START && start < M86_DRAM_END &&
@@ -227,17 +500,42 @@ static int __init m86_reserved_conflict(const void *fdt, u64 start, u64 end)
 	return node == -FDT_ERR_NOTFOUND ? 0 : -EINVAL;
 }
 
+static const char * __init m86_detect_initrd_format(const unsigned char magic[M86_INITRD_MAGIC_LEN])
+{
+	if (magic[0] == 0x1f && magic[1] == 0x8b)
+		return "gzip";
+	if (magic[0] == 0xfd && magic[1] == 0x37 && magic[2] == 0x7a &&
+	    magic[3] == 0x58 && magic[4] == 0x5a && magic[5] == 0x00)
+		return "xz";
+	if (magic[0] == 0x5d && magic[1] == 0x00 && magic[2] == 0x00)
+		return "lzma";
+	if (magic[0] == 0x02 && magic[1] == 0x21 &&
+	    magic[2] == 0x4c && magic[3] == 0x18)
+		return "lz4-legacy";
+	if (magic[0] == 0x04 && magic[1] == 0x22 &&
+	    magic[2] == 0x4d && magic[3] == 0x18)
+		return "lz4-frame";
+	if (!memcmp(magic, "070701", 6))
+		return "cpio-newc";
+	if (!memcmp(magic, "070702", 6))
+		return "cpio-crc";
+	return NULL;
+}
+
 int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 				     phys_addr_t firmware_pa,
 				     phys_addr_t kernel_start,
 				     phys_addr_t kernel_end)
 {
 	const struct fdt_header *header;
-	const unsigned char *gzip;
+	const unsigned char *hdr;
 	const void *firmware = NULL;
-	u64 old_start, old_end, start, end, expected_size;
+	unsigned char magic[M86_INITRD_MAGIC_LEN];
+	u64 old_start, old_end, start = 0, end = 0, size;
 	u32 total;
 	int chosen, fw_chosen, start_width, end_width, fw_width, ret;
+	bool has_initrd = false;
+	const char *fmt;
 	const char *reason = "invalid embedded initrd properties";
 
 	if (fdt_check_header(builtin))
@@ -264,11 +562,6 @@ int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 	ret |= m86_set_address(builtin, chosen, "linux,initrd-end", 0, end_width);
 	if (ret)
 		return -EINVAL;
-	if (old_end <= old_start)
-		goto reject;
-	expected_size = old_end - old_start;
-	if (expected_size < 3)
-		goto reject;
 	reason = "kernel or embedded FDT outside bounded DRAM";
 	if (kernel_end <= kernel_start ||
 	    !m86_dram_range(kernel_start, kernel_end - kernel_start) ||
@@ -303,21 +596,48 @@ int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 	if (!firmware || fdt_totalsize(firmware) != total ||
 	    fdt_check_header(firmware))
 		goto reject;
-	fw_chosen = fdt_path_offset(firmware, "/chosen");
-	reason = "firmware chosen/initrd pair missing or not 32/64-bit cells";
-	if (fw_chosen < 0 ||
-	    m86_address(firmware, fw_chosen, "linux,initrd-start", &start, &fw_width) ||
-	    m86_address(firmware, fw_chosen, "linux,initrd-end", &end, &fw_width))
-		goto reject;
-	pr_notice("firmware initrd=[%#llx,%#llx) expected_size=%#llx\n",
-		  start, end, expected_size);
+
+	/*
+	 * Import memory banks, board_version, and merged cmdline bootargs before
+	 * initrd checks so they always apply even on ramdisk-less boots.
+	 */
 	m86_import_firmware_memory(builtin, firmware);
 	m86_import_firmware_bootinfo(builtin, firmware);
+	m86_import_firmware_bootargs(builtin, firmware);
+
+	/* Re-fetch /chosen offset in case fdt_setprop shifted structure offsets. */
+	chosen = fdt_path_offset(builtin, "/chosen");
+	if (chosen < 0) {
+		reason = "builtin /chosen lost after bootargs merge";
+		goto reject;
+	}
+
+	fw_chosen = fdt_path_offset(firmware, "/chosen");
+	if (fw_chosen >= 0 &&
+	    !m86_address(firmware, fw_chosen, "linux,initrd-start", &start, &fw_width) &&
+	    !m86_address(firmware, fw_chosen, "linux,initrd-end", &end, &fw_width))
+		has_initrd = true;
+
 	early_memunmap((void *)firmware, total);
 	firmware = NULL;
-	reason = "initrd range/length outside build contract";
-	if (end <= start || end - start != expected_size ||
-	    !m86_dram_range(start, end - start))
+
+	if (!has_initrd || (start == 0 && end == 0)) {
+		pr_notice("firmware FDT provides no initrd; initrd disabled\n");
+		return 0;
+	}
+
+	pr_notice("firmware initrd=[%#llx,%#llx) size=%#llx (%llu bytes)\n",
+		  start, end, end > start ? end - start : 0ULL,
+		  end > start ? end - start : 0ULL);
+
+	reason = "initrd end <= start or size outside [6 B, 64 MiB] bounds";
+	if (end <= start)
+		goto reject;
+	size = end - start;
+	if (size < M86_INITRD_MIN_SIZE || size > M86_INITRD_MAX_SIZE)
+		goto reject;
+	reason = "initrd range outside bounded low DRAM";
+	if (!m86_dram_range(start, size))
 		goto reject;
 	reason = "initrd overlaps kernel, firmware FDT or embedded FDT";
 	if (m86_overlap(start, end, kernel_start, kernel_end - kernel_start) ||
@@ -331,14 +651,21 @@ int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 	if ((start_width == 4 && start > U32_MAX) ||
 	    (end_width == 4 && end > U32_MAX))
 		goto reject;
-	reason = "initrd gzip signature unavailable or invalid";
-	gzip = early_memremap(start, 3);
-	if (!gzip)
+
+	reason = "cannot map initrd header";
+	hdr = early_memremap(start, M86_INITRD_MAGIC_LEN);
+	if (!hdr)
 		goto reject;
-	ret = gzip[0] == 0x1f && gzip[1] == 0x8b && gzip[2] == 8;
-	early_memunmap((void *)gzip, 3);
-	if (!ret)
-		goto reject;
+	memcpy(magic, hdr, sizeof(magic));
+	early_memunmap((void *)hdr, M86_INITRD_MAGIC_LEN);
+
+	fmt = m86_detect_initrd_format(magic);
+	if (!fmt) {
+		pr_err("reject: unsupported initrd magic %6ph; initrd disabled\n",
+		       magic);
+		return -EINVAL;
+	}
+
 	ret = m86_set_address(builtin, chosen, "linux,initrd-start", start, start_width);
 	ret |= m86_set_address(builtin, chosen, "linux,initrd-end", end, end_width);
 	if (ret) {
@@ -347,8 +674,8 @@ int __init m86_import_firmware_initrd(void *builtin, phys_addr_t builtin_pa,
 		reason = "in-place initrd update failed";
 		goto reject;
 	}
-	pr_notice("accepted initrd=[%#llx,%#llx) size=%#llx widths=%d/%d; private DT retained\n",
-		  start, end, end - start, start_width, end_width);
+	pr_notice("accepted initrd=[%#llx,%#llx) size=%llu (%#llx) format=%s widths=%d/%d; private DT retained\n",
+		  start, end, size, size, fmt, start_width, end_width);
 	return 0;
 
 reject:
