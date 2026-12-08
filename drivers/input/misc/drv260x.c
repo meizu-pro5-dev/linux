@@ -318,7 +318,30 @@ static const struct reg_sequence drv260x_erm_cal_regs[] = {
 static int drv260x_init(struct drv260x_data *haptics)
 {
 	int error;
-	unsigned int cal_buf;
+	unsigned int cal_buf, val;
+
+	/*
+	 * Allow the chip to wake after EN goes high in probe, then issue a
+	 * clean software reset so registers start from known power-on defaults
+	 * even after a hard PMIC reset or dirty warm reboot.
+	 */
+	usleep_range(1000, 1100);
+
+	error = regmap_write(haptics->regmap, DRV260X_MODE, DRV260X_DEV_RESET);
+	if (error) {
+		dev_err(&haptics->client->dev,
+			"Failed to reset device: %d\n", error);
+		return error;
+	}
+
+	error = regmap_read_poll_timeout(haptics->regmap, DRV260X_MODE,
+					 val, !(val & DRV260X_DEV_RESET),
+					 1000, 20000);
+	if (error) {
+		dev_err(&haptics->client->dev,
+			"Timed out waiting for device reset: %d\n", error);
+		return error;
+	}
 
 	error = regmap_write(haptics->regmap,
 			     DRV260X_RATED_VOLT, haptics->rated_voltage);

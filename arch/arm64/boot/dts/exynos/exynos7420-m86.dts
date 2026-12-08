@@ -1046,6 +1046,8 @@
 	touchscreen@49 {
 		compatible = "meizu,m86-fts";
 		reg = <0x49>;
+		vdd-supply = <&m86_touch_3v3>;
+		vddio-supply = <&m86_touch_1v8>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&m86_touch_irq_pin>;
 		interrupt-parent = <&gpa1>;

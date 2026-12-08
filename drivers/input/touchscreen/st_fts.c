@@ -11,6 +11,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm.h>
+#include <linux/regulator/consumer.h>
 #include <drm/drm_panel.h>
 
 #define FTS_FINGERS 10
@@ -261,12 +262,18 @@ static void m86_fts_disable(void *data)
 	mutex_unlock(&fts->lock);
 }
 
+static void m86_fts_regulator_disable(void *data)
+{
+	regulator_disable(data);
+}
+
 static int m86_fts_probe(struct i2c_client *client)
 {
 	const u8 id_cmd[] = { 0xb6, 0x00, 0x07 };
 	const u8 reset[] = { 0xb6, 0x00, 0x23, 0x01 };
 	const u8 disable[] = { 0xb6, 0x00, 0x1c, 0x00 };
 	const u8 enable[] = { 0xb6, 0x00, 0x1c, 0x41 };
+	struct regulator *vdd, *vddio;
 	struct m86_fts *fts;
 	u8 id[8];
 	int ret;
@@ -275,6 +282,32 @@ static int m86_fts_probe(struct i2c_client *client)
 		return -ENODEV;
 	if (client->irq <= 0)
 		return -EINVAL;
+	vdd = devm_regulator_get(&client->dev, "vdd");
+	if (IS_ERR(vdd))
+		return dev_err_probe(&client->dev, PTR_ERR(vdd),
+				     "failed to get vdd supply\n");
+	vddio = devm_regulator_get(&client->dev, "vddio");
+	if (IS_ERR(vddio))
+		return dev_err_probe(&client->dev, PTR_ERR(vddio),
+				     "failed to get vddio supply\n");
+	ret = regulator_enable(vdd);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to enable vdd supply\n");
+	ret = devm_add_action_or_reset(&client->dev, m86_fts_regulator_disable,
+				       vdd);
+	if (ret)
+		return ret;
+	ret = regulator_enable(vddio);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to enable vddio supply\n");
+	ret = devm_add_action_or_reset(&client->dev, m86_fts_regulator_disable,
+				       vddio);
+	if (ret)
+		return ret;
+	/* Wait for touch controller power-on settle before first I2C access. */
+	usleep_range(15000, 20000);
 	fts = devm_kzalloc(&client->dev, sizeof(*fts), GFP_KERNEL);
 	if (!fts)
 		return -ENOMEM;
