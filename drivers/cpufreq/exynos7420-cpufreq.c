@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/panic.h>
 #include <linux/pm_qos.h>
+#include <linux/rcupdate.h>
 #include <linux/reboot.h>
 #include <linux/regulator/consumer.h>
 #include <linux/smp.h>
@@ -735,16 +736,30 @@ static void m86_register_em(struct cpufreq_policy *policy)
 	 * exactly matching domain, including the complete frequency/power table.
 	 */
 	if (pd) {
+		struct em_perf_state *table;
+		bool match = true;
+
 		if (pd->nr_perf_states != c->nr ||
 		    !cpumask_equal(em_span_cpus(pd), policy->related_cpus))
 			goto invalid_em;
-		for (i = 0; i < c->nr; i++) {
-			unsigned long khz = c->opp[i].khz, power;
+		rcu_read_lock();
+		table = em_perf_state_from_pd(pd);
+		if (!table) {
+			match = false;
+		} else {
+			for (i = 0; i < c->nr; i++) {
+				unsigned long khz = c->opp[i].khz, power;
 
-			if (m86_em_power(get_cpu_device(policy->cpu), &power, &khz) ||
-			    pd->table[i].frequency != khz || pd->table[i].power != power)
-				goto invalid_em;
+				if (m86_em_power(get_cpu_device(policy->cpu), &power, &khz) ||
+				    table[i].frequency != khz || table[i].power != power) {
+					match = false;
+					break;
+				}
+			}
 		}
+		rcu_read_unlock();
+		if (!match)
+			goto invalid_em;
 		return;
 	}
 	ret = em_dev_register_perf_domain(get_cpu_device(policy->cpu), c->nr,

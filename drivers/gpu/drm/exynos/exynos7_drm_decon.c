@@ -196,10 +196,11 @@ static void decon_clear_channels(struct decon_context *ctx)
 {
 	unsigned int win, ch_enabled = 0;
 	u32 chmap = readl(ctx->regs + WINCHMAP0);
+	u32 val;
 
 	/* Check if any hardware window is enabled and unmap unused channels. */
 	for (win = 0; win < HW_WINDOWS_MAX; win++) {
-		u32 val = readl(ctx->regs + WINCON(win));
+		val = readl(ctx->regs + WINCON(win));
 
 		if (val & WINCONx_ENWIN) {
 			decon_shadow_protect_win(ctx, win, true);
