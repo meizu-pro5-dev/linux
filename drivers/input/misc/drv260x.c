@@ -334,6 +334,9 @@ static int drv260x_init(struct drv260x_data *haptics)
 		return error;
 	}
 
+	/* DRV2605 NACKs I2C during internal reset (~1 ms); wait before polling. */
+	usleep_range(2000, 3000);
+
 	error = regmap_read_poll_timeout(haptics->regmap, DRV260X_MODE,
 					 val, !(val & DRV260X_DEV_RESET),
 					 1000, 20000);
@@ -670,10 +673,12 @@ static void drv260x_shutdown(struct i2c_client *client)
 	usleep_range(1000, 1100);
 
 	error = regmap_write(haptics->regmap, DRV260X_MODE, DRV260X_DEV_RESET);
-	if (!error)
+	if (!error) {
+		usleep_range(2000, 3000);
 		error = regmap_read_poll_timeout(haptics->regmap, DRV260X_MODE,
 						 val, !(val & DRV260X_DEV_RESET),
 						 1000, 20000);
+	}
 	if (error)
 		dev_warn(&client->dev, "device reset failed: %d\n", error);
 
