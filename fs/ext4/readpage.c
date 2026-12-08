@@ -43,6 +43,7 @@
 #include <linux/writeback.h>
 #include <linux/backing-dev.h>
 #include <linux/pagevec.h>
+#include <linux/cleancache.h>
 
 #include "ext4.h"
 
@@ -296,7 +297,6 @@ int ext4_mpage_readpages(struct inode *inode,
 
 				if (ext4_map_blocks(NULL, inode, &map, 0) < 0) {
 				set_error_page:
-					folio_set_error(folio);
 					folio_zero_segment(folio, 0,
 							  folio_size(folio));
 					folio_unlock(folio);
@@ -342,6 +342,11 @@ int ext4_mpage_readpages(struct inode *inode,
 			}
 		} else if (fully_mapped) {
 			folio_set_mappedtodisk(folio);
+		}
+		if (fully_mapped && blocks_per_page == 1 &&
+		    !folio_test_uptodate(folio) && cleancache_get_page(&folio->page) == 0) {
+			folio_mark_uptodate(folio);
+			goto confused;
 		}
 
 		/*

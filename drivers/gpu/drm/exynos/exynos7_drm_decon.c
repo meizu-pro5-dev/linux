@@ -155,6 +155,28 @@ static void decon_disable_te_irq_nosync(struct decon_context *ctx)
 	spin_unlock_irqrestore(&ctx->te_lock, flags);
 }
 
+/**
+ * decon_shadow_protect_win() - disable updating values from shadow registers at vsync
+ *
+ * @ctx: display and enhancement controller context
+ * @win: window to protect registers for
+ * @protect: 1 to protect (disable updates)
+ */
+static void decon_shadow_protect_win(struct decon_context *ctx,
+				     unsigned int win, bool protect)
+{
+	u32 bits, val;
+
+	bits = SHADOWCON_WINx_PROTECT(win);
+
+	val = readl(ctx->regs + SHADOWCON);
+	if (protect)
+		val |= bits;
+	else
+		val &= ~bits;
+	writel(val, ctx->regs + SHADOWCON);
+}
+
 static void decon_wait_for_vblank(struct decon_context *ctx)
 {
 	atomic_set(&ctx->wait_vsync_event, 1);
@@ -180,14 +202,22 @@ static void decon_clear_channels(struct decon_context *ctx)
 		u32 val = readl(ctx->regs + WINCON(win));
 
 		if (val & WINCONx_ENWIN) {
+			decon_shadow_protect_win(ctx, win, true);
+
 			val &= ~WINCONx_ENWIN;
 			writel(val, ctx->regs + WINCON(win));
 			ch_enabled = 1;
+
+			decon_shadow_protect_win(ctx, win, false);
 		}
 		chmap &= ~WINCHMAP_MASK(win);
 		chmap |= WINCHMAP_DMA(0x7, win);
 	}
 	writel(chmap, ctx->regs + WINCHMAP0);
+
+	val = readl(ctx->regs + DECON_UPDATE);
+	val |= DECON_UPDATE_STANDALONE_F;
+	writel(val, ctx->regs + DECON_UPDATE);
 
 	/* Wait for vsync, as disable channel takes effect at next vsync */
 	if (ch_enabled)
@@ -536,28 +566,6 @@ static void decon_win_set_colkey(struct decon_context *ctx, unsigned int win)
 
 	writel(keycon0, ctx->regs + WKEYCON0_BASE(win));
 	writel(keycon1, ctx->regs + WKEYCON1_BASE(win));
-}
-
-/**
- * decon_shadow_protect_win() - disable updating values from shadow registers at vsync
- *
- * @ctx: display and enhancement controller context
- * @win: window to protect registers for
- * @protect: 1 to protect (disable updates)
- */
-static void decon_shadow_protect_win(struct decon_context *ctx,
-				     unsigned int win, bool protect)
-{
-	u32 bits, val;
-
-	bits = SHADOWCON_WINx_PROTECT(win);
-
-	val = readl(ctx->regs + SHADOWCON);
-	if (protect)
-		val |= bits;
-	else
-		val &= ~bits;
-	writel(val, ctx->regs + SHADOWCON);
 }
 
 static void decon_atomic_begin(struct exynos_drm_crtc *crtc)

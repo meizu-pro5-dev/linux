@@ -1701,10 +1701,8 @@ static int exynos_iommu_of_xlate(struct device *dev,
 
 	if (!owner) {
 		owner = kzalloc(sizeof(*owner), GFP_KERNEL);
-		if (!owner) {
-			put_device(&sysmmu->dev);
+		if (!owner)
 			return -ENOMEM;
-		}
 
 		INIT_LIST_HEAD(&owner->controllers);
 		dev_iommu_priv_set(dev, owner);

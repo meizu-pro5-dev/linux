@@ -2574,31 +2574,6 @@ static void dw_mci_pull_data64(struct dw_mci *host, void *buf, int cnt)
 	}
 }
 
-/*
- * Some dw_mmc devices have 64-bit FIFOs, but expect them to be
- * accessed using two 32-bit accesses. If such controller is used
- * with a 64-bit kernel, this has to be done explicitly.
- */
-static inline uint64_t mci_fifo_readq_32(void __iomem *addr)
-{
-	uint64_t ans;
-	uint32_t proxy[2];
-
-	proxy[0] = mci_fifo_readl(addr);
-	proxy[1] = mci_fifo_readl(addr + 4);
-	memcpy(&ans, proxy, 8);
-	return ans;
-}
-
-static inline void mci_fifo_writeq_32(void __iomem *addr, uint64_t value)
-{
-	uint32_t proxy[2];
-
-	memcpy(proxy, &value, 8);
-	mci_fifo_writel(addr, proxy[0]);
-	mci_fifo_writel(addr + 4, proxy[1]);
-}
-
 static void dw_mci_push_data64_32(struct dw_mci *host, void *buf, int cnt)
 {
 	struct mmc_data *data = host->data;
@@ -2612,7 +2587,7 @@ static void dw_mci_push_data64_32(struct dw_mci *host, void *buf, int cnt)
 		cnt -= len;
 
 		if (host->part_buf_count == 8) {
-			mci_fifo_writeq_32(host->fifo_reg, host->part_buf);
+			mci_fifo_l_writeq(host->fifo_reg, host->part_buf);
 			host->part_buf_count = 0;
 		}
 	}
@@ -2629,7 +2604,7 @@ static void dw_mci_push_data64_32(struct dw_mci *host, void *buf, int cnt)
 			cnt -= len;
 			/* push data from aligned buffer into fifo */
 			for (i = 0; i < items; ++i)
-				mci_fifo_writeq_32(host->fifo_reg, aligned_buf[i]);
+				mci_fifo_l_writeq(host->fifo_reg, aligned_buf[i]);
 		}
 	} else
 #endif
@@ -2637,7 +2612,7 @@ static void dw_mci_push_data64_32(struct dw_mci *host, void *buf, int cnt)
 		u64 *pdata = buf;
 
 		for (; cnt >= 8; cnt -= 8)
-			mci_fifo_writeq_32(host->fifo_reg, *pdata++);
+			mci_fifo_l_writeq(host->fifo_reg, *pdata++);
 		buf = pdata;
 	}
 	/* put anything remaining in the part_buf */
@@ -2646,7 +2621,7 @@ static void dw_mci_push_data64_32(struct dw_mci *host, void *buf, int cnt)
 		/* Push data if we have reached the expected data length */
 		if ((data->bytes_xfered + init_cnt) ==
 		    (data->blksz * data->blocks))
-			mci_fifo_writeq_32(host->fifo_reg, host->part_buf);
+			mci_fifo_l_writeq(host->fifo_reg, host->part_buf);
 	}
 }
 
@@ -2662,7 +2637,7 @@ static void dw_mci_pull_data64_32(struct dw_mci *host, void *buf, int cnt)
 			int i;
 
 			for (i = 0; i < items; ++i)
-				aligned_buf[i] = mci_fifo_readq_32(host->fifo_reg);
+				aligned_buf[i] = mci_fifo_l_readq(host->fifo_reg);
 
 			/* memcpy from aligned buffer into output buffer */
 			memcpy(buf, aligned_buf, len);
@@ -2675,11 +2650,11 @@ static void dw_mci_pull_data64_32(struct dw_mci *host, void *buf, int cnt)
 		u64 *pdata = buf;
 
 		for (; cnt >= 8; cnt -= 8)
-			*pdata++ = mci_fifo_readq_32(host->fifo_reg);
+			*pdata++ = mci_fifo_l_readq(host->fifo_reg);
 		buf = pdata;
 	}
 	if (cnt) {
-		host->part_buf = mci_fifo_readq_32(host->fifo_reg);
+		host->part_buf = mci_fifo_l_readq(host->fifo_reg);
 		dw_mci_pull_final_bytes(host, buf, cnt);
 	}
 }
@@ -3404,6 +3379,10 @@ int dw_mci_probe(struct dw_mci *host)
 	host->biu_clk = devm_clk_get(host->dev, "biu");
 	if (IS_ERR(host->biu_clk)) {
 		dev_dbg(host->dev, "biu clock not available\n");
+		ret = PTR_ERR(host->biu_clk);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+
 	} else {
 		ret = clk_prepare_enable(host->biu_clk);
 		if (ret) {
@@ -3415,6 +3394,10 @@ int dw_mci_probe(struct dw_mci *host)
 	host->ciu_clk = devm_clk_get(host->dev, "ciu");
 	if (IS_ERR(host->ciu_clk)) {
 		dev_dbg(host->dev, "ciu clock not available\n");
+		ret = PTR_ERR(host->ciu_clk);
+		if (ret == -EPROBE_DEFER)
+			goto err_clk_biu;
+
 		host->bus_hz = host->pdata->bus_hz;
 	} else {
 		ret = clk_prepare_enable(host->ciu_clk);
