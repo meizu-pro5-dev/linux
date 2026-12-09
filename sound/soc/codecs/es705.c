@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Audience ES705 Audio DSP driver (SPI control + DHWPT ASoC pass-through DAI)
+ * Audience ES705 Audio DSP driver (SPI control + DHWPT / PDM mic routing DAI)
  *
- * Boots the ES705 over SPI on first audio prepare so /lib/firmware is available
- * on the root filesystem, then places it into Direct Hardware Pass-Through
- * (Port D <-> Port A).
+ * Boots the ES705 over SPI on first audio prepare so /vendor/firmware is
+ * available on the root filesystem, places it into Direct Hardware Pass-Through
+ * (Port D <-> Port A), and exposes the "ES705 Route" kcontrol for switching
+ * between DHWPT and 48 kHz built-in PDM microphone / VoIP DSP routes.
  */
 
+#include <linux/build_bug.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -18,28 +21,67 @@
 #include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 
-#define ES_SYNC_ACK		0x80000000
-#define ES_SPI_SBL_SYNC_CMD	0x80000000
-#define ES_SPI_SBL_SYNC_ACK	0x8000FFFF
-#define ES_SPI_SYNC_CMD		0x0000
-#define ES_SPI_SYNC_ACK		0x0000
-#define ES_SPI_BOOT_CMD		0x0001
-#define ES_SPI_BOOT_ACK		0x0001
-#define ES705_FW_NAME		"audience-es705-fw.bin"
+#define ES_SYNC_ACK			0x80000000
+#define ES_SPI_SBL_SYNC_CMD		0x80000000
+#define ES_SPI_SBL_SYNC_ACK		0x8000FFFF
+#define ES_SPI_SYNC_CMD			0x0000
+#define ES_SPI_SYNC_ACK			0x0000
+#define ES_SPI_BOOT_CMD			0x0001
+#define ES_SPI_BOOT_ACK			0x0001
+#define ES_SET_EVENT_RESP_RISING	0x901a0004
+#define ES_GET_EVENT_CMD		0x806d0000
+#define ES_MASK_INTR_EVENT		0x0000ffff
+#define ES_NO_EVENT			0x0000
+#define ES_EVENT_ROUTE_RECOVER		0x0008
+#define ES705_CMD_NO_RESP		BIT(28)
+#define ES705_CMD_INVALID_RESP_MASK	0xffff0000
+#define ES705_CMD_INVALID_RESP		0xffff0000
+#define ES705_FW_NAME			"audience-es705-fw.bin"
 
 /*
  * Bounce buffer and firmware chunk size. Each spi_write() incurs ~5.8 ms
  * of PIO transfer overhead on s3c64xx SPI, so 4 KiB keeps boot ~1.1 s.
  */
-#define ES705_SPI_PACKET	4096
+#define ES705_SPI_PACKET		4096
+#define ES705_CMD_POLL_RETRIES		120
+#define ES705_CMD_SEND_RETRIES		3
 
-#define ES705_RATES		SNDRV_PCM_RATE_8000_192000
-#define ES705_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | \
-				 SNDRV_PCM_FMTBIT_S20_3LE | \
-				 SNDRV_PCM_FMTBIT_S24_LE | \
-				 SNDRV_PCM_FMTBIT_S32_LE)
+#define ES705_RATES			SNDRV_PCM_RATE_8000_192000
+#define ES705_FORMATS			(SNDRV_PCM_FMTBIT_S16_LE | \
+					 SNDRV_PCM_FMTBIT_S20_3LE | \
+					 SNDRV_PCM_FMTBIT_S24_LE | \
+					 SNDRV_PCM_FMTBIT_S32_LE)
+
+enum es705_route {
+	ES705_ROUTE_DHWPT = 0,
+	ES705_ROUTE_BOARD_MIC,
+	ES705_ROUTE_BOARD_MIC_NS,
+	ES705_ROUTE_BOARD_MIC_DRC,
+	ES705_ROUTE_VOIP_HANDSET,
+	ES705_ROUTE_VOIP_SPEAKER,
+	ES705_ROUTE_MAX,
+};
+
+#define ES705_ROUTE_NONE		(-1)
+
+static const char * const es705_route_texts[] = {
+	[ES705_ROUTE_DHWPT]		= "DHWPT",
+	[ES705_ROUTE_BOARD_MIC]		= "Board Mic",
+	[ES705_ROUTE_BOARD_MIC_NS]	= "Board Mic NS",
+	[ES705_ROUTE_BOARD_MIC_DRC]	= "Board Mic DRC",
+	[ES705_ROUTE_VOIP_HANDSET]	= "VoIP Handset",
+	[ES705_ROUTE_VOIP_SPEAKER]	= "VoIP Speaker",
+};
+
+static_assert(ARRAY_SIZE(es705_route_texts) == ES705_ROUTE_MAX);
+
+struct es705_route_desc {
+	const u32 *cmds;
+	size_t num_cmds;
+};
 
 struct es705_priv {
 	struct spi_device *spi;
@@ -49,11 +91,15 @@ struct es705_priv {
 	struct regulator *vdd_core;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *wakeup_gpio;
-	struct mutex lock; /* Serializes SPI traffic and power/boot state */
+	struct mutex lock; /* Serializes SPI traffic, routing, and power/boot state */
 	u8 *spi_buf;
+	int irq;
 	bool clks_on;
 	bool vdd_on;
 	bool booted;
+	enum es705_route desired_route;
+	int active_route;
+	unsigned int stream_rate[2];
 };
 
 static int es705_set_clocks(struct es705_priv *es705, bool on)
@@ -83,7 +129,10 @@ static int es705_set_clocks(struct es705_priv *es705, bool on)
 
 static void es705_halt_locked(struct es705_priv *es705)
 {
+	lockdep_assert_held(&es705->lock);
+
 	es705->booted = false;
+	es705->active_route = ES705_ROUTE_NONE;
 
 	if (es705->reset_gpio)
 		gpiod_set_value_cansleep(es705->reset_gpio, 0);
@@ -176,8 +225,8 @@ static int es705_spi_cmd(struct es705_priv *es705, u32 cmd, u32 *resp)
 	struct device *dev = es705->dev;
 	__be32 cmd_be = cpu_to_be32(cmd);
 	__be16 resp16 = 0, resp16_lo = 0;
-	bool no_resp = (cmd & BIT(28));
-	int ret, retry = 60;
+	bool no_resp = !!(cmd & ES705_CMD_NO_RESP);
+	int ret, retry = ES705_CMD_POLL_RETRIES;
 
 	*resp = 0;
 
@@ -211,7 +260,7 @@ static int es705_spi_cmd(struct es705_priv *es705, u32 cmd, u32 *resp)
 
 			*resp = ((u32)be16_to_cpu(resp16) << 16) | be16_to_cpu(resp16_lo);
 
-			if ((*resp & 0xffff0000) == 0xffff0000) {
+			if ((*resp & ES705_CMD_INVALID_RESP_MASK) == ES705_CMD_INVALID_RESP) {
 				dev_err(dev, "ES705 rejected cmd 0x%08x (resp 0x%08x)\n",
 					cmd, *resp);
 				return -EINVAL;
@@ -226,36 +275,129 @@ static int es705_spi_cmd(struct es705_priv *es705, u32 cmd, u32 *resp)
 	return -ETIMEDOUT;
 }
 
-static const u32 es705_dhwpt_cmds[] = {
-	0x904e0000, /* smooth rate to 0 */
+static int es705_send_cmd_block_locked(struct es705_priv *es705,
+				       const u32 *cmds, size_t num_cmds)
+{
+	struct device *dev = es705->dev;
+	size_t i;
+
+	lockdep_assert_held(&es705->lock);
+
+	for (i = 0; i < num_cmds; i++) {
+		u32 cmd = cmds[i];
+		u32 resp = 0;
+		int attempt, ret = 0;
+
+		for (attempt = 0; attempt < ES705_CMD_SEND_RETRIES; attempt++) {
+			ret = es705_spi_cmd(es705, cmd, &resp);
+			if (ret == -EINVAL)
+				return ret;
+
+			if (ret == 0 && !(cmd & ES705_CMD_NO_RESP) &&
+			    (resp & 0xffff0000) != (cmd & 0xffff0000)) {
+				dev_warn(dev,
+					 "ES705 cmd 0x%08x unexpected resp 0x%08x (attempt %d/%d)\n",
+					 cmd, resp, attempt + 1, ES705_CMD_SEND_RETRIES);
+				ret = -EIO;
+			}
+
+			if (ret == 0)
+				break;
+
+			if (attempt + 1 < ES705_CMD_SEND_RETRIES)
+				usleep_range(3000, 5000);
+		}
+
+		if (ret < 0) {
+			dev_err(dev, "Failed to send ES705 cmd 0x%08x: %d\n", cmd, ret);
+			return ret;
+		}
+
+		dev_dbg(dev, "ES705 cmd 0x%08x -> resp 0x%08x\n", cmd, resp);
+		usleep_range(5000, 6000);
+	}
+
+	return 0;
+}
+
+static const u32 es705_stop_route_cmds[] = {
+	0x904e0000, /* Smooth rate to 0 */
 	0x903101f7, /* Preset 503: Port A slave */
 	0x90310200, /* Preset 512: Port D slave */
 	0x90310482, /* Preset 1154: Inactive DSP route */
-	0x80620008, /* Stop voice call algo */
+	0x80620008, /* Stop voice/media algo */
+};
+
+static const u32 es705_route_dhwpt_cmds[] = {
+	0x904e0000, /* Smooth rate to 0 */
+	0x903101f7, /* Preset 503: Port A slave */
+	0x90310200, /* Preset 512: Port D slave */
+	0x90310482, /* Preset 1154: Inactive DSP route */
+	0x80620008, /* Stop voice/media algo */
 	0x805200f3, /* DHWPT: Port D to A, clock from Port D */
 };
 
-static int es705_enable_dhwpt(struct es705_priv *es705)
-{
-	struct device *dev = es705->dev;
-	u32 resp = 0;
-	int i, ret;
+static const u32 es705_route_board_mic_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz (Port D remains slave) */
+	0x90310a3d, /* Preset 2621: Stereo PDM2+PDM3 record + full-duplex UI/music PB */
+	0x8031028e, /* Preset 654: Avalon Record 24K NR-OFF (+25 dB digital mic gain) */
+};
 
-	for (i = 0; i < ARRAY_SIZE(es705_dhwpt_cmds); i++) {
-		ret = es705_spi_cmd(es705, es705_dhwpt_cmds[i], &resp);
-		if (ret < 0) {
-			dev_err(dev, "Failed to send ES705 DHWPT cmd 0x%08x: %d\n",
-				es705_dhwpt_cmds[i], ret);
-			return ret;
-		}
-		dev_dbg(dev, "ES705 DHWPT cmd 0x%08x -> resp 0x%08x\n",
-			es705_dhwpt_cmds[i], resp);
-		usleep_range(2000, 5000);
-	}
+static const u32 es705_route_board_mic_ns_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x90310a3d, /* Preset 2621: Stereo PDM2+PDM3 record + full-duplex UI/music PB */
+	0x8031028d, /* Preset 653: Avalon Record 24K NS-ON (10 dB NS) */
+};
 
-	dev_info(dev, "ES705 DHWPT active (Port D <-> Port A pass-through)\n");
-	return 0;
-}
+static const u32 es705_route_board_mic_drc_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x90310a3d, /* Preset 2621: Stereo PDM2+PDM3 record + full-duplex UI/music PB */
+	0x80310290, /* Preset 656: Avalon Record 24K NR-OFF + DRC-ON */
+};
+
+static const u32 es705_route_voip_handset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x9031041b, /* Preset 1051: 48 kHz 2-Mic CT VoIP + far-end PB */
+	0x8031022a, /* Preset 554: CT 2-Mic NS+AEC algo */
+};
+
+static const u32 es705_route_voip_speaker_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x9031044d, /* Preset 1101: 48 kHz 2-Mic FT VoIP + AEC speaker-ref */
+	0x8031039d, /* Preset 925: FT 2-Mic NS+AEC algo */
+};
+
+static const struct es705_route_desc es705_routes[ES705_ROUTE_MAX] = {
+	[ES705_ROUTE_DHWPT] = {
+		.cmds		= es705_route_dhwpt_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_dhwpt_cmds),
+	},
+	[ES705_ROUTE_BOARD_MIC] = {
+		.cmds		= es705_route_board_mic_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_board_mic_cmds),
+	},
+	[ES705_ROUTE_BOARD_MIC_NS] = {
+		.cmds		= es705_route_board_mic_ns_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_board_mic_ns_cmds),
+	},
+	[ES705_ROUTE_BOARD_MIC_DRC] = {
+		.cmds		= es705_route_board_mic_drc_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_board_mic_drc_cmds),
+	},
+	[ES705_ROUTE_VOIP_HANDSET] = {
+		.cmds		= es705_route_voip_handset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_handset_cmds),
+	},
+	[ES705_ROUTE_VOIP_SPEAKER] = {
+		.cmds		= es705_route_voip_speaker_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_speaker_cmds),
+	},
+};
 
 static int es705_sbl_handshake(struct es705_priv *es705)
 {
@@ -320,7 +462,7 @@ static int es705_sbl_handshake(struct es705_priv *es705)
 	return -EIO;
 }
 
-static int es705_boot_and_dhwpt(struct es705_priv *es705)
+static int es705_boot_locked(struct es705_priv *es705)
 {
 	struct spi_device *spi = es705->spi;
 	struct device *dev = es705->dev;
@@ -334,7 +476,7 @@ static int es705_boot_and_dhwpt(struct es705_priv *es705)
 
 	ret = request_firmware(&fw, ES705_FW_NAME, dev);
 	if (ret) {
-		dev_err(dev, "ES705 firmware /lib/firmware/%s unavailable: %d\n",
+		dev_err(dev, "ES705 firmware %s unavailable: %d\n",
 			ES705_FW_NAME, ret);
 		return ret;
 	}
@@ -381,12 +523,26 @@ static int es705_boot_and_dhwpt(struct es705_priv *es705)
 		goto err_halt;
 	}
 
-	ret = es705_enable_dhwpt(es705);
+	if (es705->irq > 0) {
+		int ev_ret = es705_spi_cmd(es705, ES_SET_EVENT_RESP_RISING, &resp);
+
+		if (ev_ret < 0)
+			dev_warn(dev, "Failed to configure ES705 IRQ event response: %d\n",
+				 ev_ret);
+	}
+
+	/*
+	 * Always initialize into DHWPT so Port D is configured as slave (#512)
+	 * before any subsequent non-DHWPT capture/VoIP route is loaded.
+	 */
+	ret = es705_send_cmd_block_locked(es705, es705_route_dhwpt_cmds,
+					  ARRAY_SIZE(es705_route_dhwpt_cmds));
 	if (ret)
 		goto err_halt;
 
 	es705->booted = true;
-	dev_info(dev, "ES705 booted with %zu-byte firmware in %lld ms\n",
+	es705->active_route = ES705_ROUTE_DHWPT;
+	dev_info(dev, "ES705 booted with %zu-byte firmware in %lld ms (DHWPT active)\n",
 		 fw->size, ktime_ms_delta(ktime_get(), start));
 	release_firmware(fw);
 	return 0;
@@ -398,6 +554,217 @@ err_fw:
 	return ret;
 }
 
+static int es705_apply_route_locked(struct es705_priv *es705,
+				    enum es705_route target,
+				    bool allow_recover)
+{
+	struct device *dev = es705->dev;
+	const struct es705_route_desc *desc;
+	int ret;
+
+	lockdep_assert_held(&es705->lock);
+
+	if (target >= ES705_ROUTE_MAX)
+		return -EINVAL;
+
+	if (es705->active_route == (int)target)
+		return 0;
+
+	desc = &es705_routes[target];
+
+	/* Tear down an active non-DHWPT DSP route before loading another one. */
+	if (target != ES705_ROUTE_DHWPT &&
+	    es705->active_route != ES705_ROUTE_DHWPT &&
+	    es705->active_route != ES705_ROUTE_NONE) {
+		ret = es705_send_cmd_block_locked(es705, es705_stop_route_cmds,
+						  ARRAY_SIZE(es705_stop_route_cmds));
+		if (ret < 0)
+			goto err_route;
+		es705->active_route = ES705_ROUTE_NONE;
+	}
+
+	ret = es705_send_cmd_block_locked(es705, desc->cmds, desc->num_cmds);
+	if (ret < 0)
+		goto err_route;
+
+	es705->active_route = target;
+	dev_info(dev, "ES705 route active: %s\n", es705_route_texts[target]);
+	return 0;
+
+err_route:
+	if (allow_recover && (ret == -ETIMEDOUT || ret == -EIO)) {
+		int boot_ret;
+
+		dev_warn(dev, "ES705 route '%s' failed (%d), attempting cold recovery\n",
+			 es705_route_texts[target], ret);
+		es705_halt_locked(es705);
+		boot_ret = es705_boot_locked(es705);
+		if (boot_ret < 0) {
+			dev_err(dev, "ES705 cold recovery boot failed: %d\n", boot_ret);
+			return boot_ret;
+		}
+		if (target == ES705_ROUTE_DHWPT)
+			return 0;
+
+		return es705_apply_route_locked(es705, target, false);
+	}
+
+	/*
+	 * Best-effort return to DHWPT so Port D <-> Port A playback is not left
+	 * stranded after a failed route transition.
+	 */
+	if (es705->booted && target != ES705_ROUTE_DHWPT) {
+		int dhwpt_ret;
+
+		dhwpt_ret = es705_send_cmd_block_locked(es705,
+							es705_route_dhwpt_cmds,
+							ARRAY_SIZE(es705_route_dhwpt_cmds));
+		if (dhwpt_ret == 0) {
+			es705->active_route = ES705_ROUTE_DHWPT;
+		} else {
+			dev_err(dev, "ES705 DHWPT fallback failed (%d), halting DSP\n",
+				dhwpt_ret);
+			es705_halt_locked(es705);
+		}
+	} else if (es705->booted) {
+		es705_halt_locked(es705);
+	}
+
+	return ret;
+}
+
+static unsigned int es705_active_non_48k_rate_locked(struct es705_priv *es705)
+{
+	lockdep_assert_held(&es705->lock);
+
+	if (es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK] &&
+	    es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK] != 48000)
+		return es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK];
+	if (es705->stream_rate[SNDRV_PCM_STREAM_CAPTURE] &&
+	    es705->stream_rate[SNDRV_PCM_STREAM_CAPTURE] != 48000)
+		return es705->stream_rate[SNDRV_PCM_STREAM_CAPTURE];
+
+	return 0;
+}
+
+static int es705_route_get(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&es705->lock);
+	ucontrol->value.enumerated.item[0] = es705->desired_route;
+	mutex_unlock(&es705->lock);
+
+	return 0;
+}
+
+static int es705_route_put(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(component);
+	unsigned int val = ucontrol->value.enumerated.item[0];
+	unsigned int conflict_rate;
+	enum es705_route route;
+	int ret;
+
+	if (val >= ES705_ROUTE_MAX)
+		return -EINVAL;
+
+	route = (enum es705_route)val;
+
+	mutex_lock(&es705->lock);
+
+	if (route != ES705_ROUTE_DHWPT) {
+		conflict_rate = es705_active_non_48k_rate_locked(es705);
+		if (conflict_rate) {
+			dev_warn(es705->dev,
+				 "Cannot select ES705 route '%s' while stream is active at %u Hz\n",
+				 es705_route_texts[route], conflict_rate);
+			mutex_unlock(&es705->lock);
+			return -EBUSY;
+		}
+	}
+
+	if (route == es705->desired_route &&
+	    (!es705->booted || es705->active_route == (int)route)) {
+		mutex_unlock(&es705->lock);
+		return 0;
+	}
+
+	if (!es705->booted) {
+		es705->desired_route = route;
+		mutex_unlock(&es705->lock);
+		return 1;
+	}
+
+	ret = es705_apply_route_locked(es705, route, true);
+	if (ret == 0) {
+		es705->desired_route = route;
+		mutex_unlock(&es705->lock);
+		return 1;
+	}
+
+	es705->desired_route = es705->active_route != ES705_ROUTE_NONE ?
+			       (enum es705_route)es705->active_route :
+			       ES705_ROUTE_DHWPT;
+	mutex_unlock(&es705->lock);
+	return ret;
+}
+
+static SOC_ENUM_SINGLE_EXT_DECL(es705_route_enum, es705_route_texts);
+
+static const struct snd_kcontrol_new es705_snd_controls[] = {
+	SOC_ENUM_EXT("ES705 Route", es705_route_enum,
+		     es705_route_get, es705_route_put),
+};
+
+static int es705_dai_hw_params(struct snd_pcm_substream *substream,
+			       struct snd_pcm_hw_params *params,
+			       struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+	unsigned int rate = params_rate(params);
+	int ret = 0;
+
+	mutex_lock(&es705->lock);
+	if (es705->desired_route != ES705_ROUTE_DHWPT && rate != 48000) {
+		dev_err(es705->dev,
+			"ES705 route '%s' requires 48000 Hz (got %u Hz)\n",
+			es705_route_texts[es705->desired_route], rate);
+		ret = -EINVAL;
+		goto out;
+	}
+	es705->stream_rate[substream->stream] = rate;
+out:
+	mutex_unlock(&es705->lock);
+	return ret;
+}
+
+static int es705_dai_hw_free(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	es705->stream_rate[substream->stream] = 0;
+	mutex_unlock(&es705->lock);
+
+	return 0;
+}
+
+static void es705_dai_shutdown(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	es705->stream_rate[substream->stream] = 0;
+	mutex_unlock(&es705->lock);
+}
+
 static int es705_dai_prepare(struct snd_pcm_substream *substream,
 			     struct snd_soc_dai *dai)
 {
@@ -405,15 +772,30 @@ static int es705_dai_prepare(struct snd_pcm_substream *substream,
 	int ret = 0;
 
 	mutex_lock(&es705->lock);
-	if (!es705->booted)
-		ret = es705_boot_and_dhwpt(es705);
-	mutex_unlock(&es705->lock);
+	if (!es705->booted) {
+		ret = es705_boot_locked(es705);
+		if (ret < 0)
+			goto out;
+	}
 
+	if (es705->active_route != (int)es705->desired_route) {
+		ret = es705_apply_route_locked(es705, es705->desired_route, true);
+		if (ret < 0)
+			es705->desired_route =
+				es705->active_route != ES705_ROUTE_NONE ?
+				(enum es705_route)es705->active_route :
+				ES705_ROUTE_DHWPT;
+	}
+out:
+	mutex_unlock(&es705->lock);
 	return ret;
 }
 
 static const struct snd_soc_dai_ops es705_dai_ops = {
-	.prepare = es705_dai_prepare,
+	.hw_params	= es705_dai_hw_params,
+	.hw_free	= es705_dai_hw_free,
+	.shutdown	= es705_dai_shutdown,
+	.prepare	= es705_dai_prepare,
 };
 
 static struct snd_soc_dai_driver es705_dai = {
@@ -437,15 +819,19 @@ static struct snd_soc_dai_driver es705_dai = {
 
 static const struct snd_soc_dapm_widget es705_dapm_widgets[] = {
 	SND_SOC_DAPM_INPUT("PORTA IN"),
+	SND_SOC_DAPM_INPUT("ES705 DMIC"),
 	SND_SOC_DAPM_OUTPUT("PORTA OUT"),
 };
 
 static const struct snd_soc_dapm_route es705_dapm_routes[] = {
 	{ "PORTA OUT", NULL, "DHWPT Playback" },
 	{ "DHWPT Capture", NULL, "PORTA IN" },
+	{ "DHWPT Capture", NULL, "ES705 DMIC" },
 };
 
 static const struct snd_soc_component_driver es705_component_driver = {
+	.controls		= es705_snd_controls,
+	.num_controls		= ARRAY_SIZE(es705_snd_controls),
 	.dapm_widgets		= es705_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(es705_dapm_widgets),
 	.dapm_routes		= es705_dapm_routes,
@@ -453,6 +839,58 @@ static const struct snd_soc_component_driver es705_component_driver = {
 	.use_pmdown_time	= 1,
 	.endianness		= 1,
 };
+
+static irqreturn_t es705_irq_thread(int irq, void *data)
+{
+	struct es705_priv *es705 = data;
+	struct device *dev = es705->dev;
+	u32 resp = 0;
+	u16 event;
+	int ret;
+
+	mutex_lock(&es705->lock);
+	if (!es705->booted)
+		goto out;
+
+	ret = es705_spi_cmd(es705, ES_GET_EVENT_CMD, &resp);
+	if (ret < 0) {
+		dev_warn(dev, "ES705 IRQ event query failed: %d\n", ret);
+		goto out;
+	}
+
+	if ((resp & 0xffff0000) != ES_GET_EVENT_CMD) {
+		dev_warn(dev, "ES705 IRQ unexpected event resp 0x%08x\n", resp);
+		goto out;
+	}
+
+	event = resp & ES_MASK_INTR_EVENT;
+	if (event == ES_EVENT_ROUTE_RECOVER &&
+	    es705->active_route != ES705_ROUTE_DHWPT &&
+	    es705->active_route != ES705_ROUTE_NONE) {
+		enum es705_route target = (enum es705_route)es705->active_route;
+
+		dev_warn(dev, "ES705 route recovery event (0x%04x), re-applying '%s'\n",
+			 event, es705_route_texts[target]);
+		es705->active_route = ES705_ROUTE_NONE;
+		ret = es705_apply_route_locked(es705, target, true);
+		if (ret < 0) {
+			dev_err(dev, "ES705 route recovery for '%s' failed: %d\n",
+				es705_route_texts[target], ret);
+			es705->desired_route =
+				es705->active_route != ES705_ROUTE_NONE ?
+				(enum es705_route)es705->active_route :
+				ES705_ROUTE_DHWPT;
+		}
+	} else if (event != ES_NO_EVENT) {
+		dev_dbg(dev, "ES705 IRQ event 0x%04x (active='%s')\n", event,
+			es705->active_route != ES705_ROUTE_NONE ?
+			es705_route_texts[es705->active_route] : "none");
+	}
+
+out:
+	mutex_unlock(&es705->lock);
+	return IRQ_HANDLED;
+}
 
 static void es705_cleanup(void *data)
 {
@@ -490,6 +928,9 @@ static int es705_spi_probe(struct spi_device *spi)
 
 	es705->spi = spi;
 	es705->dev = dev;
+	es705->irq = spi->irq;
+	es705->desired_route = ES705_ROUTE_DHWPT;
+	es705->active_route = ES705_ROUTE_NONE;
 	mutex_init(&es705->lock);
 	spi_set_drvdata(spi, es705);
 
@@ -522,9 +963,21 @@ static int es705_spi_probe(struct spi_device *spi)
 		return dev_err_probe(dev, PTR_ERR(es705->wakeup_gpio),
 				     "failed to get wakeup GPIO\n");
 
+	/* Register halt cleanup before IRQ so devm frees the IRQ first on remove. */
 	ret = devm_add_action_or_reset(dev, es705_cleanup, es705);
 	if (ret)
 		return ret;
+
+	if (es705->irq > 0) {
+		ret = devm_request_threaded_irq(dev, es705->irq, NULL,
+						es705_irq_thread,
+						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+						"es705", es705);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to request IRQ %d\n",
+					     es705->irq);
+	}
 
 	return devm_snd_soc_register_component(dev, &es705_component_driver,
 					       &es705_dai, 1);
