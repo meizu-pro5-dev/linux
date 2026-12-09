@@ -44,6 +44,9 @@
 #define ARIZONA_TST_CAP_CLAMP   0x1
 
 #define ARIZONA_HPDET_MAX 10000
+#define ARIZONA_HPDET_MIN_OHM 33
+#define ARIZONA_HPDET_MAX_RETRIES 6
+#define ARIZONA_HPDET_RETRY_DELAY_MS 500
 
 #define HPDET_DEBOUNCE 500
 #define DEFAULT_MICD_TIMEOUT 2000
@@ -569,6 +572,38 @@ static irqreturn_t arizona_hpdet_irq(int irq, void *data)
 	else if (ret < 0)
 		goto done;
 
+	/*
+	 * Slow jack insertion can transiently read a short (<=33 ohms) or
+	 * open circuit (>=10000 ohms). Retry up to 6 times at 500 ms intervals
+	 * before storing impedance and reporting headphone/line-out presence.
+	 */
+	if ((reading <= ARIZONA_HPDET_MIN_OHM || reading >= ARIZONA_HPDET_MAX) &&
+	    arizona->hpdet_retries < ARIZONA_HPDET_MAX_RETRIES) {
+		arizona->hpdet_retries++;
+		dev_dbg(arizona->dev,
+			"HPDET reading %d ohms unsettled, retry %u/%u\n",
+			reading, arizona->hpdet_retries,
+			ARIZONA_HPDET_MAX_RETRIES);
+		info->num_hpdet_res = 0;
+		arizona_extcon_hp_clamp(info, false);
+		if (id_gpio)
+			gpio_set_value_cansleep(id_gpio, 0);
+		if (info->hpdet_active) {
+			pm_runtime_put_autosuspend(arizona->dev);
+			info->hpdet_active = false;
+		}
+		queue_delayed_work(system_power_efficient_wq,
+				   &info->hpdet_work,
+				   msecs_to_jiffies(ARIZONA_HPDET_RETRY_DELAY_MS));
+		goto out;
+	}
+
+	reading = clamp_t(int, reading, 0, ARIZONA_HPDET_MAX);
+	WRITE_ONCE(arizona->hp_impedance, reading);
+	dev_info(arizona->dev, "Headphone impedance %d ohms (retries=%u)\n",
+		 reading, arizona->hpdet_retries);
+	arizona_call_notifiers(arizona, ARIZONA_NOTIFY_HPDET_DONE, &reading);
+
 	/* Report high impedence cables as line outputs */
 	if (reading >= 5000)
 		report = SND_JACK_LINEOUT;
@@ -624,6 +659,8 @@ static void arizona_identify_headphone(struct arizona_priv *info)
 	info->hpdet_active = true;
 
 	arizona_stop_mic(info);
+
+	arizona_call_notifiers(arizona, ARIZONA_NOTIFY_JACK_PRE_HPDET, NULL);
 
 	arizona_extcon_hp_clamp(info, true);
 
@@ -976,7 +1013,14 @@ static void arizona_hpdet_work(struct work_struct *work)
 						hpdet_work.work);
 
 	mutex_lock(&info->lock);
-	arizona_start_hpdet_acc_id(info);
+	if (!info->jack || !(info->jack->status & SND_JACK_MECHANICAL)) {
+		mutex_unlock(&info->lock);
+		return;
+	}
+	if (info->arizona->pdata.hpdet_acc_id)
+		arizona_start_hpdet_acc_id(info);
+	else
+		arizona_identify_headphone(info);
 	mutex_unlock(&info->lock);
 }
 
@@ -1071,6 +1115,10 @@ static irqreturn_t arizona_jackdet(int irq, void *data)
 		dev_dbg(arizona->dev, "Detected jack\n");
 		snd_soc_jack_report(info->jack, SND_JACK_MECHANICAL, SND_JACK_MECHANICAL);
 
+		WRITE_ONCE(arizona->hp_impedance, 0);
+		arizona->hpdet_retries = 0;
+		arizona_call_notifiers(arizona, ARIZONA_NOTIFY_JACK_PRE_HPDET, NULL);
+
 		info->detecting = true;
 		info->mic = false;
 		info->jack_flips = 0;
@@ -1090,6 +1138,10 @@ static irqreturn_t arizona_jackdet(int irq, void *data)
 					   ARIZONA_JD1_DB, 0);
 	} else {
 		dev_dbg(arizona->dev, "Detected jack removal\n");
+
+		WRITE_ONCE(arizona->hp_impedance, 0);
+		arizona->hpdet_retries = 0;
+		arizona_call_notifiers(arizona, ARIZONA_NOTIFY_JACK_REMOVED, NULL);
 
 		arizona_stop_mic(info);
 
@@ -1639,6 +1691,8 @@ static int arizona_jack_disable_jack_detect(struct arizona_priv *info)
 	regmap_update_bits(arizona->regmap, ARIZONA_JACK_DETECT_ANALOGUE,
 			   ARIZONA_JD1_ENA, 0);
 	arizona_clk32k_disable(arizona);
+	WRITE_ONCE(arizona->hp_impedance, 0);
+	arizona->hpdet_retries = 0;
 	info->jack = NULL;
 
 	return 0;

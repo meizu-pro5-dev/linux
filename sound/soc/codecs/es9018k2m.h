@@ -47,4 +47,14 @@
 
 #define ES9018K2M_SYSCLK_MCLK			1
 
+struct snd_soc_component;
+
+enum es9018k2m_jack_event {
+	ES9018K2M_JACK_PRE_HPDET = 0,
+	ES9018K2M_JACK_REMOVED,
+};
+
+void es9018k2m_jack_notify(struct snd_soc_component *comp,
+			   enum es9018k2m_jack_event event);
+
 #endif /* _ES9018K2M_H */

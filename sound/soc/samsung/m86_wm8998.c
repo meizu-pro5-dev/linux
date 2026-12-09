@@ -14,15 +14,18 @@
 #include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/regmap.h>
 #include <linux/soc/samsung/exynos7420-bus-qos.h>
+#include <sound/control.h>
 #include <sound/jack.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#include <linux/mfd/arizona/core.h>
 #include <linux/mfd/arizona/registers.h>
 #include "i2s.h"
 #include "../codecs/wm8998.h"
@@ -30,6 +33,7 @@
 
 #define MCLK_RATE		24000000U
 #define M86_MAX_DAI_LINKS	3
+#define M86_HP_IMPEDANCE_MAX	10000
 
 struct m86_machine_priv {
 	struct snd_soc_card card;
@@ -44,6 +48,8 @@ struct m86_machine_priv {
 	struct snd_soc_dai_link_component spk_codecs[1];
 	struct snd_soc_pcm_stream speaker_params;
 	struct snd_soc_component *component;
+	struct snd_soc_component *hifi_component;
+	struct arizona *arizona;
 	unsigned int sysclk_rate;
 	unsigned int fll_rate; /* FLL1 output currently programmed, 0 = off */
 	struct device_node *cpu_np;
@@ -62,6 +68,9 @@ struct m86_machine_priv {
 	struct mutex qos_lock; /* Protects CPU/MIF QoS request updates */
 	/* 3.5 mm jack, detected by the WM8998 JD1/MICDET accessory logic */
 	struct snd_soc_jack jack;
+	struct notifier_block jack_nb;
+	bool jack_nb_registered;
+	struct snd_kcontrol *hp_imp_kctl;
 };
 
 static struct snd_soc_jack_pin m86_jack_pins[] = {
@@ -406,12 +415,78 @@ static const struct snd_soc_ops m86_speaker_ops = {
 	.startup = m86_speaker_startup,
 };
 
+static int m86_hp_impedance_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = M86_HP_IMPEDANCE_MAX;
+	return 0;
+}
+
+static int m86_hp_impedance_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(card);
+	int imp = 0;
+
+	if (priv->arizona)
+		imp = clamp_t(int, READ_ONCE(priv->arizona->hp_impedance),
+			      0, M86_HP_IMPEDANCE_MAX);
+
+	ucontrol->value.integer.value[0] = imp;
+	return 0;
+}
+
+static int m86_arizona_jack_notify(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	struct m86_machine_priv *priv = container_of(nb, struct m86_machine_priv,
+						     jack_nb);
+
+	switch (event) {
+	case ARIZONA_NOTIFY_JACK_PRE_HPDET:
+		if (priv->hifi_component)
+			es9018k2m_jack_notify(priv->hifi_component,
+					      ES9018K2M_JACK_PRE_HPDET);
+		break;
+	case ARIZONA_NOTIFY_JACK_REMOVED:
+		if (priv->hifi_component)
+			es9018k2m_jack_notify(priv->hifi_component,
+					      ES9018K2M_JACK_REMOVED);
+		if (priv->hp_imp_kctl && priv->card.snd_card)
+			snd_ctl_notify(priv->card.snd_card,
+				       SNDRV_CTL_EVENT_MASK_VALUE,
+				       &priv->hp_imp_kctl->id);
+		break;
+	case ARIZONA_NOTIFY_HPDET_DONE:
+		if (priv->hp_imp_kctl && priv->card.snd_card)
+			snd_ctl_notify(priv->card.snd_card,
+				       SNDRV_CTL_EVENT_MASK_VALUE,
+				       &priv->hp_imp_kctl->id);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
 static const struct snd_kcontrol_new m86_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Headphone"),
 	SOC_DAPM_PIN_SWITCH("Earpiece"),
 	SOC_DAPM_PIN_SWITCH("Speaker"),
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
 	SOC_DAPM_PIN_SWITCH("Main Mic"),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Headphone Impedance",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.info = m86_hp_impedance_info,
+		.get = m86_hp_impedance_get,
+	},
 };
 
 static const struct snd_soc_dapm_widget m86_dapm_widgets[] = {
@@ -430,7 +505,18 @@ static int m86_late_probe(struct snd_soc_card *card)
 	int ret;
 
 	priv->component = aif1_dai->component;
+	priv->arizona = dev_get_drvdata(priv->component->dev->parent);
 	priv->sysclk_rate = 24576000;
+
+	if (priv->hifi_cpu_np && priv->hifi_np) {
+		struct snd_soc_pcm_runtime *hifi_rtd =
+			snd_soc_get_pcm_runtime(card, &card->dai_link[1]);
+
+		if (hifi_rtd)
+			priv->hifi_component = asoc_rtd_to_codec(hifi_rtd, 0)->component;
+	}
+
+	priv->hp_imp_kctl = snd_soc_card_get_kcontrol(card, "Headphone Impedance");
 
 	ret = snd_soc_dai_set_sysclk(aif1_dai, ARIZONA_CLK_SYSCLK, 0, 0);
 	if (ret < 0) {
@@ -454,8 +540,24 @@ static int m86_late_probe(struct snd_soc_card *card)
 		return ret;
 	}
 
+	if (priv->arizona) {
+		priv->jack_nb.notifier_call = m86_arizona_jack_notify;
+		ret = blocking_notifier_chain_register(&priv->arizona->notifier,
+						       &priv->jack_nb);
+		if (ret) {
+			dev_err(card->dev, "Failed to register jack notifier: %d\n", ret);
+			return ret;
+		}
+		priv->jack_nb_registered = true;
+	}
+
 	ret = snd_soc_component_set_jack(priv->component, &priv->jack, NULL);
 	if (ret) {
+		if (priv->jack_nb_registered && priv->arizona) {
+			blocking_notifier_chain_unregister(&priv->arizona->notifier,
+							   &priv->jack_nb);
+			priv->jack_nb_registered = false;
+		}
 		dev_err(card->dev, "Failed to enable jack detection: %d\n", ret);
 		return ret;
 	}
@@ -470,6 +572,12 @@ static int m86_card_remove(struct snd_soc_card *card)
 
 	if (priv->component)
 		snd_soc_component_set_jack(priv->component, NULL, NULL);
+
+	if (priv->jack_nb_registered && priv->arizona) {
+		blocking_notifier_chain_unregister(&priv->arizona->notifier,
+						   &priv->jack_nb);
+		priv->jack_nb_registered = false;
+	}
 
 	return 0;
 }

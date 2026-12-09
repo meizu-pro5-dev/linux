@@ -139,6 +139,8 @@ struct arizona {
 
 	bool hpdet_clamp;
 	unsigned int hp_ena;
+	int hp_impedance;
+	unsigned int hpdet_retries;
 
 	struct mutex clk_lock;
 	int clk32k_ref;
@@ -158,6 +160,11 @@ struct arizona {
 
 	struct blocking_notifier_head notifier;
 };
+
+/* Jack / HPDET notifier events emitted on arizona->notifier */
+#define ARIZONA_NOTIFY_JACK_PRE_HPDET     0x10
+#define ARIZONA_NOTIFY_JACK_REMOVED       0x11
+#define ARIZONA_NOTIFY_HPDET_DONE         0x12
 
 static inline int arizona_call_notifiers(struct arizona *arizona,
 					 unsigned long event,

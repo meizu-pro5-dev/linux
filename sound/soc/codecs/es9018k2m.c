@@ -10,10 +10,12 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
@@ -37,13 +39,17 @@ static const struct reg_default es9018k2m_reg_defaults[] = {
 	{ 12, 0x5a },
 	{ 13, 0x40 },
 	{ 14, 0x8a },
-	{ 15, 0x20 },
-	{ 16, 0x20 },
+	{ 15, 0x00 },
+	{ 16, 0x00 },
 	{ 17, 0xff },
 	{ 18, 0xff },
 	{ 19, 0xff },
 	{ 20, 0x7f },
 	{ 21, 0x00 },
+	{ 22, 0x00 },
+	{ 23, 0x00 },
+	{ 24, 0x00 },
+	{ 25, 0x00 },
 };
 
 /* Flyme OS custom FIR filter coefficients (byte-identical to vendor driver) */
@@ -96,9 +102,16 @@ struct es9018k2m_priv {
 	bool is_v_version;
 	u32 board_version;
 	bool invert_mute_sel;
+
+	struct delayed_work discharge_work;
+	bool discharge_pending;
+	unsigned long discharge_until;
+	bool jack_removed;
 };
 
-#define ES9018K2M_MUTE_VER2	5
+#define ES9018K2M_MUTE_VER2		5
+#define ES9018K2M_OPA_DISCHARGE_MS	300
+#define ES9018K2M_HPDET_SETTLE_MS	100
 
 static void es9018k2m_set_mute(struct es9018k2m_priv *priv, bool muted)
 {
@@ -212,8 +225,46 @@ static int es9018k2m_load_custom_fir(struct es9018k2m_priv *priv)
 	if (ret)
 		return ret;
 
-	/* Enable custom FIR: bit 0 = enable, bit 2 = cosine stage 2 -> 0x05 */
-	return regmap_write(priv->regmap, ES9018K2M_PROGRAM_FIR_CONTROL, 0x05);
+	/*
+	 * Enable custom FIR: bit 0 = enable, bit 2 = 0 (sine stage 2 -> 0x01),
+	 * matching Flyme 5.1.5.0 audio.primary.m86.so ("stage2 filter type"=0).
+	 */
+	return regmap_write(priv->regmap, ES9018K2M_PROGRAM_FIR_CONTROL, 0x01);
+}
+
+static int es9018k2m_apply_tuning_locked(struct es9018k2m_priv *priv)
+{
+	int ret;
+
+	if (!priv->power_state)
+		return 0;
+
+	/*
+	 * Stock Flyme 5.1.5.0 ES9018K2M tuning (audio.primary.m86.so):
+	 * - IIR enabled (Reg 0x15[2]=0), IIR bandwidth 47.44 kHz (Reg 0x07[3:2]=0)
+	 * - THD Compensation enabled (Reg 0x0D[6]=0)
+	 * - 2nd Harmonic Compensation = 0 (Reg 0x16/0x17 = 0x00)
+	 * - 3rd Harmonic Compensation = -2 / 0xFE (Reg 0x18=0x00, Reg 0x19=0xFE)
+	 */
+	ret = regmap_update_bits(priv->regmap, ES9018K2M_INPUT_SELECT, 0x04, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET, 0x0c, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(priv->regmap, ES9018K2M_THD_COMPENSATION, 0x40, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(priv->regmap, ES9018K2M_2_HARMONIC_COMPENSATION_0, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(priv->regmap, ES9018K2M_2_HARMONIC_COMPENSATION_1, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(priv->regmap, ES9018K2M_3_HARMONIC_COMPENSATION_0, 0x00);
+	if (ret)
+		return ret;
+	return regmap_write(priv->regmap, ES9018K2M_3_HARMONIC_COMPENSATION_1, 0xfe);
 }
 
 static int es9018k2m_apply_filter(struct es9018k2m_priv *priv)
@@ -230,6 +281,11 @@ static int es9018k2m_apply_filter(struct es9018k2m_priv *priv)
 		return regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET,
 					  0x60, priv->filter_mode << 5);
 	}
+
+	/* Stock Flyme sets built-in Filter Shape = Fast Roll-Off (0) with Custom FIR */
+	ret = regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET, 0x60, 0x00);
+	if (ret)
+		return ret;
 
 	return es9018k2m_load_custom_fir(priv);
 }
@@ -293,9 +349,65 @@ static int es9018k2m_apply_gain_locked(struct es9018k2m_priv *priv)
 	return 0;
 }
 
+static void es9018k2m_schedule_discharge_locked(struct es9018k2m_priv *priv)
+{
+	unsigned long delay = msecs_to_jiffies(ES9018K2M_OPA_DISCHARGE_MS);
+
+	priv->discharge_pending = true;
+	priv->discharge_until = jiffies + delay;
+	mod_delayed_work(system_wq, &priv->discharge_work, delay);
+}
+
+static void es9018k2m_finish_discharge_locked(struct es9018k2m_priv *priv,
+					      bool unmute)
+{
+	if (!priv->discharge_pending)
+		return;
+
+	if (time_before(jiffies, priv->discharge_until)) {
+		unsigned int rem_ms = jiffies_to_msecs(priv->discharge_until - jiffies);
+
+		if (rem_ms > 0)
+			msleep(rem_ms);
+	}
+
+	priv->discharge_pending = false;
+	priv->out_select = false;
+	es9018k2m_set_outsel(priv, false);
+	usleep_range(1000, 1500);
+	if (unmute && !priv->jack_removed) {
+		es9018k2m_set_mute(priv, false);
+		usleep_range(1000, 1500);
+	}
+}
+
+static void es9018k2m_discharge_work(struct work_struct *work)
+{
+	struct es9018k2m_priv *priv = container_of(work, struct es9018k2m_priv,
+						   discharge_work.work);
+
+	mutex_lock(&priv->lock);
+	if (!priv->discharge_pending || priv->power_state || priv->stream_active) {
+		mutex_unlock(&priv->lock);
+		return;
+	}
+
+	priv->discharge_pending = false;
+	priv->out_select = false;
+	es9018k2m_set_outsel(priv, false);
+	usleep_range(1000, 1500);
+	if (!priv->jack_removed) {
+		es9018k2m_set_mute(priv, false);
+		usleep_range(1000, 1500);
+	}
+	mutex_unlock(&priv->lock);
+}
+
 /*
  * Must be called with priv->lock held.
  * Performs pop-free power-up / power-down of ES9018K2M + TI OPA1612.
+ * Callers enabling power must have already called cancel_delayed_work_sync()
+ * on priv->discharge_work before acquiring priv->lock.
  */
 static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 {
@@ -306,6 +418,7 @@ static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 		return 0;
 
 	if (enable) {
+		priv->discharge_pending = false;
 		regcache_cache_only(priv->regmap, false);
 
 		/* Mute analog switch and assert VCCA (low_gain_gpio=1) with bank settle delay */
@@ -327,6 +440,11 @@ static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 
 		regcache_mark_dirty(priv->regmap);
 		ret = regcache_sync(priv->regmap);
+		if (ret)
+			goto err_power_on;
+
+		/* Apply stock THD/harmonic compensation and IIR settings */
+		ret = es9018k2m_apply_tuning_locked(priv);
 		if (ret)
 			goto err_power_on;
 
@@ -355,8 +473,11 @@ static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable)
 
 err_power_on:
 		dev_err(priv->dev, "Failed to power on ES9018K2M hardware: %d\n", ret);
-		/* Keep mute_gpio = 1 (muted) to protect headphones/speakers */
+		/* Keep mute_gpio asserted across OPA1612 rail discharge */
 		priv->power_state = false;
+		priv->out_select = false;
+		es9018k2m_set_outsel(priv, false);
+		usleep_range(1000, 1500);
 		gpiod_set_value_cansleep(priv->reset_gpio, 0);
 		gpiod_set_value_cansleep(priv->osc48k_gpio, 0);
 		usleep_range(1000, 1500);
@@ -367,6 +488,7 @@ err_power_on:
 		gpiod_set_value_cansleep(priv->dvdd18_gpio, 0);
 		regcache_mark_dirty(priv->regmap);
 		regcache_cache_only(priv->regmap, true);
+		es9018k2m_schedule_discharge_locked(priv);
 		return ret;
 	} else {
 		/* Pop-free power-off sequence */
@@ -389,12 +511,16 @@ err_power_on:
 		usleep_range(1000, 1500);
 		gpiod_set_value_cansleep(priv->open_gpio, 0);
 		gpiod_set_value_cansleep(priv->dvdd18_gpio, 0);
-		es9018k2m_set_mute(priv, false);
-		usleep_range(1000, 1500);
 
 		priv->power_state = false;
 		regcache_mark_dirty(priv->regmap);
 		regcache_cache_only(priv->regmap, true);
+
+		/*
+		 * Keep mute_gpio asserted for 300ms while OPA1612 +/-5V rails
+		 * discharge (mirrors stock op_en_work), then unmute cleanly.
+		 */
+		es9018k2m_schedule_discharge_locked(priv);
 	}
 	return 0;
 }
@@ -409,7 +535,8 @@ static void es9018k2m_select_output_locked(struct es9018k2m_priv *priv, bool hif
 	priv->out_select = hifi;
 	es9018k2m_set_outsel(priv, hifi);
 	usleep_range(5000, 6000);
-	es9018k2m_set_mute(priv, false);
+	if (hifi || !priv->jack_removed)
+		es9018k2m_set_mute(priv, false);
 }
 
 static const DECLARE_TLV_DB_SCALE(es9018k2m_vol_tlv, -12750, 50, 1);
@@ -433,6 +560,7 @@ static int es9018k2m_power_switch_put(struct snd_kcontrol *kcontrol,
 	bool changed = false;
 	int ret = 0;
 
+	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	priv->manual_power = enable;
 	if ((enable || priv->stream_active) != priv->power_state) {
@@ -443,6 +571,10 @@ static int es9018k2m_power_switch_put(struct snd_kcontrol *kcontrol,
 			return ret;
 		}
 		changed = true;
+	} else if (priv->discharge_pending) {
+		unsigned long rem = time_before(jiffies, priv->discharge_until) ?
+				    priv->discharge_until - jiffies : 0;
+		mod_delayed_work(system_wq, &priv->discharge_work, rem);
 	}
 	mutex_unlock(&priv->lock);
 	return changed ? 1 : 0;
@@ -469,7 +601,10 @@ static int es9018k2m_path_put(struct snd_kcontrol *kcontrol,
 	bool val = !!ucontrol->value.enumerated.item[0];
 	bool changed = false;
 
+	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
+	if (priv->discharge_pending)
+		es9018k2m_finish_discharge_locked(priv, !val);
 	if (val != priv->out_select) {
 		es9018k2m_select_output_locked(priv, val);
 		changed = true;
@@ -598,6 +733,7 @@ static int es9018k2m_dai_startup(struct snd_pcm_substream *substream,
 	struct es9018k2m_priv *priv = snd_soc_component_get_drvdata(comp);
 	int ret = 0;
 
+	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	priv->stream_active = true;
 	ret = es9018k2m_hw_power_locked(priv, true);
@@ -654,6 +790,9 @@ static int es9018k2m_set_dai_sysclk(struct snd_soc_dai *dai,
 
 			regcache_mark_dirty(priv->regmap);
 			ret = regcache_sync(priv->regmap);
+			if (ret)
+				goto err_sysclk;
+			ret = es9018k2m_apply_tuning_locked(priv);
 			if (ret)
 				goto err_sysclk;
 			ret = es9018k2m_apply_gain_locked(priv);
@@ -841,6 +980,63 @@ static struct snd_soc_dai_driver es9018k2m_dai = {
 	.symmetric_rate = 1,
 };
 
+void es9018k2m_jack_notify(struct snd_soc_component *comp,
+			   enum es9018k2m_jack_event event)
+{
+	struct es9018k2m_priv *priv;
+	bool need_settle = false;
+
+	if (!comp)
+		return;
+
+	priv = snd_soc_component_get_drvdata(comp);
+	if (!priv)
+		return;
+
+	cancel_delayed_work_sync(&priv->discharge_work);
+	mutex_lock(&priv->lock);
+
+	switch (event) {
+	case ES9018K2M_JACK_PRE_HPDET:
+		need_settle = priv->jack_removed || priv->out_select ||
+			      priv->discharge_pending;
+		priv->jack_removed = false;
+
+		if (priv->discharge_pending) {
+			es9018k2m_finish_discharge_locked(priv, true);
+		} else {
+			if (priv->out_select) {
+				es9018k2m_set_mute(priv, true);
+				usleep_range(1000, 1500);
+			}
+			priv->out_select = false;
+			es9018k2m_set_outsel(priv, false);
+			usleep_range(1000, 1500);
+			es9018k2m_set_mute(priv, false);
+			usleep_range(1000, 1500);
+		}
+		break;
+
+	case ES9018K2M_JACK_REMOVED:
+		priv->jack_removed = true;
+		if (priv->discharge_pending &&
+		    !time_before(jiffies, priv->discharge_until))
+			priv->discharge_pending = false;
+		es9018k2m_set_mute(priv, true);
+		usleep_range(1000, 1500);
+		priv->out_select = false;
+		es9018k2m_set_outsel(priv, false);
+		usleep_range(1000, 1500);
+		break;
+	}
+
+	mutex_unlock(&priv->lock);
+
+	if (need_settle)
+		msleep(ES9018K2M_HPDET_SETTLE_MS);
+}
+EXPORT_SYMBOL_GPL(es9018k2m_jack_notify);
+
 static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -856,6 +1052,7 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 
 	priv->dev = dev;
 	mutex_init(&priv->lock);
+	INIT_DELAYED_WORK(&priv->discharge_work, es9018k2m_discharge_work);
 	priv->filter_mode = 3; /* Default to Meizu Custom FIR */
 	priv->sysclk = 49152000;
 	priv->master = true;
@@ -960,10 +1157,17 @@ static void es9018k2m_i2c_remove(struct i2c_client *i2c)
 {
 	struct es9018k2m_priv *priv = i2c_get_clientdata(i2c);
 
+	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	if (priv->power_state)
 		es9018k2m_hw_power_locked(priv, false);
+	priv->discharge_pending = false;
 	mutex_unlock(&priv->lock);
+
+	cancel_delayed_work_sync(&priv->discharge_work);
+	es9018k2m_set_outsel(priv, false);
+	usleep_range(1000, 1500);
+	es9018k2m_set_mute(priv, false);
 }
 
 static const struct of_device_id es9018k2m_of_match[] = {
