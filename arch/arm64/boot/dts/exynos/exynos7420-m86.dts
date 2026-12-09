@@ -1315,6 +1315,7 @@
 			label = "USB-C";
 			power-role = "dual";
 			data-role = "dual";
+			try-power-role = "sink";
 			/*
 			 * FUSB302 is PD 2.0 silicon: a PD 3.0 Get_Source_Cap_Extended
 			 * from a PD 3.0 host ends in a Hard Reset loop every ~1.2 s.
