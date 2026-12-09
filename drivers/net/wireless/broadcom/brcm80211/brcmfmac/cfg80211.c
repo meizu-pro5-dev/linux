@@ -6436,7 +6436,9 @@ done:
 	cfg80211_roamed(ndev, &roam_info, GFP_KERNEL);
 	brcmf_dbg(CONN, "Report roaming result\n");
 
-	if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_1X && profile->is_ft) {
+	if ((profile->use_fwsup == BRCMF_PROFILE_FWSUP_1X && profile->is_ft) ||
+	    profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK ||
+	    profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE) {
 		cfg80211_port_authorized(ndev, profile->bssid, NULL, 0, GFP_KERNEL);
 		brcmf_dbg(CONN, "Report port authorized\n");
 	}
@@ -6486,6 +6488,13 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		cfg80211_connect_done(ndev, &conn_params, GFP_KERNEL);
 		brcmf_dbg(CONN, "Report connect result - connection %s\n",
 			  completed ? "succeeded" : "failed");
+		if (completed &&
+		    (profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK ||
+		     profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE)) {
+			cfg80211_port_authorized(ndev, profile->bssid,
+						 NULL, 0, GFP_KERNEL);
+			brcmf_dbg(CONN, "Report port authorized\n");
+		}
 	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return 0;
@@ -6600,6 +6609,12 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 				  &ifp->vif->sme_state);
 		else
 			brcmf_bss_connect_done(cfg, ndev, e, false);
+	} else if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_1X &&
+		   e->event_code == BRCMF_E_PSK_SUP &&
+		   e->status == BRCMF_E_STATUS_FWSUP_COMPLETED) {
+		cfg80211_port_authorized(ndev, profile->bssid, NULL, 0,
+					 GFP_KERNEL);
+		brcmf_dbg(CONN, "Report port authorized\n");
 	}
 
 	return err;
