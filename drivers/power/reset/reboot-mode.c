@@ -19,24 +19,35 @@ struct mode_info {
 	struct list_head list;
 };
 
-static unsigned int get_reboot_mode_magic(struct reboot_mode_driver *reboot,
-					  const char *cmd)
+static bool get_reboot_mode_magic(struct reboot_mode_driver *reboot,
+				  const char *cmd, unsigned int *magic)
 {
 	const char *normal = "normal";
-	int magic = 0;
 	struct mode_info *info;
 
-	if (!cmd)
+	if (!cmd || !*cmd)
 		cmd = normal;
 
 	list_for_each_entry(info, &reboot->head, list) {
 		if (!strcmp(info->mode, cmd)) {
-			magic = info->magic;
-			break;
+			*magic = info->magic;
+			return true;
 		}
 	}
 
-	return magic;
+	/* Fall back to "normal" for unknown reboot reasons (e.g. "userrequested")
+	 * so a stale recovery/fastboot magic in SYSIP_DAT0 is always cleared.
+	 */
+	if (strcmp(cmd, normal)) {
+		list_for_each_entry(info, &reboot->head, list) {
+			if (!strcmp(info->mode, normal)) {
+				*magic = info->magic;
+				return true;
+			}
+		}
+	}
+
+	return false;
 }
 
 static int reboot_mode_notify(struct notifier_block *this,
@@ -46,8 +57,7 @@ static int reboot_mode_notify(struct notifier_block *this,
 	unsigned int magic;
 
 	reboot = container_of(this, struct reboot_mode_driver, reboot_notifier);
-	magic = get_reboot_mode_magic(reboot, cmd);
-	if (magic)
+	if (get_reboot_mode_magic(reboot, cmd, &magic))
 		reboot->write(reboot, magic);
 
 	return NOTIFY_DONE;
