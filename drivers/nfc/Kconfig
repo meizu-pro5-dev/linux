@@ -71,3 +71,11 @@ source "drivers/nfc/nxp-nci/Kconfig"
 source "drivers/nfc/s3fwrn5/Kconfig"
 source "drivers/nfc/st95hf/Kconfig"
 endmenu
+
+config NFC_PN544_M86
+	tristate "NXP PN544/PN547/PN548 raw I2C char driver (/dev/pn544)"
+	depends on I2C && GPIOLIB
+	help
+	  Raw I2C character device (/dev/pn544) for NXP PN544/PN547/PN548
+	  NFC controllers used by userspace NCI stacks such as Android
+	  hardware/nxp/nfc. Independent of the in-kernel CONFIG_NFC stack.
