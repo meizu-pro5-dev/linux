@@ -2,14 +2,207 @@
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 
 #include <linux/err.h>
+#include <linux/hashtable.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#ifdef CONFIG_TRACE_GPU_MEM
+#include <trace/events/gpu_mem.h>
+#endif
 
+#include <drm/drm_file.h>
 #include <drm/panfrost_drm.h>
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
+
+#ifdef CONFIG_TRACE_GPU_MEM
+struct panfrost_gpu_mem_proc {
+	struct hlist_node node;
+	pid_t tgid;
+	u64 size;
+	unsigned int refcount;
+};
+
+static struct panfrost_gpu_mem_proc *
+panfrost_gpu_mem_proc_get(struct panfrost_device *pfdev, pid_t tgid)
+{
+	struct panfrost_gpu_mem_proc *proc, *new_proc;
+
+	if (tgid <= 0)
+		return NULL;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	hash_for_each_possible(pfdev->gpu_mem_procs, proc, node, (u32)tgid) {
+		if (proc->tgid == tgid) {
+			proc->refcount++;
+			spin_unlock(&pfdev->gpu_mem_lock);
+			return proc;
+		}
+	}
+	spin_unlock(&pfdev->gpu_mem_lock);
+
+	new_proc = kzalloc(sizeof(*new_proc), GFP_KERNEL);
+	if (!new_proc)
+		return NULL;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	hash_for_each_possible(pfdev->gpu_mem_procs, proc, node, (u32)tgid) {
+		if (proc->tgid == tgid) {
+			proc->refcount++;
+			spin_unlock(&pfdev->gpu_mem_lock);
+			kfree(new_proc);
+			return proc;
+		}
+	}
+
+	new_proc->tgid = tgid;
+	new_proc->refcount = 1;
+	hash_add(pfdev->gpu_mem_procs, &new_proc->node, (u32)tgid);
+	spin_unlock(&pfdev->gpu_mem_lock);
+
+	return new_proc;
+}
+
+static void panfrost_gem_mem_account_add(struct panfrost_device *pfdev,
+					 struct panfrost_gem_object *bo,
+					 struct panfrost_gem_mapping *mapping,
+					 size_t size, bool is_heap_chunk)
+{
+	if (!size)
+		return;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	if (is_heap_chunk || bo->gpu_mem_size == 0) {
+		bo->gpu_mem_size += size;
+		pfdev->gpu_mem_total += size;
+		trace_gpu_mem_total(0, 0, pfdev->gpu_mem_total);
+	}
+	if (mapping->mem_proc) {
+		mapping->accounted_size += size;
+		mapping->mem_proc->size += size;
+		trace_gpu_mem_total(0, (u32)mapping->mem_proc->tgid,
+				    mapping->mem_proc->size);
+	}
+	spin_unlock(&pfdev->gpu_mem_lock);
+}
+
+void panfrost_gem_mem_add_heap_chunk(struct panfrost_device *pfdev,
+				     struct panfrost_gem_object *bo,
+				     struct panfrost_gem_mapping *mapping,
+				     size_t size)
+{
+	panfrost_gem_mem_account_add(pfdev, bo, mapping, size, true);
+}
+
+static void panfrost_gem_mem_release_mapping(struct panfrost_gem_mapping *mapping)
+{
+	struct panfrost_device *pfdev = mapping->obj->base.base.dev->dev_private;
+	struct panfrost_gpu_mem_proc *proc = mapping->mem_proc;
+	struct panfrost_gpu_mem_proc *to_free = NULL;
+
+	if (!proc)
+		return;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	if (mapping->accounted_size) {
+		size_t bytes = mapping->accounted_size;
+
+		mapping->accounted_size = 0;
+		if (WARN_ON_ONCE(proc->size < bytes))
+			proc->size = 0;
+		else
+			proc->size -= bytes;
+		trace_gpu_mem_total(0, (u32)proc->tgid, proc->size);
+	}
+	if (--proc->refcount == 0) {
+		if (WARN_ON_ONCE(proc->size != 0)) {
+			proc->size = 0;
+			trace_gpu_mem_total(0, (u32)proc->tgid, 0);
+		}
+		hash_del(&proc->node);
+		to_free = proc;
+	}
+	spin_unlock(&pfdev->gpu_mem_lock);
+
+	mapping->mem_proc = NULL;
+	kfree(to_free);
+}
+
+static void panfrost_gem_mem_release_bo(struct panfrost_gem_object *bo)
+{
+	struct panfrost_device *pfdev = bo->base.base.dev->dev_private;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	if (bo->gpu_mem_size) {
+		size_t bytes = bo->gpu_mem_size;
+
+		bo->gpu_mem_size = 0;
+		if (WARN_ON_ONCE(pfdev->gpu_mem_total < bytes))
+			pfdev->gpu_mem_total = 0;
+		else
+			pfdev->gpu_mem_total -= bytes;
+		trace_gpu_mem_total(0, 0, pfdev->gpu_mem_total);
+	}
+	spin_unlock(&pfdev->gpu_mem_lock);
+}
+
+void panfrost_gem_mem_purge_locked(struct panfrost_gem_object *bo)
+{
+	struct panfrost_device *pfdev = bo->base.base.dev->dev_private;
+	struct panfrost_gem_mapping *mapping;
+
+	spin_lock(&pfdev->gpu_mem_lock);
+	list_for_each_entry(mapping, &bo->mappings.list, node) {
+		if (mapping->mem_proc && mapping->accounted_size) {
+			size_t bytes = mapping->accounted_size;
+
+			mapping->accounted_size = 0;
+			if (WARN_ON_ONCE(mapping->mem_proc->size < bytes))
+				mapping->mem_proc->size = 0;
+			else
+				mapping->mem_proc->size -= bytes;
+			trace_gpu_mem_total(0, (u32)mapping->mem_proc->tgid,
+					    mapping->mem_proc->size);
+		}
+	}
+	if (bo->gpu_mem_size) {
+		size_t bytes = bo->gpu_mem_size;
+
+		bo->gpu_mem_size = 0;
+		if (WARN_ON_ONCE(pfdev->gpu_mem_total < bytes))
+			pfdev->gpu_mem_total = 0;
+		else
+			pfdev->gpu_mem_total -= bytes;
+		trace_gpu_mem_total(0, 0, pfdev->gpu_mem_total);
+	}
+	spin_unlock(&pfdev->gpu_mem_lock);
+}
+#else
+static inline struct panfrost_gpu_mem_proc *
+panfrost_gpu_mem_proc_get(struct panfrost_device *pfdev, pid_t tgid)
+{
+	return NULL;
+}
+static inline void
+panfrost_gem_mem_account_add(struct panfrost_device *pfdev,
+			     struct panfrost_gem_object *bo,
+			     struct panfrost_gem_mapping *mapping,
+			     size_t size, bool is_heap_chunk)
+{
+}
+static inline void
+panfrost_gem_mem_release_mapping(struct panfrost_gem_mapping *mapping)
+{
+}
+static inline void
+panfrost_gem_mem_release_bo(struct panfrost_gem_object *bo)
+{
+}
+#endif
 
 /* Called DRM core on the last userspace/kernel unreference of the
  * BO.
@@ -49,6 +242,7 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
 		kvfree(bo->sgts);
 	}
 
+	panfrost_gem_mem_release_bo(bo);
 	drm_gem_shmem_free(&bo->base);
 }
 
@@ -90,6 +284,7 @@ static void panfrost_gem_mapping_release(struct kref *kref)
 	mapping = container_of(kref, struct panfrost_gem_mapping, refcount);
 
 	panfrost_gem_teardown_mapping(mapping);
+	panfrost_gem_mem_release_mapping(mapping);
 	drm_gem_object_put(&mapping->obj->base.base);
 	panfrost_mmu_ctx_put(mapping->mmu);
 	kfree(mapping);
@@ -119,7 +314,11 @@ int panfrost_gem_open(struct drm_gem_object *obj, struct drm_file *file_priv)
 	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
 	unsigned long color = bo->noexec ? PANFROST_BO_NOEXEC : 0;
 	struct panfrost_file_priv *priv = file_priv->driver_priv;
+	struct panfrost_device *pfdev = obj->dev->dev_private;
 	struct panfrost_gem_mapping *mapping;
+#ifdef CONFIG_TRACE_GPU_MEM
+	pid_t tgid;
+#endif
 
 	mapping = kzalloc(sizeof(*mapping), GFP_KERNEL);
 	if (!mapping)
@@ -129,6 +328,14 @@ int panfrost_gem_open(struct drm_gem_object *obj, struct drm_file *file_priv)
 	kref_init(&mapping->refcount);
 	drm_gem_object_get(obj);
 	mapping->obj = bo;
+#ifdef CONFIG_TRACE_GPU_MEM
+	rcu_read_lock();
+	tgid = pid_nr(rcu_dereference(file_priv->pid));
+	rcu_read_unlock();
+	if (!tgid)
+		tgid = task_tgid_nr(current);
+	mapping->mem_proc = panfrost_gpu_mem_proc_get(pfdev, tgid);
+#endif
 
 	/*
 	 * Executable buffers cannot cross a 16MB boundary as the program
@@ -158,6 +365,8 @@ int panfrost_gem_open(struct drm_gem_object *obj, struct drm_file *file_priv)
 	mutex_lock(&bo->mappings.lock);
 	WARN_ON(bo->base.madv != PANFROST_MADV_WILLNEED);
 	list_add_tail(&mapping->node, &bo->mappings.list);
+	if (!bo->is_heap)
+		panfrost_gem_mem_account_add(pfdev, bo, mapping, size, false);
 	mutex_unlock(&bo->mappings.lock);
 
 err:

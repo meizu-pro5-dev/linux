@@ -213,6 +213,11 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 
 	spin_lock_init(&pfdev->cycle_counter.lock);
 
+#ifdef CONFIG_TRACE_GPU_MEM
+	spin_lock_init(&pfdev->gpu_mem_lock);
+	hash_init(pfdev->gpu_mem_procs);
+#endif
+
 	err = panfrost_clk_init(pfdev);
 	if (err) {
 		dev_err(pfdev->dev, "clk init failed %d\n", err);

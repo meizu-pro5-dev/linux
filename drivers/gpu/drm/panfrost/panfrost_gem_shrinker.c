@@ -53,6 +53,7 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 
 	panfrost_gem_teardown_mappings_locked(bo);
 	drm_gem_shmem_purge(&bo->base);
+	panfrost_gem_mem_purge_locked(bo);
 	ret = true;
 
 	dma_resv_unlock(shmem->base.resv);

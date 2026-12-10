@@ -8,6 +8,7 @@
 #include <drm/drm_mm.h>
 
 struct panfrost_mmu;
+struct panfrost_gpu_mem_proc;
 
 struct panfrost_gem_object {
 	struct drm_gem_shmem_object base;
@@ -36,6 +37,10 @@ struct panfrost_gem_object {
 	 */
 	atomic_t gpu_usecount;
 
+#ifdef CONFIG_TRACE_GPU_MEM
+	size_t gpu_mem_size;
+#endif
+
 	bool noexec		:1;
 	bool is_heap		:1;
 };
@@ -46,6 +51,10 @@ struct panfrost_gem_mapping {
 	struct panfrost_gem_object *obj;
 	struct drm_mm_node mmnode;
 	struct panfrost_mmu *mmu;
+#ifdef CONFIG_TRACE_GPU_MEM
+	struct panfrost_gpu_mem_proc *mem_proc;
+	size_t accounted_size;
+#endif
 	bool active		:1;
 };
 
@@ -83,5 +92,25 @@ void panfrost_gem_teardown_mappings_locked(struct panfrost_gem_object *bo);
 
 void panfrost_gem_shrinker_init(struct drm_device *dev);
 void panfrost_gem_shrinker_cleanup(struct drm_device *dev);
+
+#ifdef CONFIG_TRACE_GPU_MEM
+void panfrost_gem_mem_add_heap_chunk(struct panfrost_device *pfdev,
+				     struct panfrost_gem_object *bo,
+				     struct panfrost_gem_mapping *mapping,
+				     size_t size);
+void panfrost_gem_mem_purge_locked(struct panfrost_gem_object *bo);
+#else
+static inline void
+panfrost_gem_mem_add_heap_chunk(struct panfrost_device *pfdev,
+				struct panfrost_gem_object *bo,
+				struct panfrost_gem_mapping *mapping,
+				size_t size)
+{
+}
+static inline void
+panfrost_gem_mem_purge_locked(struct panfrost_gem_object *bo)
+{
+}
+#endif
 
 #endif /* __PANFROST_GEM_H__ */

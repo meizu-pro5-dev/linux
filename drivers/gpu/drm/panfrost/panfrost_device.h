@@ -6,6 +6,7 @@
 #define __PANFROST_DEVICE_H__
 
 #include <linux/atomic.h>
+#include <linux/hashtable.h>
 #include <linux/io-pgtable.h>
 #include <linux/pm.h>
 #include <linux/regulator/consumer.h>
@@ -141,6 +142,12 @@ struct panfrost_device {
 		atomic_t use_count;
 		spinlock_t lock;
 	} cycle_counter;
+
+#ifdef CONFIG_TRACE_GPU_MEM
+	spinlock_t gpu_mem_lock;
+	u64 gpu_mem_total;
+	DECLARE_HASHTABLE(gpu_mem_procs, 6);
+#endif
 };
 
 struct panfrost_mmu {
