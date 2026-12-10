@@ -9,7 +9,6 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
-#include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -19,17 +18,17 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
-#include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
-#include <linux/pm_qos.h>
-#include <linux/soc/samsung/exynos7420-bus-qos.h>
+#include <linux/workqueue.h>
 
 #include <video/of_display_timing.h>
 #include <video/of_videomode.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_vblank.h>
@@ -53,14 +52,123 @@
  *   - Channel 1 (IDMA_G1, DISP0 / sysmmu_disp_ro)
  * Channels 2..5 (VG0, VG1, VGR0, VGR1) are external VPP OTF input ports
  * driven by separate VPP hardware IP blocks (0x13970000..0x139a0000).
- * Expose both internal DMA planes (WIN0 = PRIMARY on IDMA_G0, WIN1 = CURSOR
- * on IDMA_G1) and program WINCHMAP0 / BLENDE / BLENDCON per decon_reg_7420.c.
+ * Expose both internal DMA planes (WIN0 = PRIMARY on IDMA_G0, WIN1 = OVERLAY
+ * on IDMA_G1) with per-pixel alpha blending on WIN1 via WINCHMAP0 / BLENDE.
  */
 #define WINDOWS_NR	2
 #define HW_WINDOWS_MAX	5
 
-/* A frame in flight must finish within this (vendor decon_reg_stop()). */
-#define DECON_FRAME_TIMEOUT_MS	50
+/* A command-mode panel holds its frame: release the bus after this. */
+#define DECON_BW_IDLE_MS	100
+
+/*
+ * Command mode with the panel's tearing-effect (TE) line: each frame is
+ * sent at a TE edge, when the panel starts reading its frame memory, and
+ * vblank counts TE edges, so vblank events and flip completions follow
+ * the panel's own refresh. Without TE a frame is sent as soon as it is
+ * committed. te_sync=0 keeps that behaviour; a change applies the next
+ * time the display is turned on. te_active reports whether frames
+ * currently go out at TE.
+ */
+static bool decon_te_enable = true;
+module_param_named(te_sync, decon_te_enable, bool, 0644);
+static bool decon_te_active;
+module_param_named(te_active, decon_te_active, bool, 0444);
+
+/*
+ * Shadow-latch check: commits programmed while a transfer was running, and
+ * frame-done interrupts that found such a commit already applied (its
+ * DECON_UPDATE standalone bit cleared before its own trigger). The second
+ * must stay 0: a nonzero value means the active registers changed under a
+ * running transfer.
+ */
+static unsigned int decon_te_mid_xfer;
+module_param_named(te_mid_xfer, decon_te_mid_xfer, uint, 0444);
+static unsigned int decon_te_early_latch;
+module_param_named(te_early_latch, decon_te_early_latch, uint, 0444);
+
+/* The TE period in use for stamping flips ahead of TE, in ns. */
+static unsigned int decon_te_period;
+module_param_named(te_period_ns, decon_te_period, uint, 0444);
+
+/*
+ * TE edges dropped as replays of an edge latched while the irq was off:
+ * those within te_replay_us of enabling the irq. te_first counts the
+ * first edge after each enable by its delay: under 100 us, 100-250 us,
+ * 250 us-1 ms and later. Replays fill the first two; the third staying
+ * near 0 shows the window catches them all.
+ */
+static unsigned int decon_te_replay;
+static unsigned int decon_te_replay_us = 250;
+static unsigned int decon_te_first[4];
+module_param_named(te_replay, decon_te_replay, uint, 0444);
+module_param_named(te_replay_us, decon_te_replay_us, uint, 0644);
+module_param_array_named(te_first, decon_te_first, uint, NULL, 0444);
+
+/*
+ * Vblank (the TE interrupt) goes off at the first TE with no user left,
+ * instead of waiting for vblankoffdelay: with TE timestamps the vblank
+ * count stays exact across off and on. Applies from the next vblank enable.
+ */
+static bool decon_vblank_fast_off = true;
+module_param_named(vblank_fast_off, decon_vblank_fast_off, bool, 0644);
+
+/*
+ * Flip stamps, for checking SurfaceFlinger's present times: flips sent at
+ * the TE that sends their frame, at frame done stamped with the next TE,
+ * and at frame done with the last vblank's stamp because the next TE was
+ * already past (fb_late, with the last such lateness in us) or the period
+ * unknown. te_novbl counts TEs while vblank was off; te_overwrite counts
+ * commits that replaced one still waiting for its TE, a frame never shown.
+ */
+static unsigned int decon_st_te, decon_st_next, decon_st_fb_late,
+		    decon_st_fb_noper, decon_st_late_us, decon_te_novbl,
+		    decon_te_overwrite;
+module_param_named(st_te, decon_st_te, uint, 0444);
+module_param_named(st_next, decon_st_next, uint, 0444);
+module_param_named(st_fb_late, decon_st_fb_late, uint, 0444);
+module_param_named(st_fb_noper, decon_st_fb_noper, uint, 0444);
+module_param_named(st_late_us, decon_st_late_us, uint, 0444);
+module_param_named(te_novbl, decon_te_novbl, uint, 0444);
+module_param_named(te_overwrite, decon_te_overwrite, uint, 0444);
+
+/*
+ * Flips that no TE or frame done completed in time, so the TE watchdog
+ * did (flip_late), and of those the ones sent before DECON was seen done
+ * with the old state (flip_forced). Such a flip otherwise leaves its CRTC
+ * out-fence unsignalled for good: SurfaceFlinger then never presents
+ * again, and on Android 15-17 synchronous screenshots wait on that fence
+ * and stall system_server until its watchdog kills it.
+ */
+static unsigned int decon_flip_late, decon_flip_forced;
+module_param_named(flip_late, decon_flip_late, uint, 0444);
+module_param_named(flip_forced, decon_flip_forced, uint, 0444);
+
+/*
+ * TE-sent transfers by trigger-to-frame-done time, in 2 ms steps (the last
+ * bucket: 18 ms or more). A transfer longer than the TE period makes the
+ * next frame miss its TE.
+ */
+static unsigned int decon_xfer_ms[10];
+module_param_array_named(xfer_ms, decon_xfer_ms, uint, NULL, 0444);
+
+/*
+ * The share of the memory bus rate DECON gets next to the CPUs and GPU, in
+ * percent; the interconnect request is divided by it. At 35% on PRO 5
+ * (1080p60, exynos-generic-icc bus_clk_ratio=8), two full-screen windows
+ * ask for 533 MHz -> 543 MHz MIF OPP while one window asks for 267 MHz ->
+ * 276 MHz / baseline floor, keeping dual-plane transfers inside one TE
+ * period without raising MIF for single-plane frames.
+ */
+static unsigned int decon_bw_util = 35;
+module_param_named(bw_util, decon_bw_util, uint, 0644);
+
+/* A pending frame waits at most this long for TE before it is sent anyway. */
+#define DECON_TE_TIMEOUT_MS	50
+/* After this many such frames in a row, frames go out on commit again. */
+#define DECON_TE_MISS_MAX	3
+/* Watchdog runs a pending flip waits for DECON to drop the old state. */
+#define DECON_FLIP_WAIT_MAX	10
 
 struct decon_context {
 	struct device			*dev;
@@ -81,27 +189,39 @@ struct decon_context {
 	atomic_t			wait_vsync_event;
 	struct gpio_desc		*te_gpio;
 	int				irq;
-	int				te_irq;
-	spinlock_t			te_lock;
-	bool				te_irq_enabled;
-	atomic_t			frame_pending;
-	/* Command mode: flip event held until its frame is triggered. */
-	struct drm_pending_vblank_event	*event;
-	/* Start of the frame in flight (0 if none), under te_lock. */
-	ktime_t				xfer_start;
-	bool				xfer_retried;
 	bool				dpu_enabled;
 	bool				crc_enabled;
 	bool				crc_armed;
 	bool				crtc_active;
 	atomic_t			dpu_frames;
 
-	struct drm_encoder *encoder;
-	struct device			*bus_dev;
-	struct dev_pm_qos_request	bus_qos_req;
-	bool				bus_qos_active;
-	u32				cur_bus_qos;
-	struct icc_path			*icc;
+	struct drm_encoder		*encoder;
+
+	/* Display bus bandwidth, kB/s, requested for the last frame. */
+	struct icc_path			*icc_path;
+	u32				icc_bw;
+	u32				icc_cur;
+	struct delayed_work		bw_idle_work;
+
+	/* TE-synchronised frame transfers, under te_lock. */
+	int				te_irq;
+	spinlock_t			te_lock;
+	bool				te_sync;	/* send frames at TE */
+	bool				te_irq_on;
+	bool				vblank_on;
+	bool				vblank_synced;	/* DRM vblank->time seeded */
+	bool				trig_pending;	/* committed, waits for TE */
+	bool				xfer_busy;	/* sending, until frame done */
+	unsigned int			te_misses;	/* watchdog sends in a row */
+	ktime_t				te_last;	/* last TE edge */
+	u32				te_period_ns;	/* measured, 0 = not yet */
+	ktime_t				te_on_time;	/* TE irq last enabled */
+	ktime_t				trig_time;	/* last triggered transfer */
+	bool				te_first;	/* no edge since the enable */
+	/* i80: completes once DECON scans the committed state, under te_lock */
+	struct drm_pending_vblank_event	*flip_event;
+	unsigned int			flip_waits;	/* watchdog runs on it */
+	struct delayed_work		te_watchdog;
 };
 
 static const struct of_device_id decon_driver_dt_match[] = {
@@ -122,37 +242,221 @@ static const uint32_t decon_formats[] = {
 	DRM_FORMAT_BGRA8888,
 };
 
+/*
+ * Window 0 reads through DMA channel G0 and window 1 through G1, the two
+ * channels that need no VPP. Window 1 is an overlay that blends over
+ * window 0, so the composer can scan out one layer on window 0 and the
+ * GPU's client target (or another layer) over it.
+ */
 static const enum drm_plane_type decon_win_types[WINDOWS_NR] = {
 	DRM_PLANE_TYPE_PRIMARY,
-	DRM_PLANE_TYPE_CURSOR,
+	DRM_PLANE_TYPE_OVERLAY,
 };
 
-static void decon_enable_te_irq(struct decon_context *ctx)
+static const unsigned int decon_win_dma[WINDOWS_NR] = {
+	WINCHMAP_DMA_G0,
+	WINCHMAP_DMA_G1,
+};
+
+/* Called with te_lock held. */
+static void decon_te_irq_get(struct decon_context *ctx)
 {
-	unsigned long flags;
-
-	if (ctx->te_irq <= 0)
-		return;
-
-	spin_lock_irqsave(&ctx->te_lock, flags);
-	if (!ctx->te_irq_enabled && pm_runtime_active(ctx->dev)) {
+	if (ctx->te_irq > 0 && !ctx->te_irq_on && pm_runtime_active(ctx->dev)) {
+		ctx->te_irq_on = true;
+		ctx->te_on_time = ktime_get();
+		ctx->te_first = true;
 		enable_irq(ctx->te_irq);
-		ctx->te_irq_enabled = true;
 	}
-	spin_unlock_irqrestore(&ctx->te_lock, flags);
 }
 
-static void decon_disable_te_irq_nosync(struct decon_context *ctx)
+static bool decon_hw_idle(struct decon_context *ctx)
+{
+	u32 val = readl(ctx->regs + VIDCON1(0));
+
+	return !VIDCON1_LINECNT_GET(val) &&
+	       (val & VIDCON1_VSTATUS_MASK) == VIDCON1_VSTATUS_IDLE;
+}
+
+/*
+ * Whether DECON has stopped reading the buffers of the state before the
+ * last commit. It copies the shadow registers to the active set at the
+ * start of a frame and then clears DECON_UPDATE_STANDALONE_F. While that
+ * request is still pending, no frame in flight means the next one starts
+ * with the new state; a frame with no window enabled may never start at
+ * all, so the bit alone is not enough.
+ */
+static bool decon_old_state_done(struct decon_context *ctx)
+{
+	if (!(readl(ctx->regs + DECON_UPDATE) & DECON_UPDATE_STANDALONE_F))
+		return true;
+	return decon_hw_idle(ctx);
+}
+
+/*
+ * A flip completes, and its old framebuffers may go, only once DECON is
+ * done with them. Completing it unconditionally on commit or TE lets a
+ * framebuffer be freed and unmapped while a transfer still fetches it,
+ * causing SysMMU faults on teardown. Called with te_lock held; caller
+ * sends the event outside te_lock.
+ */
+static struct drm_pending_vblank_event *
+decon_take_latched_flip(struct decon_context *ctx)
+{
+	struct drm_pending_vblank_event *event = ctx->flip_event;
+
+	if (!event || !decon_old_state_done(ctx))
+		return NULL;
+	ctx->flip_event = NULL;
+	return event;
+}
+
+/* Send a flip event taken from ctx->flip_event. Not with te_lock held. */
+static void decon_send_flip(struct decon_context *ctx,
+			    struct drm_pending_vblank_event *event)
+{
+	struct drm_crtc *crtc = &ctx->crtc->base;
+	unsigned long flags;
+
+	if (!event)
+		return;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	drm_crtc_send_vblank_event(crtc, event);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	drm_crtc_vblank_put(crtc);
+}
+
+/*
+ * Send a flip whose frame goes out at the next TE, stamped with that TE:
+ * its vblank count and the time the panel starts showing the frame. The
+ * event and the out-fence carry this stamp, as drm_crtc_send_vblank_event()
+ * would give them at that TE. Returns false, sending nothing, when the TE
+ * period or base vblank time is not known yet or that TE is already past.
+ * Not with te_lock held.
+ */
+static bool decon_send_flip_next_te(struct decon_context *ctx,
+				    struct drm_pending_vblank_event *e,
+				    u32 period_ns)
+{
+	struct drm_crtc *crtc = &ctx->crtc->base;
+	struct drm_device *dev = crtc->dev;
+	struct timespec64 tv;
+	unsigned long flags;
+	ktime_t when, now;
+	u64 seq;
+
+	if (!period_ns || !READ_ONCE(ctx->vblank_synced)) {
+		WRITE_ONCE(decon_st_fb_noper, decon_st_fb_noper + 1);
+		return false;
+	}
+	seq = drm_crtc_vblank_count_and_time(crtc, &when) + 1;
+	if (!when) {
+		WRITE_ONCE(decon_st_fb_noper, decon_st_fb_noper + 1);
+		return false;
+	}
+	when = ktime_add_ns(when, period_ns);
+	now = ktime_get();
+	if (ktime_before(when, now)) {
+		WRITE_ONCE(decon_st_fb_late, decon_st_fb_late + 1);
+		WRITE_ONCE(decon_st_late_us, ktime_us_delta(now, when));
+		return false;
+	}
+	WRITE_ONCE(decon_st_next, decon_st_next + 1);
+
+	tv = ktime_to_timespec64(when);
+	spin_lock_irqsave(&dev->event_lock, flags);
+	e->pipe = drm_crtc_index(crtc);
+	switch (e->event.base.type) {
+	case DRM_EVENT_VBLANK:
+	case DRM_EVENT_FLIP_COMPLETE:
+		e->event.vbl.sequence = seq;
+		e->event.vbl.tv_sec = tv.tv_sec;
+		e->event.vbl.tv_usec = tv.tv_nsec / 1000;
+		break;
+	case DRM_EVENT_CRTC_SEQUENCE:
+		e->event.seq.sequence = seq;
+		e->event.seq.time_ns = ktime_to_ns(when);
+		break;
+	}
+	drm_send_event_timestamp_locked(dev, &e->base, when);
+	spin_unlock_irqrestore(&dev->event_lock, flags);
+	drm_crtc_vblank_put(crtc);
+	return true;
+}
+
+/*
+ * The vblank time is the last TE edge, carried forward by the measured TE
+ * period to the latest edge before now. The vblank core then counts the
+ * TEs that passed while vblank was off, so the TE interrupt can go off as
+ * soon as nobody waits for vblank.
+ */
+static bool decon_get_vblank_timestamp(struct exynos_drm_crtc *crtc,
+				       ktime_t *vblank_time)
+{
+	struct decon_context *ctx = crtc->ctx;
+	unsigned long flags;
+	ktime_t last;
+	u32 period;
+	s64 d;
+
+	spin_lock_irqsave(&ctx->te_lock, flags);
+	last = ctx->te_last;
+	period = (ctx->te_sync && ctx->vblank_synced) ? ctx->te_period_ns : 0;
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
+	if (!period || !last)
+		return false;
+
+	d = ktime_to_ns(ktime_sub(ktime_get(), last));
+	if (d > 0)
+		last = ktime_add_ns(last, div_u64((u64)d, period) * period);
+	*vblank_time = last;
+	return true;
+}
+
+/*
+ * Send one command-mode frame with the software trigger (vendor
+ * DECON_SW_TRIG, decon_reg_7420.c:253-267, :703-713). HWTRIGMASK_DISPIF0
+ * gates every trigger, not only the hardware one, so it stays set. The
+ * hardware TE trigger stays off: armed, it resends the current frame on
+ * each TE edge that finds DECON idle.
+ */
+static void decon_i80_trigger(struct decon_context *ctx)
+{
+	u32 val = readl(ctx->regs + TRIGCON);
+
+	val &= ~(TRIGCON_HWTRIG_INV_I80_RGB | TRIGCON_HWTRIGEN_I80_RGB |
+		 TRIGCON_TRIG_SAVE_DISABLE_SYNCMGR);
+	val |= TRIGCON_SWTRIGEN_I80_RGB | TRIGCON_HWTRIGMASK_DISPIF0 |
+	       TRIGCON_HWTRIGMASK_DISPIF1;
+	writel(val, ctx->regs + TRIGCON);
+	writel(readl(ctx->regs + DECON_UPDATE) | DECON_UPDATE_STANDALONE_F,
+	       ctx->regs + DECON_UPDATE);
+	writel(val | TRIGCON_SWTRIGCMD_I80_RGB, ctx->regs + TRIGCON);
+}
+
+/* Start sending the committed frame. Called with te_lock held. */
+static void decon_te_send(struct decon_context *ctx)
+{
+	decon_i80_trigger(ctx);
+	ctx->trig_pending = false;
+	ctx->xfer_busy = true;
+	ctx->trig_time = ktime_get();
+}
+
+/* Kick an internal command-mode frame (CRC or DPU LUT flush). */
+static void decon_i80_kick(struct decon_context *ctx)
 {
 	unsigned long flags;
 
-	if (ctx->te_irq <= 0)
-		return;
-
 	spin_lock_irqsave(&ctx->te_lock, flags);
-	if (ctx->te_irq_enabled) {
-		disable_irq_nosync(ctx->te_irq);
-		ctx->te_irq_enabled = false;
+	if (ctx->crtc_active) {
+		if (ctx->te_sync) {
+			ctx->trig_pending = true;
+			decon_te_irq_get(ctx);
+			mod_delayed_work(system_highpri_wq, &ctx->te_watchdog,
+					 msecs_to_jiffies(DECON_TE_TIMEOUT_MS));
+		} else {
+			decon_te_send(ctx);
+		}
 	}
 	spin_unlock_irqrestore(&ctx->te_lock, flags);
 }
@@ -181,8 +485,14 @@ static void decon_shadow_protect_win(struct decon_context *ctx,
 
 static void decon_wait_for_vblank(struct decon_context *ctx)
 {
+	unsigned long flags;
+
 	atomic_set(&ctx->wait_vsync_event, 1);
-	decon_enable_te_irq(ctx);
+	if (ctx->te_irq > 0) {
+		spin_lock_irqsave(&ctx->te_lock, flags);
+		decon_te_irq_get(ctx);
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+	}
 
 	/*
 	 * wait for DECON to signal VSYNC interrupt or return after
@@ -192,6 +502,16 @@ static void decon_wait_for_vblank(struct decon_context *ctx)
 				!atomic_read(&ctx->wait_vsync_event),
 				HZ/20))
 		DRM_DEV_DEBUG_KMS(ctx->dev, "vblank wait timed out.\n");
+
+	atomic_set(&ctx->wait_vsync_event, 0);
+	if (ctx->te_irq > 0) {
+		spin_lock_irqsave(&ctx->te_lock, flags);
+		if (!ctx->te_sync && ctx->te_irq_on) {
+			ctx->te_irq_on = false;
+			disable_irq_nosync(ctx->te_irq);
+		}
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+	}
 }
 
 static void decon_clear_channels(struct decon_context *ctx)
@@ -214,7 +534,7 @@ static void decon_clear_channels(struct decon_context *ctx)
 			decon_shadow_protect_win(ctx, win, false);
 		}
 		chmap &= ~WINCHMAP_MASK(win);
-		chmap |= WINCHMAP_DMA(0x7, win);
+		chmap |= WINCHMAP_DMA(WINCHMAP_DMA_DISABLED, win);
 	}
 	writel(chmap, ctx->regs + WINCHMAP0);
 
@@ -451,13 +771,24 @@ static void decon_commit(struct exynos_drm_crtc *crtc)
 static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
 {
 	struct decon_context *ctx = crtc->ctx;
+	unsigned long flags;
 	u32 val;
 
-	if (!test_and_set_bit(0, &ctx->irq_flags)) {
-		val = readl(ctx->regs + VIDINTCON0);
+	if (READ_ONCE(ctx->te_sync)) {
+		ctx->drm_dev->vblank_disable_immediate =
+			READ_ONCE(decon_vblank_fast_off);
+		spin_lock_irqsave(&ctx->te_lock, flags);
+		if (ctx->te_sync) {
+			ctx->vblank_on = true;
+			decon_te_irq_get(ctx);
+		}
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+	}
 
+	if (!test_and_set_bit(0, &ctx->irq_flags)) {
 		/* Command mode keeps frame done on while active, see enable. */
 		if (!ctx->i80_if) {
+			val = readl(ctx->regs + VIDINTCON0);
 			val |= VIDINTCON0_INT_ENABLE | VIDINTCON0_INT_FRAME;
 			val &= ~VIDINTCON0_FRAMESEL0_MASK;
 			val |= VIDINTCON0_FRAMESEL0_VSYNC;
@@ -465,14 +796,13 @@ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
 		}
 	}
 
-	decon_enable_te_irq(ctx);
-
 	return 0;
 }
 
 static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
 {
 	struct decon_context *ctx = crtc->ctx;
+	unsigned long flags;
 	u32 val;
 
 	if (test_and_clear_bit(0, &ctx->irq_flags) && !ctx->i80_if) {
@@ -481,19 +811,75 @@ static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
 		writel(val, ctx->regs + VIDINTCON0);
 	}
 
-	if (!atomic_read(&ctx->frame_pending) &&
-	    !atomic_read(&ctx->wait_vsync_event) && !ctx->xfer_start)
-		decon_disable_te_irq_nosync(ctx);
+	if (ctx->i80_if) {
+		/*
+		 * Vblank counts TE edges when TE sync is active. The frame-done
+		 * interrupt stays on while CRTC is active (for transfers, CRC,
+		 * and DPU LUT). The TE handler turns its interrupt off once no
+		 * frame or flip waits for it.
+		 */
+		spin_lock_irqsave(&ctx->te_lock, flags);
+		ctx->vblank_on = false;
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+	}
+}
+
+/*
+ * Blend window win (1 and up) over the windows below it: A is this
+ * window, B what lies under it, as in the 3.10 decon driver's blendeq().
+ * Window 0 has no blend equation; it lies on the background.
+ *
+ *   opaque format or NONE:  A = 1,       B = 0
+ *   PREMULTI (the default): A = 1,       B = 1 - alpha_A
+ *   COVERAGE:               A = alpha_A, B = 1 - alpha_A
+ *
+ * Per-pixel alpha (BLD_PIX, ALPHA_SEL) is on only when the equation
+ * uses it. Returns the WINCON value with the blend bits set.
+ */
+static u32 decon_win_set_blend(struct decon_context *ctx, unsigned int win,
+			       struct drm_framebuffer *fb, u32 wincon)
+{
+	const struct drm_plane_state *state = ctx->planes[win].base.state;
+	unsigned int mode = DRM_MODE_BLEND_PIXEL_NONE;
+	u32 a = BLENDE_COEF_ONE, b = BLENDE_COEF_ZERO;
+
+	if (fb->format->has_alpha)
+		mode = state->pixel_blend_mode;
+
+	switch (mode) {
+	case DRM_MODE_BLEND_PREMULTI:
+		b = BLENDE_COEF_ONE_MINUS_ALPHA_A;
+		break;
+	case DRM_MODE_BLEND_COVERAGE:
+		a = BLENDE_COEF_ALPHA_A;
+		b = BLENDE_COEF_ONE_MINUS_ALPHA_A;
+		break;
+	default:
+		break;
+	}
+
+	wincon &= ~(WINCONx_BLD_PIX | WINCONx_ALPHA_SEL | WINCONx_ALPHA_MUL);
+	if (mode != DRM_MODE_BLEND_PIXEL_NONE)
+		wincon |= WINCONx_BLD_PIX | WINCONx_ALPHA_SEL;
+
+	writel(BLENDCON_NEW_8BIT_ALPHA_VALUE, ctx->regs + BLENDCON);
+	writel(BLENDE_A_FUNC(a) | BLENDE_B_FUNC(b) |
+	       BLENDE_P_FUNC(BLENDE_COEF_ZERO) |
+	       BLENDE_Q_FUNC(BLENDE_COEF_ZERO),
+	       ctx->regs + BLENDE(win - 1));
+
+	return wincon;
 }
 
 static void decon_win_set_pixfmt(struct decon_context *ctx, unsigned int win,
 				 struct drm_framebuffer *fb)
 {
-	unsigned long val;
+	u32 val;
 	int padding;
 
 	val = readl(ctx->regs + WINCON(win));
-	val &= ~WINCONx_BPPMODE_MASK;
+	val &= ~(WINCONx_BPPMODE_MASK | WINCONx_BURSTLEN_MASK |
+		 WINCONx_BLD_PIX | WINCONx_ALPHA_SEL | WINCONx_ALPHA_MUL);
 
 	switch (fb->format->format) {
 	case DRM_FORMAT_RGB565:
@@ -555,6 +941,9 @@ static void decon_win_set_pixfmt(struct decon_context *ctx, unsigned int win,
 		val |= WINCONx_BURSTLEN_8WORD;
 	}
 
+	if (win)
+		val = decon_win_set_blend(ctx, win, fb, val);
+
 	writel(val, ctx->regs + WINCON(win));
 }
 
@@ -571,10 +960,82 @@ static void decon_win_set_colkey(struct decon_context *ctx, unsigned int win)
 	writel(keycon1, ctx->regs + WKEYCON1_BASE(win));
 }
 
+static void decon_release_bandwidth(struct decon_context *ctx)
+{
+	if (ctx->icc_path)
+		icc_set_bw(ctx->icc_path, 0, 0);
+	ctx->icc_bw = 0;
+	ctx->icc_cur = 0;
+}
+
+static void decon_bw_idle_work(struct work_struct *work)
+{
+	struct decon_context *ctx = container_of(to_delayed_work(work),
+						 struct decon_context,
+						 bw_idle_work);
+
+	decon_release_bandwidth(ctx);
+}
+
+/*
+ * Ask the display/memory interconnect for the bandwidth the enabled windows
+ * read: their clipped source size times the refresh rate divided by the bus
+ * share DECON gets (bw_util), with half again as peak headroom for the burst
+ * at the start of each frame. While the previous frame may still be scanned
+ * out, keep the larger of its request and this one; a drop takes effect at
+ * the next update.
+ *
+ * In command mode DECON reads memory only while it sends a frame, so the
+ * request is released once no update arrives for DECON_BW_IDLE_MS. The
+ * pending release is cancelled before a new frame raises the request.
+ */
+static void decon_update_bandwidth(struct decon_context *ctx)
+{
+	struct drm_crtc *crtc = &ctx->crtc->base;
+	struct drm_plane *plane;
+	u64 bytes = 0;
+	u32 bw, req;
+
+	if (!ctx->icc_path)
+		return;
+
+	cancel_delayed_work_sync(&ctx->bw_idle_work);
+
+	drm_for_each_plane_mask(plane, crtc->dev, crtc->state->plane_mask) {
+		const struct exynos_drm_plane_state *state =
+					to_exynos_plane_state(plane->state);
+
+		if (!state->base.fb)
+			continue;
+		/* The clipped source the window really fetches. */
+		bytes += (u64)state->src.w * state->src.h *
+			 state->base.fb->format->cpp[0];
+	}
+
+	bw = div_u64(bytes * drm_mode_vrefresh(&crtc->state->adjusted_mode) * 100,
+		     1000 * clamp(READ_ONCE(decon_bw_util), 10U, 100U));
+	req = max(bw, ctx->icc_bw);
+	icc_set_bw(ctx->icc_path, kBps_to_icc(req),
+		   kBps_to_icc(req / 2 * 3));
+	ctx->icc_bw = bw;
+	ctx->icc_cur = req;
+}
+
 static void decon_atomic_begin(struct exynos_drm_crtc *crtc)
 {
 	struct decon_context *ctx = crtc->ctx;
 	int i;
+
+	/*
+	 * No wait for the previous transfer: the window registers written
+	 * here are shadow copies. DECON copies them to the active set only
+	 * when the next frame is triggered, so a transfer in progress keeps
+	 * reading the old state.
+	 */
+	if (READ_ONCE(ctx->te_sync) && READ_ONCE(ctx->xfer_busy))
+		WRITE_ONCE(decon_te_mid_xfer, decon_te_mid_xfer + 1);
+
+	decon_update_bandwidth(ctx);
 
 	for (i = 0; i < WINDOWS_NR; i++)
 		decon_shadow_protect_win(ctx, i, true);
@@ -665,32 +1126,15 @@ static void decon_update_plane(struct exynos_drm_crtc *crtc,
 
 	decon_win_set_pixfmt(ctx, win, fb);
 
-	/* hardware window 0 doesn't support color key or blender equation. */
-	if (win != 0) {
-		u32 blendeq;
-
-		decon_win_set_colkey(ctx, win);
-
-		if (fb->format->has_alpha) {
-			blendeq = BLENDE_A_FUNC(BLENDE_COEF_ONE) |
-				  BLENDE_B_FUNC(BLENDE_COEF_ONE_MINUS_ALPHA_A) |
-				  BLENDE_P_FUNC(BLENDE_COEF_ZERO) |
-				  BLENDE_Q_FUNC(BLENDE_COEF_ZERO);
-		} else {
-			blendeq = BLENDE_A_FUNC(BLENDE_COEF_ONE) |
-				  BLENDE_B_FUNC(BLENDE_COEF_ZERO) |
-				  BLENDE_P_FUNC(BLENDE_COEF_ZERO) |
-				  BLENDE_Q_FUNC(BLENDE_COEF_ZERO);
-		}
-		writel(blendeq, ctx->regs + BLENDE(win - 1));
-		writel(BLENDCON_NEW_8BIT_ALPHA_VALUE, ctx->regs + BLENDCON);
-	}
-
-	/* Map WIN0 -> IDMA_G0 (0), WIN1 -> IDMA_G1 (1) in WINCHMAP0 */
+	/* Map WIN0 -> IDMA_G0 (0), WIN1 -> IDMA_G1 (1) in WINCHMAP0. */
 	val = readl(ctx->regs + WINCHMAP0);
 	val &= ~WINCHMAP_MASK(win);
-	val |= WINCHMAP_DMA(win, win);
+	val |= WINCHMAP_DMA(decon_win_dma[win], win);
 	writel(val, ctx->regs + WINCHMAP0);
+
+	/* Hardware window 0 doesn't support color key. */
+	if (win != 0)
+		decon_win_set_colkey(ctx, win);
 
 	/* wincon */
 	val = readl(ctx->regs + WINCON(win));
@@ -708,7 +1152,7 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
 	unsigned int win = plane->index;
 	u32 val;
 
-	/* protect windows */
+	/* Protect window; atomic_flush or decon_stop_windows unprotects it. */
 	decon_shadow_protect_win(ctx, win, true);
 
 	/* wincon */
@@ -716,158 +1160,300 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
 	val &= ~WINCONx_ENWIN;
 	writel(val, ctx->regs + WINCON(win));
 
-	/* Unmap DMA channel for disabled window (0x7 = disabled in 3.10) */
+	/* Unmap DMA channel for disabled window (0x7 = disabled in 3.10). */
 	val = readl(ctx->regs + WINCHMAP0);
 	val &= ~WINCHMAP_MASK(win);
-	val |= WINCHMAP_DMA(0x7, win);
+	val |= WINCHMAP_DMA(WINCHMAP_DMA_DISABLED, win);
 	writel(val, ctx->regs + WINCHMAP0);
-
-	decon_shadow_protect_win(ctx, win, false);
-
-	val = readl(ctx->regs + DECON_UPDATE);
-	val |= DECON_UPDATE_STANDALONE_F;
-	writel(val, ctx->regs + DECON_UPDATE);
 }
 
 /*
- * Send one command-mode frame with the software trigger (vendor
- * DECON_SW_TRIG, decon_reg_7420.c:253-267, :703-713). HWTRIGMASK_DISPIF0
- * gates every trigger, not only the hardware one, so it stays set. The
- * hardware TE trigger stays off: armed, it resends the current frame on
- * each TE edge that finds DECON idle.
+ * A frame that got no TE in time is sent anyway, so the display never
+ * stalls. A flip left pending once its frame is out (no frame done, or
+ * DECON still latching when it came, and the TE interrupt off) is
+ * completed here as soon as DECON is done with the old state, and after
+ * DECON_FLIP_WAIT_MAX runs regardless: its out-fence must signal.
  */
-static void decon_i80_trigger(struct decon_context *ctx)
+static void decon_te_watchdog(struct work_struct *work)
 {
-	u32 val = readl(ctx->regs + TRIGCON);
-
-	val &= ~(TRIGCON_HWTRIG_INV_I80_RGB | TRIGCON_HWTRIGEN_I80_RGB |
-		 TRIGCON_TRIG_SAVE_DISABLE_SYNCMGR);
-	val |= TRIGCON_SWTRIGEN_I80_RGB | TRIGCON_HWTRIGMASK_DISPIF0 |
-	       TRIGCON_HWTRIGMASK_DISPIF1;
-	writel(val, ctx->regs + TRIGCON);
-	writel(val | TRIGCON_SWTRIGCMD_I80_RGB, ctx->regs + TRIGCON);
-}
-
-/* Send the flip event held for the frame that was just triggered. */
-static void decon_send_event(struct decon_context *ctx)
-{
-	struct drm_crtc *crtc = &ctx->crtc->base;
-	struct drm_pending_vblank_event *event;
+	struct decon_context *ctx = container_of(to_delayed_work(work),
+						 struct decon_context,
+						 te_watchdog);
+	struct drm_pending_vblank_event *flip = NULL;
 	unsigned long flags;
-
-	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	event = ctx->event;
-	ctx->event = NULL;
-	if (event)
-		drm_crtc_send_vblank_event(crtc, event);
-	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
-	if (event)
-		drm_crtc_vblank_put(crtc);
-}
-
-/*
- * Whether the frame triggered last is still being sent. Frame done may
- * still be pending when the next TE arrives, which also ends the
- * transfer; an idle DECON without it means the trigger was lost. A lost
- * or timed out frame is reported and sent once more; if that fails too,
- * wait for the next commit.
- */
-static bool decon_i80_frame_busy(struct decon_context *ctx)
-{
-	unsigned long flags;
-	bool busy = false;
-	s64 ms;
-	u32 val;
+	bool sent = false, off = false, again = false, forced = false;
+	u32 upd = 0, vc1 = 0;
+	bool busy = false, irq_on = false, vbl = false, sync = false;
 
 	spin_lock_irqsave(&ctx->te_lock, flags);
-	if (!ctx->xfer_start)
-		goto out;
-
-	ms = ktime_ms_delta(ktime_get(), ctx->xfer_start);
-	val = readl(ctx->regs + VIDCON1(0));
-	if (!VIDCON1_LINECNT_GET(val) &&
-	    (val & VIDCON1_VSTATUS_MASK) == VIDCON1_VSTATUS_IDLE) {
-		if (readl(ctx->regs + VIDINTCON1) & VIDINTCON1_INT_I80) {
-			ctx->xfer_start = 0;
-			ctx->xfer_retried = false;
-			goto out;
+	if (!pm_runtime_active(ctx->dev) || !READ_ONCE(ctx->crtc_active)) {
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+		return;
+	}
+	if (!ctx->trig_pending && ctx->flip_event) {
+		flip = decon_take_latched_flip(ctx);
+		if (!flip && ++ctx->flip_waits >= DECON_FLIP_WAIT_MAX) {
+			flip = ctx->flip_event;
+			ctx->flip_event = NULL;
+			forced = true;
 		}
-	} else if (ms < DECON_FRAME_TIMEOUT_MS) {
-		busy = true;
-		goto out;
+		if (flip) {
+			upd = readl(ctx->regs + DECON_UPDATE);
+			vc1 = readl(ctx->regs + VIDCON1(0));
+			busy = ctx->xfer_busy;
+			irq_on = ctx->te_irq_on;
+			vbl = ctx->vblank_on;
+			sync = ctx->te_sync;
+		} else {
+			again = true;
+		}
+	}
+	if (ctx->trig_pending) {
+		/* A lost frame-done must not hold the display either. */
+		decon_te_send(ctx);
+		sent = true;
+		if (++ctx->te_misses >= DECON_TE_MISS_MAX) {
+			/* Frame done feeds vblank again, as without TE. */
+			ctx->te_sync = false;
+			WRITE_ONCE(decon_te_active, false);
+			ctx->vblank_synced = false;
+			ctx->xfer_busy = false;
+			if (ctx->te_irq_on) {
+				ctx->te_irq_on = false;
+				disable_irq_nosync(ctx->te_irq);
+			}
+			off = true;
+		}
+		/* Its flip completes at frame done; check on it. */
+		again = !!ctx->flip_event;
+	}
+	if (again)
+		mod_delayed_work(system_highpri_wq, &ctx->te_watchdog,
+				 msecs_to_jiffies(DECON_TE_TIMEOUT_MS));
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
+
+	if (flip) {
+		WRITE_ONCE(decon_flip_late, decon_flip_late + 1);
+		if (forced)
+			WRITE_ONCE(decon_flip_forced, decon_flip_forced + 1);
+		dev_warn_ratelimited(ctx->dev,
+				     "flip completed by watchdog%s: te_sync %d xfer_busy %d te_irq %d vblank %d UPDATE %#x VIDCON1 %#x\n",
+				     forced ? " before latch" : "", sync, busy,
+				     irq_on, vbl, upd, vc1);
+		decon_send_flip(ctx, flip);
 	}
 
-	dev_warn_ratelimited(ctx->dev,
-			     "frame not done after %lld ms (VIDCON1 0x%08x TRIGCON 0x%08x)%s\n",
-			     ms, val, readl(ctx->regs + TRIGCON),
-			     ctx->xfer_retried ? ", giving up" : ", resending");
-	ctx->xfer_start = 0;
-	if (!ctx->xfer_retried) {
-		ctx->xfer_retried = true;
-		atomic_set(&ctx->frame_pending, 1);
+	if (sent) {
+		dev_warn_ratelimited(ctx->dev,
+				     "no TE for %u ms, frame sent without it\n",
+				     DECON_TE_TIMEOUT_MS);
+		drm_crtc_handle_vblank(&ctx->crtc->base);
 	}
-out:
-	spin_unlock_irqrestore(&ctx->te_lock, flags);
-	return busy;
+	if (off) {
+		if (ctx->drm_dev)
+			ctx->drm_dev->vblank_disable_immediate = false;
+		dev_warn(ctx->dev, "TE lost, frames sent on commit\n");
+	}
 }
 
 static irqreturn_t decon_te_irq_handler(int irq, void *dev_id)
 {
 	struct decon_context *ctx = dev_id;
-	unsigned long flags;
+	struct drm_pending_vblank_event *flip = NULL;
+	ktime_t now = ktime_get();
+	s64 d_on, stale_ms = 0;
+	u32 stale_vc1 = 0, stale_trig = 0;
+	bool vblank, wake_vsync = false;
 
+	spin_lock(&ctx->te_lock);
 	if (!pm_runtime_active(ctx->dev) || !ctx->drm_dev) {
-		decon_disable_te_irq_nosync(ctx);
+		if (ctx->te_irq_on) {
+			ctx->te_irq_on = false;
+			disable_irq_nosync(irq);
+		}
+		spin_unlock(&ctx->te_lock);
 		return IRQ_HANDLED;
 	}
 
 	/*
-	 * True hardware VBLANK: Panel physical TE pin asserted at V-Blank.
-	 * Feed DRM CRTC vblank to align compositor flips with panel refresh.
+	 * The Exynos 7420 EINT latches a TE edge while its interrupt is masked
+	 * and replays it as soon as the interrupt is enabled again: at an
+	 * arbitrary point of the panel's refresh, not at a TE. Sending a frame
+	 * then could tear, and its time would be a false vblank. A real TE
+	 * inside that window is skipped too; its frame goes out one refresh
+	 * later.
 	 */
-	if (test_bit(0, &ctx->irq_flags))
-		drm_crtc_handle_vblank(&ctx->crtc->base);
+	d_on = ktime_us_delta(now, ctx->te_on_time);
+	if (ctx->te_first) {
+		ctx->te_first = false;
+		decon_te_first[d_on < 100 ? 0 : d_on < 250 ? 1 :
+			       d_on < 1000 ? 2 : 3]++;
+	}
+	if (d_on < (s64)READ_ONCE(decon_te_replay_us)) {
+		WRITE_ONCE(decon_te_replay, decon_te_replay + 1);
+		spin_unlock(&ctx->te_lock);
+		return IRQ_HANDLED;
+	}
 
-	/* set wait vsync event to zero and wake up queue. */
+	/*
+	 * The panel's own refresh period, for stamping flips ahead of TE.
+	 * It starts from the display mode and follows the measured TE
+	 * intervals; a gap that is not one period (a missed TE, the
+	 * interrupt off) is not a sample.
+	 */
+	if (ctx->te_last) {
+		s64 d = ktime_to_ns(ktime_sub(now, ctx->te_last));
+		s64 p = ctx->te_period_ns;
+
+		if (!p && d >= 8000000 && d <= 34000000)
+			ctx->te_period_ns = d;
+		else if (p && d > p * 7 / 8 && d < p * 9 / 8)
+			ctx->te_period_ns = p + (d - p) / 16;
+		WRITE_ONCE(decon_te_period, ctx->te_period_ns);
+	}
+	ctx->te_last = now;
+
 	if (atomic_read(&ctx->wait_vsync_event)) {
 		atomic_set(&ctx->wait_vsync_event, 0);
+		wake_vsync = true;
+	}
+
+	/* Recover cleanly if a previous frame-done IRQ was ever lost. */
+	if (ctx->te_sync && ctx->trig_pending && ctx->xfer_busy &&
+	    ctx->trig_time &&
+	    ktime_ms_delta(now, ctx->trig_time) >= DECON_TE_TIMEOUT_MS &&
+	    decon_hw_idle(ctx) &&
+	    !(readl(ctx->regs + VIDINTCON1) & VIDINTCON1_INT_I80)) {
+		stale_ms = ktime_ms_delta(now, ctx->trig_time);
+		stale_vc1 = readl(ctx->regs + VIDCON1(0));
+		stale_trig = readl(ctx->regs + TRIGCON);
+		ctx->xfer_busy = false;
+	}
+
+	if (ctx->te_sync && ctx->trig_pending && !ctx->xfer_busy) {
+		decon_te_send(ctx);
+		ctx->te_misses = 0;
+		/*
+		 * A commit made after the last frame done: its frame goes
+		 * out from this TE, so complete its flip here, stamped with
+		 * this TE.
+		 */
+		flip = ctx->flip_event;
+		ctx->flip_event = NULL;
+		if (flip)
+			decon_st_te++;
+	} else if (ctx->te_sync && ctx->trig_pending) {
+		flip = NULL;
+	} else {
+		flip = decon_take_latched_flip(ctx);
+	}
+
+	vblank = ctx->te_sync && ctx->vblank_on;
+	if (ctx->te_sync && !vblank)
+		decon_te_novbl++;
+
+	/*
+	 * Gate the TE interrupt once idle. Keep it on while a flip waits for
+	 * its latch so it is checked again on the next TE.
+	 */
+	if (ctx->te_irq_on && !atomic_read(&ctx->wait_vsync_event) &&
+	    (!ctx->te_sync ||
+	     (!ctx->trig_pending && !vblank && !ctx->flip_event))) {
+		disable_irq_nosync(irq);
+		ctx->te_irq_on = false;
+	}
+	spin_unlock(&ctx->te_lock);
+
+	if (stale_ms)
+		dev_warn_ratelimited(ctx->dev,
+				     "frame done missed after %lld ms (VIDCON1 %#x TRIGCON %#x)\n",
+				     stale_ms, stale_vc1, stale_trig);
+
+	if (wake_vsync)
 		wake_up(&ctx->wait_vsync_queue);
+
+	if (vblank && drm_crtc_handle_vblank(&ctx->crtc->base) &&
+	    !READ_ONCE(ctx->vblank_synced)) {
+		spin_lock(&ctx->te_lock);
+		if (ctx->te_sync)
+			ctx->vblank_synced = true;
+		spin_unlock(&ctx->te_lock);
 	}
 
-	/*
-	 * Trigger a pending frame on this TE edge, unless the previous frame
-	 * is still being sent: a trigger during a transfer is dropped by the
-	 * hardware, so wait for the next edge instead.
-	 */
-	if (!decon_i80_frame_busy(ctx) && atomic_xchg(&ctx->frame_pending, 0)) {
-		writel(readl(ctx->regs + DECON_UPDATE) |
-		       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
-		decon_i80_trigger(ctx);
+	/* After the vblank count, so the event carries this TE's time. */
+	decon_send_flip(ctx, flip);
 
-		spin_lock_irqsave(&ctx->te_lock, flags);
-		ctx->xfer_start = ktime_get();
-		spin_unlock_irqrestore(&ctx->te_lock, flags);
-		decon_send_event(ctx);
-	}
+	return IRQ_HANDLED;
+}
 
-	/*
-	 * If vblank is disabled, no frame is pending, and no waiter is active,
-	 * gate the 60Hz TE GPIO interrupt on static screen (matching 3.10 DECON LPD).
-	 */
+/*
+ * Prepare TE-synchronised command-mode state when the CRTC enables.
+ * On PRO 5 the native samsung-dsim + S6E3FA3 panel pipeline turns on the
+ * panel and enables TE (DCS 0x35) after crtc->atomic_enable(), so we seed
+ * the TE period from the display mode and activate TE sync without blocking
+ * here; the TE watchdog falls back to commit-triggered frames if TE is ever
+ * absent.
+ */
+static void decon_te_init_state(struct decon_context *ctx)
+{
+	const struct drm_display_mode *mode;
+	unsigned long flags;
+	bool use_te;
+	u32 period;
+
+	mode = &ctx->crtc->base.state->adjusted_mode;
+	period = mode->clock ? div_u64((u64)mode->htotal * mode->vtotal *
+				       1000000, mode->clock) : 0;
+	use_te = ctx->i80_if && ctx->te_irq > 0 && READ_ONCE(decon_te_enable);
+
 	spin_lock_irqsave(&ctx->te_lock, flags);
-	if (ctx->te_irq_enabled &&
-	    (!pm_runtime_active(ctx->dev) ||
-	     (!test_bit(0, &ctx->irq_flags) &&
-	      !atomic_read(&ctx->frame_pending) &&
-	      !atomic_read(&ctx->wait_vsync_event) &&
-	      !ctx->xfer_start))) {
+	WRITE_ONCE(ctx->crtc_active, true);
+	ctx->te_sync = use_te;
+	WRITE_ONCE(decon_te_active, use_te);
+	ctx->vblank_on = false;
+	ctx->vblank_synced = false;
+	ctx->te_last = 0;
+	ctx->te_period_ns = period;
+	WRITE_ONCE(decon_te_period, period);
+	ctx->te_misses = 0;
+	ctx->trig_pending = false;
+	ctx->xfer_busy = false;
+	ctx->trig_time = 0;
+	ctx->flip_waits = 0;
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
+
+	if (ctx->drm_dev)
+		ctx->drm_dev->vblank_disable_immediate =
+			use_te && READ_ONCE(decon_vblank_fast_off);
+}
+
+static void decon_te_stop(struct decon_context *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->te_lock, flags);
+	WRITE_ONCE(ctx->crtc_active, false);
+	ctx->te_sync = false;
+	WRITE_ONCE(decon_te_active, false);
+	ctx->vblank_on = false;
+	ctx->vblank_synced = false;
+	ctx->trig_pending = false;
+	ctx->xfer_busy = false;
+	ctx->trig_time = 0;
+	if (ctx->te_irq > 0 && ctx->te_irq_on) {
+		ctx->te_irq_on = false;
 		disable_irq_nosync(ctx->te_irq);
-		ctx->te_irq_enabled = false;
 	}
 	spin_unlock_irqrestore(&ctx->te_lock, flags);
 
-	return IRQ_HANDLED;
+	if (ctx->te_irq > 0)
+		synchronize_irq(ctx->te_irq);
+
+	/*
+	 * crtc_active and te_sync are now false under te_lock, so no
+	 * concurrent flush, IRQ kick, or watchdog run can re-arm te_watchdog.
+	 */
+	cancel_delayed_work_sync(&ctx->te_watchdog);
 }
 
 static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
@@ -884,35 +1470,65 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
 			atomic_set(&ctx->dpu_frames, 1);
 	}
 
+	/*
+	 * Request the latch only now that every window is unprotected,
+	 * so a cleared STANDALONE_F means all of this commit is active.
+	 */
 	writel(readl(ctx->regs + DECON_UPDATE) |
 	       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
 
-	/*
-	 * Command mode has no continuous vsync from controller:
-	 * If physical TE pin IRQ is registered, gate transmission on the next
-	 * TE rising edge (V-Blank) to eliminate tearing.
-	 * Otherwise fall back to blind software trigger.
-	 */
 	if (ctx->i80_if) {
-		if (ctx->te_irq > 0) {
-			struct drm_crtc *drm_crtc = &crtc->base;
-			struct drm_pending_vblank_event *event;
-			unsigned long flags;
+		struct drm_crtc *crtc_base = &crtc->base;
+		struct drm_pending_vblank_event *event = crtc_base->state->event;
+		struct drm_pending_vblank_event *old = NULL;
+		unsigned long flags;
+		bool te_sync;
 
-			event = drm_crtc->state->event;
-			drm_crtc->state->event = NULL;
-			if (event) {
-				WARN_ON(drm_crtc_vblank_get(drm_crtc) != 0);
-				spin_lock_irqsave(&drm_crtc->dev->event_lock, flags);
-				WARN_ON(ctx->event);
-				ctx->event = event;
-				spin_unlock_irqrestore(&drm_crtc->dev->event_lock, flags);
-			}
-			atomic_set(&ctx->frame_pending, 1);
-			decon_enable_te_irq(ctx);
-		} else {
-			decon_i80_trigger(ctx);
+		if (event) {
+			crtc_base->state->event = NULL;
+			WARN_ON(drm_crtc_vblank_get(crtc_base) != 0);
 		}
+
+		if (ctx->icc_cur)
+			mod_delayed_work(system_wq, &ctx->bw_idle_work,
+					 msecs_to_jiffies(DECON_BW_IDLE_MS));
+
+		/*
+		 * Arm the flip event and pending trigger under one te_lock
+		 * section so a TE between them cannot complete the flip
+		 * without its frame. Without TE, trigger immediately and let
+		 * frame done (or the watchdog) complete the flip.
+		 */
+		spin_lock_irqsave(&ctx->te_lock, flags);
+		te_sync = ctx->te_sync;
+		if (te_sync) {
+			if (ctx->trig_pending)
+				WRITE_ONCE(decon_te_overwrite,
+					   decon_te_overwrite + 1);
+			if (event) {
+				old = ctx->flip_event;
+				ctx->flip_event = event;
+				ctx->flip_waits = 0;
+			}
+			ctx->trig_pending = true;
+			decon_te_irq_get(ctx);
+		} else {
+			if (event) {
+				old = ctx->flip_event;
+				ctx->flip_event = event;
+				ctx->flip_waits = 0;
+			}
+			decon_te_send(ctx);
+		}
+		if (ctx->crtc_active && (te_sync || event))
+			mod_delayed_work(system_highpri_wq, &ctx->te_watchdog,
+					 msecs_to_jiffies(DECON_TE_TIMEOUT_MS));
+		spin_unlock_irqrestore(&ctx->te_lock, flags);
+
+		/* Only after a flip_done timeout: do not leak it. */
+		if (WARN_ON_ONCE(old))
+			decon_send_flip(ctx, old);
+		return;
 	}
 
 	exynos_crtc_handle_event(crtc);
@@ -935,7 +1551,8 @@ static void decon_i80_stop(struct decon_context *ctx)
 		 TRIGCON_HWTRIGMASK_DISPIF1 | TRIGCON_SWTRIGCMD_I80_RGB);
 	writel(val, ctx->regs + TRIGCON);
 
-	if (!(readl(ctx->regs + VIDCON0) & VIDCON0_DECON_STOP_STATUS))
+	if (!(readl(ctx->regs + VIDCON0) &
+	      (VIDCON0_ENVID | VIDCON0_ENVID_F | VIDCON0_DECON_STOP_STATUS)))
 		return;
 
 	ret = readl_poll_timeout(ctx->regs + VIDCON1(0), val,
@@ -1047,13 +1664,6 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
 	struct decon_context *ctx = crtc->ctx;
 	int ret;
 
-	if (ctx->bus_qos_active) {
-		dev_pm_qos_update_request(&ctx->bus_qos_req, 416000);
-		ctx->cur_bus_qos = 416000;
-	}
-	if (ctx->icc)
-		icc_set_bw(ctx->icc, 500000, 1000000);
-
 	ret = pm_runtime_resume_and_get(ctx->dev);
 	if (ret < 0) {
 		DRM_DEV_ERROR(ctx->dev, "failed to enable DECON device.\n");
@@ -1068,7 +1678,9 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
 	if (ctx->i80_if)
 		writel(readl(ctx->regs + VIDINTCON0) | VIDINTCON0_INT_ENABLE |
 		       VIDINTCON0_INT_I80_EN, ctx->regs + VIDINTCON0);
-	WRITE_ONCE(ctx->crtc_active, true);
+
+	decon_te_init_state(ctx);
+
 	enable_irq(ctx->irq);
 
 	/* if vblank was enabled status, enable it again. */
@@ -1078,10 +1690,36 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
 	decon_commit(ctx->crtc);
 }
 
+/*
+ * The helpers skip atomic_begin/flush for a CRTC being turned off, so the
+ * window disables above are still shadow-protected and unlatched. Unprotect
+ * them, request a latch/trigger, and wait until DECON no longer reads the
+ * old buffers, so they can be freed safely once decon_atomic_disable returns.
+ */
+static void decon_stop_windows(struct decon_context *ctx)
+{
+	bool done;
+	int i, ret;
+
+	for (i = 0; i < WINDOWS_NR; i++)
+		decon_shadow_protect_win(ctx, i, false);
+	decon_i80_trigger(ctx);
+
+	ret = read_poll_timeout(decon_old_state_done, done, done, 100, 100000,
+				false, ctx);
+	if (ret)
+		dev_warn(ctx->dev, "window disable not latched\n");
+}
+
 static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
 {
 	struct decon_context *ctx = crtc->ctx;
+	struct drm_pending_vblank_event *flip;
+	unsigned long flags;
 	int i;
+
+	atomic_set(&ctx->dpu_frames, 0);
+	decon_te_stop(ctx);
 
 	/*
 	 * We need to make sure that all windows are disabled before we
@@ -1091,31 +1729,31 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
 	for (i = 0; i < WINDOWS_NR; i++)
 		decon_disable_plane(crtc, &ctx->planes[i]);
 
-	WRITE_ONCE(ctx->crtc_active, false);
-	atomic_set(&ctx->dpu_frames, 0);
-	atomic_set(&ctx->frame_pending, 0);
-	decon_disable_te_irq_nosync(ctx);
-	if (ctx->te_irq > 0)
-		synchronize_irq(ctx->te_irq);
-
 	if (ctx->i80_if) {
+		decon_stop_windows(ctx);
 		decon_i80_stop(ctx);
 		writel(readl(ctx->regs + VIDINTCON0) & ~(VIDINTCON0_INT_ENABLE |
 		       VIDINTCON0_INT_I80_EN), ctx->regs + VIDINTCON0);
-		ctx->xfer_start = 0;
-		ctx->xfer_retried = false;
-		decon_send_event(ctx);
+	} else {
+		for (i = 0; i < WINDOWS_NR; i++)
+			decon_shadow_protect_win(ctx, i, false);
+		writel(readl(ctx->regs + DECON_UPDATE) |
+		       DECON_UPDATE_STANDALONE_F, ctx->regs + DECON_UPDATE);
 	}
 
 	disable_irq(ctx->irq);
+
+	/* Drain any flip still waiting for its latch: the CRTC is off now. */
+	spin_lock_irqsave(&ctx->te_lock, flags);
+	flip = ctx->flip_event;
+	ctx->flip_event = NULL;
+	spin_unlock_irqrestore(&ctx->te_lock, flags);
+	decon_send_flip(ctx, flip);
+
 	pm_runtime_put_sync(ctx->dev);
 
-	if (ctx->bus_qos_active) {
-		dev_pm_qos_update_request(&ctx->bus_qos_req, 0);
-		ctx->cur_bus_qos = 0;
-	}
-	if (ctx->icc)
-		icc_set_bw(ctx->icc, 0, 0);
+	cancel_delayed_work_sync(&ctx->bw_idle_work);
+	decon_release_bandwidth(ctx);
 }
 
 /*
@@ -1205,10 +1843,8 @@ static int decon_set_crc_source(struct exynos_drm_crtc *crtc,
 	}
 	spin_unlock_irqrestore(&ctx->te_lock, flags);
 
-	if (enable && active && ctx->i80_if && READ_ONCE(ctx->crtc_active)) {
-		atomic_set(&ctx->frame_pending, 1);
-		decon_enable_te_irq(ctx);
-	}
+	if (enable && active && ctx->i80_if && READ_ONCE(ctx->crtc_active))
+		decon_i80_kick(ctx);
 
 	return 0;
 }
@@ -1218,6 +1854,7 @@ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
 	.atomic_disable = decon_atomic_disable,
 	.enable_vblank = decon_enable_vblank,
 	.disable_vblank = decon_disable_vblank,
+	.get_vblank_timestamp = decon_get_vblank_timestamp,
 	.atomic_check = decon_atomic_check,
 	.atomic_begin = decon_atomic_begin,
 	.update_plane = decon_update_plane,
@@ -1231,20 +1868,45 @@ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
 static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 {
 	struct decon_context *ctx = (struct decon_context *)dev_id;
+	struct drm_pending_vblank_event *flip = NULL;
 	bool emit_crc = false;
 	bool kick_i80 = false;
+	bool te_sync = false;
+	bool ahead = false;
 	u32 crcs[2] = { 0, 0 };
-	u32 val, clear_bit;
+	u32 val, clear_bit, period = 0;
 
-	/* Ack and end the transfer together, see decon_i80_frame_busy(). */
 	spin_lock(&ctx->te_lock);
 	val = readl(ctx->regs + VIDINTCON1);
-
 	clear_bit = ctx->i80_if ? VIDINTCON1_INT_I80 : VIDINTCON1_INT_FRAME;
-	if (val & clear_bit) {
+	if (val & clear_bit)
 		writel(clear_bit, ctx->regs + VIDINTCON1);
-		ctx->xfer_start = 0;
-		ctx->xfer_retried = false;
+
+	te_sync = ctx->te_sync;
+	if ((val & clear_bit) && ctx->i80_if) {
+		if (te_sync) {
+			if (ctx->trig_pending &&
+			    !(readl(ctx->regs + DECON_UPDATE) &
+			      DECON_UPDATE_STANDALONE_F))
+				decon_te_early_latch++;
+			if (ctx->xfer_busy && ctx->trig_time) {
+				s64 x = ktime_us_delta(ktime_get(),
+						       ctx->trig_time) / 2000;
+
+				decon_xfer_ms[clamp_t(s64, x, 0, 9)]++;
+			}
+		}
+		ctx->xfer_busy = false;
+
+		/*
+		 * Take any pending flip before CRC re-arm modifies DECON_UPDATE.
+		 * A commit made while this transfer ran: DECON is done with the
+		 * old framebuffers now, so complete the flip and let them go,
+		 * stamped with the next TE that will show the new frame.
+		 */
+		flip = decon_take_latched_flip(ctx);
+		ahead = te_sync && ctx->trig_pending;
+		period = ctx->te_period_ns;
 
 		if (ctx->crc_enabled && ctx->drm_dev) {
 			u32 crcctl = readl(ctx->regs + CRCCTRL) &
@@ -1275,12 +1937,6 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 	if (emit_crc)
 		drm_crtc_add_crc_entry(&ctx->crtc->base, false, 0, crcs);
 
-	if ((val & clear_bit) && ctx->i80_if && READ_ONCE(ctx->crtc_active) &&
-	    (atomic_xchg(&ctx->dpu_frames, 0) || kick_i80)) {
-		atomic_set(&ctx->frame_pending, 1);
-		decon_enable_te_irq(ctx);
-	}
-
 	/* check the crtc is detached already from encoder */
 	if (!ctx->drm_dev)
 		goto out;
@@ -1290,10 +1946,11 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 		goto out;
 
 	/*
-	 * If TE IRQ is active, TE handler drives vblank at true 60Hz.
-	 * Only use frame-done (INT_I80) as fallback when TE IRQ is unavailable.
+	 * With TE sync active, TE drives vblank at true panel refresh.
+	 * Without TE sync (RGB mode, te_sync=0, or TE lost), frame-done
+	 * stands in for vsync.
 	 */
-	if (ctx->te_irq <= 0) {
+	if (!te_sync && (val & clear_bit)) {
 		drm_crtc_handle_vblank(&ctx->crtc->base);
 
 		/* set wait vsync event to zero and wake up queue. */
@@ -1302,6 +1959,15 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
 			wake_up(&ctx->wait_vsync_queue);
 		}
 	}
+
+	if (flip) {
+		if (!ahead || !decon_send_flip_next_te(ctx, flip, period))
+			decon_send_flip(ctx, flip);
+	}
+
+	if ((val & clear_bit) && ctx->i80_if && READ_ONCE(ctx->crtc_active) &&
+	    (atomic_xchg(&ctx->dpu_frames, 0) || kick_i80))
+		decon_i80_kick(ctx);
 out:
 	return IRQ_HANDLED;
 }
@@ -1352,6 +2018,9 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 		ctx->configs[i].num_pixel_formats = ARRAY_SIZE(decon_formats);
 		ctx->configs[i].zpos = i;
 		ctx->configs[i].type = decon_win_types[i];
+		if (i)
+			ctx->configs[i].capabilities =
+				EXYNOS_DRM_PLANE_CAP_PIX_BLEND;
 
 		ret = exynos_plane_init(drm_dev, &ctx->planes[i], i,
 					&ctx->configs[i]);
@@ -1407,16 +2076,29 @@ static int decon_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct decon_context *ctx;
 	struct device_node *i80_if_timings;
+	struct icc_path *icc_path;
 	int ret;
 
 	if (!dev->of_node)
 		return -ENODEV;
+
+	/* Acquire interconnect path early as bus providers may still defer. */
+	icc_path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(icc_path))
+		return dev_err_probe(dev, PTR_ERR(icc_path),
+				     "failed to get the display bus path\n");
 
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
 
 	ctx->dev = dev;
+	ctx->icc_path = icc_path;
+	if (ctx->icc_path)
+		dev_info(dev, "ICC display bandwidth path registered\n");
+	spin_lock_init(&ctx->te_lock);
+	INIT_DELAYED_WORK(&ctx->bw_idle_work, decon_bw_idle_work);
+	INIT_DELAYED_WORK(&ctx->te_watchdog, decon_te_watchdog);
 
 	i80_if_timings = of_get_child_by_name(dev->of_node, "i80-if-timings");
 	if (i80_if_timings)
@@ -1486,24 +2168,28 @@ static int decon_probe(struct platform_device *pdev)
 		goto err_iounmap;
 	}
 
-	spin_lock_init(&ctx->te_lock);
 	if (ctx->te_gpio) {
 		ctx->te_irq = gpiod_to_irq(ctx->te_gpio);
 		if (ctx->te_irq > 0) {
-			ret = devm_request_irq(dev, ctx->te_irq, decon_te_irq_handler,
-					       IRQF_TRIGGER_RISING, "decon_te", ctx);
+			ret = devm_request_irq(dev, ctx->te_irq,
+					       decon_te_irq_handler,
+					       IRQF_TRIGGER_RISING |
+					       IRQF_NO_AUTOEN,
+					       "decon_te", ctx);
 			if (ret) {
-				dev_err(dev, "failed to request te irq: %d\n", ret);
+				dev_err(dev, "failed to request te irq: %d\n",
+					ret);
 				ctx->te_irq = 0;
 			} else {
-				ctx->te_irq_enabled = true;
-				decon_disable_te_irq_nosync(ctx);
 				dev_info(dev, "hardware TE interrupt registered (irq %d)\n",
 					 ctx->te_irq);
 			}
+		} else {
+			dev_warn(dev, "failed to map TE gpio irq: %d\n",
+				 ctx->te_irq);
+			ctx->te_irq = 0;
 		}
 	}
-	atomic_set(&ctx->frame_pending, 0);
 	atomic_set(&ctx->dpu_frames, 0);
 
 	init_waitqueue_head(&ctx->wait_vsync_queue);
@@ -1511,50 +2197,10 @@ static int decon_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, ctx);
 
-	{
-		struct device_node *bnode = of_parse_phandle(dev->of_node, "samsung,bus", 0);
-		if (bnode) {
-			struct platform_device *bsup = of_find_device_by_node(bnode);
-			of_node_put(bnode);
-			if (!bsup) {
-				ret = -EPROBE_DEFER;
-				goto err_iounmap;
-			}
-			if (device_link_add(dev, &bsup->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-				ctx->bus_dev = &bsup->dev;
-			put_device(&bsup->dev);
-		}
-		if (!ctx->bus_dev)
-			ctx->bus_dev = exynos_bus_get_dev("bus-mif");
-		if (!ctx->bus_dev)
-			ctx->bus_dev = exynos_bus_get_dev(NULL);
-		ctx->icc = devm_of_icc_get(dev, NULL);
-		if (IS_ERR(ctx->icc)) {
-			ret = PTR_ERR(ctx->icc);
-			if (ret == -EPROBE_DEFER)
-				goto err_iounmap;
-			dev_dbg(dev, "no interconnect path: %d\n", ret);
-			ctx->icc = NULL;
-			ret = 0;
-		} else if (ctx->icc) {
-			dev_info(dev, "ICC bandwidth path registered on bus-mif\n");
-		}
-		if (ctx->bus_dev) {
-			ctx->cur_bus_qos = 416000;
-			ret = dev_pm_qos_add_request(ctx->bus_dev, &ctx->bus_qos_req,
-						     DEV_PM_QOS_MIN_FREQUENCY, ctx->cur_bus_qos);
-			if (ret >= 0) {
-				ctx->bus_qos_active = true;
-				dev_info(dev, "registered DECON PM QoS request on %s: %u kHz\n",
-					 dev_name(ctx->bus_dev), ctx->cur_bus_qos);
-			}
-		}
-	}
-
 	ctx->encoder = exynos_dpi_probe(dev);
 	if (IS_ERR(ctx->encoder)) {
 		ret = PTR_ERR(ctx->encoder);
-		goto err_remove_qos;
+		goto err_iounmap;
 	}
 
 	pm_runtime_enable(dev);
@@ -1567,12 +2213,6 @@ static int decon_probe(struct platform_device *pdev)
 
 err_disable_pm_runtime:
 	pm_runtime_disable(dev);
-
-err_remove_qos:
-	if (ctx->bus_qos_active) {
-		dev_pm_qos_remove_request(&ctx->bus_qos_req);
-		ctx->bus_qos_active = false;
-	}
 
 err_iounmap:
 	iounmap(ctx->regs);
@@ -1588,10 +2228,8 @@ static int decon_remove(struct platform_device *pdev)
 
 	pm_runtime_disable(&pdev->dev);
 
-	if (ctx && ctx->bus_qos_active) {
-		dev_pm_qos_remove_request(&ctx->bus_qos_req);
-		ctx->bus_qos_active = false;
-	}
+	cancel_delayed_work_sync(&ctx->te_watchdog);
+	cancel_delayed_work_sync(&ctx->bw_idle_work);
 
 	iounmap(ctx->regs);
 
