@@ -2,9 +2,11 @@
 /* BQ27532 telemetry + OEM CHEM_ID query; no unseal/reset/data-flash writes. */
 #include <linux/i2c.h>
 #include <linux/delay.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/pm.h>
 #include <linux/power_supply.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 struct m86_gauge {
@@ -174,6 +176,34 @@ static void gauge_stop(void *data)
 	cancel_delayed_work_sync(&g->poll);
 }
 
+static ssize_t state_of_health_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct m86_gauge *g = power_supply_get_drvdata(psy);
+	int v;
+
+	if (READ_ONCE(g->suspended))
+		return -EAGAIN;
+
+	/* Standard read-only StateOfHealth() command (0x1c/0x1d, 2-byte LE). */
+	v = m86_read(g, 0x1c);
+	if (v < 0)
+		return v == -ESHUTDOWN ? -EAGAIN : v;
+
+	if (((v >> 8) & 0xff) == 0)
+		return -ENODATA;
+
+	return sysfs_emit(buf, "%u\n", min_t(unsigned int, v & 0xff, 100));
+}
+static DEVICE_ATTR_RO(state_of_health);
+
+static struct attribute *m86_gauge_attrs[] = {
+	&dev_attr_state_of_health.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(m86_gauge);
+
 static const struct power_supply_desc m86_desc = {
 	.name = "m86-bq27532",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
@@ -217,6 +247,7 @@ static int m86_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&g->poll, gauge_poll);
 	cfg.drv_data = g;
 	cfg.of_node = client->dev.of_node;
+	cfg.attr_grp = m86_gauge_groups;
 	g->psy = devm_power_supply_register(&client->dev, &m86_desc, &cfg);
 	if (IS_ERR(g->psy))
 		return PTR_ERR(g->psy);
