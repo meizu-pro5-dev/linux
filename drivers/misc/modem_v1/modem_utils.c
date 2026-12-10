@@ -347,8 +347,8 @@ void pr_ipc(int level, const char *tag, const char *data, size_t len)
 int pr_buffer(const char *tag, const char *data, size_t data_len,
 							size_t max_len)
 {
-	size_t len = min(data_len, max_len);
-	unsigned char str[len ? len * 3 : 1]; /* 1 <= sizeof <= max_len*3 */
+	size_t len = min3(data_len, max_len, (size_t)64);
+	char str[64 * 3 + 1];
 	dump2hex(str, data, len);
 
 	/* don't change this printk to mif_debug for print this as level7 */

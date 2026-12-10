@@ -64,6 +64,7 @@ static inline void in_set_log_info(const char *str)
 	mif_err("modemIF log info: %s\n", str);
 }
 
+#ifndef MODULE
 static int set_log_info(char *str)
 {
 	in_set_log_info((const char *)str);
@@ -71,6 +72,7 @@ static int set_log_info(char *str)
 }
 
 __setup("log_info=", set_log_info);
+#endif
 
 static ssize_t show_ipc_log(struct device *dev,
 			       struct device_attribute *attr,
