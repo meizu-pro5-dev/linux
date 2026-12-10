@@ -23,7 +23,7 @@
 	compatible = "meizu,m86", "samsung,exynos7420", "samsung,exynos7";
 
 	aliases {
-		/* PMIC RTC keeps rtc0 for hctosys; the SoC RTC only provides alarms. */
+		/* PMIC RTC keeps rtc0 for hctosys and alarm wakeups via gpa3-0; SoC RTC stays rtc1. */
 		rtc0 = &m86_pmic;
 		rtc1 = &rtc;
 		serial0 = &serial_2;
@@ -45,7 +45,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "earlycon=exynos4210,0x14c30000 console=ttySAC0,115200n8 console=tty0 rdinit=/init maxcpus=8 loglevel=4 nokaslr panic=5 oops=panic drm.vblankoffdelay=100 drm.dumb_render_allow=1";
+		bootargs = "earlycon=exynos4210,0x14c30000 console=ttySAC0,115200n8 rdinit=/init maxcpus=8 loglevel=4 nokaslr panic=5 oops=panic drm.dumb_render_allow=1";
 	};
 
 	/* Populated in-place at early boot from S-Boot's firmware FDT (/bootinfo). */
@@ -1076,7 +1076,15 @@
 		reg = <0x66>;
 		meizu,skip-undescribed-rails;
 		meizu,int-ldo8-coupler;
-		/* No PMIC IRQ: no RTC alarm or wakeup from the PMIC. */
+		/*
+		 * S2MPS15 PMIC interrupt on gpa3-0 (active low, pulled up per
+		 * stock m86-i2c-codegen.dtsi) enables rtc0 alarms and wakeups.
+		 */
+		interrupt-parent = <&gpa3>;
+		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pmic_irq>;
+		wakeup-source;
 		regulators {
 			/* Dynamic MIF, CPU, and INT rails: BUCK1, BUCK2, BUCK3, BUCK4 */
 			m86_buck1_mif: BUCK1 {
@@ -1473,6 +1481,13 @@
 };
 
 &pinctrl_alive {
+	pmic_irq: pmic-irq-pins {
+		samsung,pins = "gpa3-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+	};
+
 	ccd_int: ccd-int-pins {
 		samsung,pins = "gpa1-5";
 		samsung,pin-function = <0xf>;
