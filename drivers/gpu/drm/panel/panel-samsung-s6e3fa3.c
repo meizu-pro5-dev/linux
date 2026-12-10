@@ -22,6 +22,10 @@ int m86_panel_is_white_glass(void)
 }
 EXPORT_SYMBOL_GPL(m86_panel_is_white_glass);
 
+#define S6E3FA3_NORMAL_MAX_BRIGHTNESS	255
+#define S6E3FA3_HBM_MAX_BRIGHTNESS	300
+#define S6E3FA3_DEFAULT_BRIGHTNESS	68
+
 struct m86_panel {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -32,10 +36,14 @@ struct m86_panel {
 	u8 lcd_id[3];
 	u8 last_rddpm;
 	u8 acl;
+	u8 hw_brightness;
 	bool prepared;
 	bool id_valid;
 	bool rddpm_checked;
-	bool hbm;
+	bool hw_brightness_valid;
+	bool hbm_manual;
+	bool hbm_auto;
+	bool hw_hbm;
 };
 
 static inline struct m86_panel *to_m86(struct drm_panel *p)
@@ -43,18 +51,73 @@ static inline struct m86_panel *to_m86(struct drm_panel *p)
 	return container_of(p, struct m86_panel, panel);
 }
 
+static int m86_set_hw_hbm_locked(struct m86_panel *p, bool enable)
+{
+	u8 cmd[] = { 0x53, enable ? 0xe0 : 0x20 };
+	int ret;
+
+	if (!p->prepared || p->hw_hbm == enable)
+		return 0;
+
+	ret = mipi_dsi_dcs_write_buffer(p->dsi, cmd, sizeof(cmd));
+	if (ret < 0)
+		return ret;
+
+	p->hw_hbm = enable;
+	return 0;
+}
+
+static int m86_set_hw_brightness_locked(struct m86_panel *p, u8 level)
+{
+	u8 data[] = { 0x51, level };
+	int ret;
+
+	if (!p->prepared || (p->hw_brightness_valid && p->hw_brightness == level))
+		return 0;
+
+	ret = mipi_dsi_dcs_write_buffer(p->dsi, data, sizeof(data));
+	if (ret < 0)
+		return ret;
+
+	p->hw_brightness = level;
+	p->hw_brightness_valid = true;
+	return 0;
+}
+
 static int m86_brightness(struct backlight_device *bl)
 {
 	struct m86_panel *p = bl_get_data(bl);
-	u8 data[] = { 0x51, backlight_get_brightness(bl) };
+	int level = backlight_get_brightness(bl);
+	bool want_auto_hbm;
+	bool eff_hbm;
+	u8 hw_level;
 	int ret = 0;
 
+	if (level < 0)
+		level = 0;
+	else if (level > S6E3FA3_HBM_MAX_BRIGHTNESS)
+		level = S6E3FA3_HBM_MAX_BRIGHTNESS;
+
+	want_auto_hbm = level > S6E3FA3_NORMAL_MAX_BRIGHTNESS;
+	hw_level = want_auto_hbm ? S6E3FA3_NORMAL_MAX_BRIGHTNESS : (u8)level;
+
 	mutex_lock(&p->lock);
-	if (p->prepared)
-		ret = mipi_dsi_dcs_write_buffer(p->dsi, data, sizeof(data)) < 0 ?
-		      -EIO : 0;
+	eff_hbm = want_auto_hbm || p->hbm_manual;
+	if (p->prepared) {
+		if (eff_hbm) {
+			ret = m86_set_hw_brightness_locked(p, hw_level);
+			if (!ret)
+				ret = m86_set_hw_hbm_locked(p, true);
+		} else {
+			ret = m86_set_hw_hbm_locked(p, false);
+			if (!ret)
+				ret = m86_set_hw_brightness_locked(p, hw_level);
+		}
+	}
+	if (!ret)
+		p->hbm_auto = want_auto_hbm;
 	mutex_unlock(&p->lock);
-	return ret;
+	return ret < 0 ? -EIO : 0;
 }
 
 static const struct backlight_ops m86_bl_ops = {
@@ -111,7 +174,7 @@ static int m86_prepare(struct drm_panel *panel)
 		memcpy(buf, c->data, c->length);
 		if (!c->generic && c->length == 2) {
 			if (buf[0] == 0x53)
-				buf[1] = p->hbm ? 0xe0 : 0x20;
+				buf[1] = p->hbm_manual ? 0xe0 : 0x20;
 			else if (buf[0] == 0x55)
 				buf[1] = p->acl;
 		}
@@ -123,6 +186,9 @@ static int m86_prepare(struct drm_panel *panel)
 		if (c->delay)
 			msleep(c->delay);
 	}
+	p->hw_hbm = p->hbm_manual;
+	p->hw_brightness = 0;
+	p->hw_brightness_valid = true;
 	p->prepared = true;
 
 	if (!p->id_valid) {
@@ -196,6 +262,9 @@ static int m86_disable(struct drm_panel *panel)
 	int ret;
 
 	mutex_lock(&p->lock);
+	p->hbm_auto = false;
+	if (p->prepared && !p->hbm_manual)
+		m86_set_hw_hbm_locked(p, false);
 	ret = mipi_dsi_dcs_set_display_off(p->dsi);
 	mutex_unlock(&p->lock);
 
@@ -217,6 +286,10 @@ static int m86_unprepare(struct drm_panel *panel)
 	msleep(150);
 	gpiod_set_value_cansleep(p->reset, 1);
 	p->prepared = false;
+	p->hw_hbm = false;
+	p->hw_brightness = 0;
+	p->hw_brightness_valid = false;
+	p->hbm_auto = false;
 	ret = regulator_bulk_disable(2, p->supplies);
 	mutex_unlock(&p->lock);
 	return ret;
@@ -326,7 +399,7 @@ static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
 	ssize_t ret;
 
 	mutex_lock(&p->lock);
-	ret = sysfs_emit(buf, "%u\n", p->hbm ? 1 : 0);
+	ret = sysfs_emit(buf, "%u\n", (p->hbm_manual || p->hbm_auto) ? 1 : 0);
 	mutex_unlock(&p->lock);
 	return ret;
 }
@@ -343,16 +416,12 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 
 	mutex_lock(&p->lock);
-	if (p->prepared) {
-		u8 cmd[] = { 0x53, val ? 0xe0 : 0x20 };
-
-		ret = mipi_dsi_dcs_write_buffer(p->dsi, cmd, sizeof(cmd));
-		if (ret < 0) {
-			mutex_unlock(&p->lock);
-			return ret;
-		}
+	ret = m86_set_hw_hbm_locked(p, val || p->hbm_auto);
+	if (ret < 0) {
+		mutex_unlock(&p->lock);
+		return ret;
 	}
-	p->hbm = val;
+	p->hbm_manual = val;
 	mutex_unlock(&p->lock);
 	return count;
 }
@@ -414,8 +483,8 @@ static int m86_probe(struct mipi_dsi_device *dsi)
 	struct m86_panel *p;
 	struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.max_brightness = 255,
-		.brightness = 68,
+		.max_brightness = S6E3FA3_HBM_MAX_BRIGHTNESS,
+		.brightness = S6E3FA3_DEFAULT_BRIGHTNESS,
 	};
 	int ret;
 
