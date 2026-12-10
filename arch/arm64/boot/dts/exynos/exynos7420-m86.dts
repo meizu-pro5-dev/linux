@@ -1903,6 +1903,16 @@
 				interrupt-parent = <&gpa2>;
 				interrupts = <3 IRQ_TYPE_EDGE_RISING>;
 				interrupt-names = "host-wake";
+				/*
+				 * BCM4345 FW 7.45.71.r8 non-zero country revisions;
+				 * every other ISO3166 code falls back to <CC>/0.
+				 */
+				brcm,ccode-map = "CN-CN-38", "AE-AE-6", "AG-AG-2",
+						 "BN-BN-4", "BS-BS-2", "CO-CO-17",
+						 "IL-BO-0", "KW-KW-5", "LB-LB-5",
+						 "MA-MA-2", "MW-MW-1", "PY-PY-2",
+						 "RU-RU-13", "TR-TR-7", "TW-TW-1",
+						 "UA-UA-8", "VG-VG-2", "VN-VN-4";
 			};
 		};
 	};
