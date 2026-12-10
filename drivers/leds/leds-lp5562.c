@@ -99,6 +99,16 @@
 #define LP5562_CMD_DIRECT		0x3F
 #define LP5562_PATTERN_OFF		0
 
+/* Engine Instruction Encodings (16-bit big-endian) */
+#define LP5562_INSN_SET_PWM_HI		0x40
+#define LP5562_INSN_PRESCALE_512	BIT(6)	/* 15.625 ms tick vs 0.488 ms */
+#define LP5562_INSN_RAMP_DOWN		BIT(7)	/* Decrement PWM output */
+#define LP5562_INSN_MAX_STEP_TIME	63
+#define LP5562_INSN_MAX_INC		128
+#define LP5562_TICK_FAST_US		488	/* 16 / 32768 s */
+#define LP5562_TICK_SLOW_US		15625	/* 512 / 32768 s */
+#define LP5562_DEFAULT_BLINK_MS		500
+
 static inline void lp5562_wait_opmode_done(void)
 {
 	/* operation mode change needs to be longer than 153 us */
@@ -312,6 +322,23 @@ static int lp5562_post_init_device(struct lp55xx_chip *chip)
 	return 0;
 }
 
+static void lp5562_stop_w_engine_locked(struct lp55xx_chip *chip,
+					struct lp55xx_led *led)
+{
+	u8 eng_sel = 0;
+	u8 enable = 0;
+
+	if (!lp55xx_read(chip, LP5562_REG_ENG_SEL, &eng_sel) &&
+	    !lp55xx_read(chip, LP5562_REG_ENABLE, &enable)) {
+		bool w_on_eng1 = (led->chan_nr == 3) &&
+				 ((eng_sel & LP5562_ENG_FOR_W_M) == LP5562_ENG1_FOR_W);
+		bool eng1_running = (enable & LP5562_EXEC_ENG1_M) != 0;
+
+		if (w_on_eng1 || eng1_running)
+			lp5562_run_engine(chip, false);
+	}
+}
+
 static int lp5562_led_brightness(struct lp55xx_led *led)
 {
 	struct lp55xx_chip *chip = led->chip;
@@ -324,10 +351,166 @@ static int lp5562_led_brightness(struct lp55xx_led *led)
 	int ret;
 
 	mutex_lock(&chip->lock);
+	/* Stop Engine 1 before applying steady direct PWM (0 or 1..255). */
+	lp5562_stop_w_engine_locked(chip, led);
 	ret = lp55xx_write(chip, addr[led->chan_nr], led->brightness);
 	mutex_unlock(&chip->lock);
 
 	return ret;
+}
+
+static void lp5562_emit_insn(u8 *prog, int *pos, u8 hi, u8 lo)
+{
+	if (*pos + 2 > LP5562_PROGRAM_LENGTH)
+		return;
+
+	prog[(*pos)++] = hi;
+	prog[(*pos)++] = lo;
+}
+
+static void lp5562_emit_ramp(u8 *prog, int *pos, bool up, u8 steps,
+			     unsigned long duration_ms)
+{
+	u64 step_us;
+	u8 prescale;
+	u32 step_time;
+
+	if (!steps)
+		return;
+
+	step_us = DIV_ROUND_CLOSEST_ULL((u64)duration_ms * 1000ULL, steps);
+	if (step_us <= (u64)LP5562_INSN_MAX_STEP_TIME * LP5562_TICK_FAST_US) {
+		prescale = 0;
+		step_time = clamp_t(u32,
+				    DIV_ROUND_CLOSEST_ULL(step_us, LP5562_TICK_FAST_US),
+				    1, LP5562_INSN_MAX_STEP_TIME);
+	} else {
+		prescale = LP5562_INSN_PRESCALE_512;
+		step_time = clamp_t(u32,
+				    DIV_ROUND_CLOSEST_ULL(step_us, LP5562_TICK_SLOW_US),
+				    1, LP5562_INSN_MAX_STEP_TIME);
+	}
+
+	while (steps > 0) {
+		u8 chunk = min_t(u8, steps, LP5562_INSN_MAX_INC);
+		u8 hi = prescale | (u8)step_time;
+		u8 lo = (up ? 0 : LP5562_INSN_RAMP_DOWN) | (chunk - 1);
+
+		lp5562_emit_insn(prog, pos, hi, lo);
+		steps -= chunk;
+	}
+}
+
+static void lp5562_emit_wait(u8 *prog, int *pos, unsigned long duration_ms,
+			     int max_insns)
+{
+	u64 ticks;
+	int emitted = 0;
+
+	if (!duration_ms || max_insns <= 0)
+		return;
+
+	if (duration_ms < 16) {
+		u32 step_time = clamp_t(u32,
+					DIV_ROUND_CLOSEST(duration_ms * 1000UL,
+							  LP5562_TICK_FAST_US),
+					1, LP5562_INSN_MAX_STEP_TIME);
+		lp5562_emit_insn(prog, pos, (u8)step_time, 0x00);
+		return;
+	}
+
+	ticks = DIV_ROUND_CLOSEST_ULL((u64)duration_ms * 1000ULL,
+				      LP5562_TICK_SLOW_US);
+	if (!ticks)
+		ticks = 1;
+
+	while (ticks > 0 && emitted < max_insns) {
+		u32 chunk = min_t(u64, ticks, LP5562_INSN_MAX_STEP_TIME);
+
+		lp5562_emit_insn(prog, pos,
+				 LP5562_INSN_PRESCALE_512 | (u8)chunk, 0x00);
+		ticks -= chunk;
+		emitted++;
+	}
+}
+
+static void lp5562_build_breath_program(u8 *prog, u8 peak,
+					unsigned long on_ms,
+					unsigned long off_ms)
+{
+	unsigned long ramp_ms = (on_ms * 2) / 5;
+	unsigned long hold_ms = on_ms - (2 * ramp_ms);
+	int pos = 0;
+	int max_off_insns;
+
+	memset(prog, 0, LP5562_PROGRAM_LENGTH);
+
+	/* Start cleanly from 0, ramp up to peak, hold, ramp down, wait off, loop */
+	lp5562_emit_insn(prog, &pos, LP5562_INSN_SET_PWM_HI, 0x00);
+	lp5562_emit_ramp(prog, &pos, true, peak, ramp_ms);
+	if (hold_ms > 0)
+		lp5562_emit_wait(prog, &pos, hold_ms, 2);
+	lp5562_emit_ramp(prog, &pos, false, peak, ramp_ms);
+	lp5562_emit_insn(prog, &pos, LP5562_INSN_SET_PWM_HI, 0x00);
+
+	/* Reserve 2 bytes for trailing RST (0x0000) to loop from PC=0 */
+	max_off_insns = (LP5562_PROGRAM_LENGTH - 2 - pos) / 2;
+	lp5562_emit_wait(prog, &pos, off_ms, max_off_insns);
+	lp5562_emit_insn(prog, &pos, 0x00, 0x00);
+}
+
+static int lp5562_blink_set(struct led_classdev *led_cdev,
+			    unsigned long *delay_on,
+			    unsigned long *delay_off)
+{
+	struct lp55xx_led *led = container_of(led_cdev, struct lp55xx_led, cdev);
+	struct lp55xx_chip *chip = led->chip;
+	u8 prog[LP5562_PROGRAM_LENGTH];
+	u32 peak;
+	int i;
+
+	if (led->chan_nr != 3)
+		return -EINVAL;
+
+	if (!*delay_on && !*delay_off) {
+		*delay_on = LP5562_DEFAULT_BLINK_MS;
+		*delay_off = LP5562_DEFAULT_BLINK_MS;
+	}
+
+	peak = led_cdev->brightness ?
+		min_t(u32, led_cdev->brightness, led_cdev->max_brightness) :
+		led_cdev->max_brightness;
+	peak = clamp_t(u32, peak, 1, 255);
+
+	if (!*delay_on || !*delay_off) {
+		mutex_lock(&chip->lock);
+		lp5562_stop_w_engine_locked(chip, led);
+		lp55xx_write(chip, LP5562_REG_W_PWM,
+			     (*delay_on == 0) ? 0 : (u8)peak);
+		mutex_unlock(&chip->lock);
+		return 0;
+	}
+
+	lp5562_build_breath_program(prog, (u8)peak, *delay_on, *delay_off);
+
+	mutex_lock(&chip->lock);
+	lp55xx_write(chip, LP5562_REG_ENABLE, LP5562_ENABLE_DEFAULT);
+	lp5562_wait_enable_done();
+	lp5562_stop_engine(chip);
+
+	lp55xx_update_bits(chip, LP5562_REG_ENG_SEL,
+			   LP5562_ENG_FOR_W_M, LP5562_ENG1_FOR_W);
+
+	chip->engine_idx = LP55XX_ENGINE_1;
+	lp5562_load_engine(chip);
+
+	for (i = 0; i < LP5562_PROGRAM_LENGTH; i++)
+		lp55xx_write(chip, LP5562_REG_PROG_MEM_ENG1 + i, prog[i]);
+
+	lp5562_run_engine(chip, true);
+	mutex_unlock(&chip->lock);
+
+	return 0;
 }
 
 static void lp5562_write_program_memory(struct lp55xx_chip *chip,
@@ -557,6 +740,13 @@ static int lp5562_probe(struct i2c_client *client)
 	ret = lp55xx_register_leds(led, chip);
 	if (ret)
 		goto err_out;
+
+	for (ret = 0; ret < pdata->num_channels; ret++) {
+		if (pdata->led_config[ret].led_current != 0 &&
+		    pdata->led_config[ret].num_colors <= 1 &&
+		    led[ret].chan_nr == 3)
+			led[ret].cdev.blink_set = lp5562_blink_set;
+	}
 
 	ret = lp55xx_register_sysfs(chip);
 	if (ret) {
