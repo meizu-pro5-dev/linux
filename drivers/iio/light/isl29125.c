@@ -14,6 +14,8 @@
 #include <linux/i2c.h>
 #include <linux/delay.h>
 #include <linux/m86-panel-info.h>
+#include <linux/math64.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/mod_devicetable.h>
 #include <linux/regulator/consumer.h>
@@ -50,10 +52,21 @@
 
 #define ISL29125_MODE_RANGE BIT(3)
 
+/*
+ * Auto-range thresholds accounting for the 26.67x (10000 / 375 lux) range ratio:
+ * - Low -> High at 0xCCCC (52428 = 80% of 375 lux = 300.0 bare-die lux, 0x07AE in High).
+ * - High -> Low at 0x0500 (1280 = 195.3 bare-die lux = 52% of 375 lux), avoiding
+ *   ping-pong across the 52%..80% hysteresis band and staying in High across 10k+ lux HBM.
+ */
+#define ISL29125_AUTORANGE_HIGH_THRESH 0xCCCC
+#define ISL29125_AUTORANGE_LOW_THRESH 0x0500
+#define ISL29125_AUTORANGE_REREAD_THRESH 64
+
 #define ISL29125_STATUS_CONV BIT(1)
 
 struct isl29125_data {
 	struct i2c_client *client;
+	struct mutex lock;
 	u8 conf1;
 	u32 lux_coef;
 	u32 white_lux_coef;
@@ -142,6 +155,16 @@ static u32 isl29125_effective_lux_coef(const struct isl29125_data *data)
 	return data->lux_coef;
 }
 
+static u32 isl29125_lux_coef_for_range(const struct isl29125_data *data,
+				       bool high_range)
+{
+	u32 base_coef = isl29125_effective_lux_coef(data);
+
+	if (high_range)
+		return base_coef;
+	return div_u64((u64)base_coef * 615, 16399);
+}
+
 static int isl29125_read_raw(struct iio_dev *indio_dev,
 			   struct iio_chan_spec const *chan,
 			   int *val, int *val2, long mask)
@@ -151,43 +174,72 @@ static int isl29125_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
-	case IIO_CHAN_INFO_PROCESSED:
+	case IIO_CHAN_INFO_PROCESSED: {
+		bool high_range;
+		int si;
+
 		ret = iio_device_claim_direct_mode(indio_dev);
 		if (ret)
 			return ret;
-		if (chan->type == IIO_LIGHT)
-			ret = isl29125_read_data(data, 0);
-		else
-			ret = isl29125_read_data(data, chan->scan_index);
+		mutex_lock(&data->lock);
+		si = (chan->type == IIO_LIGHT) ? 0 : chan->scan_index;
+		high_range = !!(data->conf1 & ISL29125_MODE_RANGE);
+		ret = isl29125_read_data(data, si);
+		if (ret >= 0 && chan->type == IIO_LIGHT) {
+			if (!high_range && ret > ISL29125_AUTORANGE_HIGH_THRESH) {
+				data->conf1 |= ISL29125_MODE_RANGE;
+				ret = isl29125_read_data(data, 0);
+				if (ret >= 0)
+					high_range = true;
+			} else if (high_range &&
+				   ret < ISL29125_AUTORANGE_LOW_THRESH) {
+				data->conf1 &= ~ISL29125_MODE_RANGE;
+				if (ret < ISL29125_AUTORANGE_REREAD_THRESH ||
+				    mask == IIO_CHAN_INFO_RAW) {
+					ret = isl29125_read_data(data, 0);
+					if (ret >= 0)
+						high_range = false;
+				} else {
+					i2c_smbus_write_byte_data(data->client,
+								  ISL29125_CONF1,
+								  data->conf1);
+				}
+			}
+		}
+		mutex_unlock(&data->lock);
 		iio_device_release_direct_mode(indio_dev);
 		if (ret < 0)
 			return ret;
 		if (mask == IIO_CHAN_INFO_PROCESSED) {
-			u32 base_coef = isl29125_effective_lux_coef(data);
-			u32 coef = (data->conf1 & ISL29125_MODE_RANGE) ?
-				base_coef :
-				((u64)base_coef * 615) / 16399;
-			*val = ((u64)ret * coef) / 2560;
+			u32 coef = isl29125_lux_coef_for_range(data, high_range);
+
+			*val = div_u64((u64)ret * coef, 2560);
 		} else {
 			*val = ret;
 		}
 		return IIO_VAL_INT;
-	case IIO_CHAN_INFO_SCALE:
+	}
+	case IIO_CHAN_INFO_SCALE: {
+		bool high_range;
+
+		mutex_lock(&data->lock);
+		high_range = !!(data->conf1 & ISL29125_MODE_RANGE);
+		mutex_unlock(&data->lock);
+
 		if (chan->type == IIO_LIGHT) {
-			u32 base_coef = isl29125_effective_lux_coef(data);
-			u32 coef = (data->conf1 & ISL29125_MODE_RANGE) ?
-				base_coef :
-				((u64)base_coef * 615) / 16399;
+			u32 coef = isl29125_lux_coef_for_range(data, high_range);
+
 			*val = coef / 2560;
-			*val2 = ((u64)(coef % 2560) * 1000000) / 2560;
+			*val2 = div_u64((u64)(coef % 2560) * 1000000, 2560);
 			return IIO_VAL_INT_PLUS_MICRO;
 		}
 		*val = 0;
-		if (data->conf1 & ISL29125_MODE_RANGE)
+		if (high_range)
 			*val2 = ISL29125_SENSING_RANGE_1; /*10k lux full range*/
 		else
 			*val2 = ISL29125_SENSING_RANGE_0; /*375 lux full range*/
 		return IIO_VAL_INT_PLUS_MICRO;
+	}
 	}
 	return -EINVAL;
 }
@@ -197,19 +249,32 @@ static int isl29125_write_raw(struct iio_dev *indio_dev,
 			       int val, int val2, long mask)
 {
 	struct isl29125_data *data = iio_priv(indio_dev);
+	u8 conf1;
+	int ret;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
 		if (val != 0)
 			return -EINVAL;
-		if (val2 == ISL29125_SENSING_RANGE_1)
-			data->conf1 |= ISL29125_MODE_RANGE;
-		else if (val2 == ISL29125_SENSING_RANGE_0)
-			data->conf1 &= ~ISL29125_MODE_RANGE;
-		else
+		if (val2 != ISL29125_SENSING_RANGE_1 &&
+		    val2 != ISL29125_SENSING_RANGE_0)
 			return -EINVAL;
-		return i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
-			data->conf1);
+		ret = iio_device_claim_direct_mode(indio_dev);
+		if (ret)
+			return ret;
+		mutex_lock(&data->lock);
+		conf1 = data->conf1;
+		if (val2 == ISL29125_SENSING_RANGE_1)
+			conf1 |= ISL29125_MODE_RANGE;
+		else
+			conf1 &= ~ISL29125_MODE_RANGE;
+		ret = i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
+						conf1);
+		if (!ret)
+			data->conf1 = conf1;
+		mutex_unlock(&data->lock);
+		iio_device_release_direct_mode(indio_dev);
+		return ret;
 	default:
 		return -EINVAL;
 	}
@@ -261,20 +326,31 @@ static const struct iio_info isl29125_info = {
 static int isl29125_buffer_postenable(struct iio_dev *indio_dev)
 {
 	struct isl29125_data *data = iio_priv(indio_dev);
+	u8 conf1;
+	int ret;
 
-	data->conf1 |= ISL29125_MODE_RGB;
-	return i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
-		data->conf1);
+	mutex_lock(&data->lock);
+	conf1 = (data->conf1 & ~ISL29125_MODE_MASK) | ISL29125_MODE_RGB;
+	ret = i2c_smbus_write_byte_data(data->client, ISL29125_CONF1, conf1);
+	if (!ret)
+		data->conf1 = conf1;
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static int isl29125_buffer_predisable(struct iio_dev *indio_dev)
 {
 	struct isl29125_data *data = iio_priv(indio_dev);
+	u8 conf1;
+	int ret;
 
-	data->conf1 &= ~ISL29125_MODE_MASK;
-	data->conf1 |= ISL29125_MODE_PD;
-	return i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
-		data->conf1);
+	mutex_lock(&data->lock);
+	conf1 = (data->conf1 & ~ISL29125_MODE_MASK) | ISL29125_MODE_PD;
+	ret = i2c_smbus_write_byte_data(data->client, ISL29125_CONF1, conf1);
+	if (!ret)
+		data->conf1 = conf1;
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static const struct iio_buffer_setup_ops isl29125_buffer_setup_ops = {
@@ -295,6 +371,7 @@ static int isl29125_probe(struct i2c_client *client)
 	data = iio_priv(indio_dev);
 	i2c_set_clientdata(client, indio_dev);
 	data->client = client;
+	mutex_init(&data->lock);
 
 	indio_dev->info = &isl29125_info;
 	indio_dev->name = ISL29125_DRV_NAME;
@@ -317,7 +394,8 @@ static int isl29125_probe(struct i2c_client *client)
 	if (ret != ISL29125_ID)
 		return -ENODEV;
 
-	data->conf1 = ISL29125_MODE_PD | ISL29125_MODE_RANGE;
+	/* Start in Low Range (375 lux bare-die) for 26.7x finer indoor precision. */
+	data->conf1 = ISL29125_MODE_PD;
 	ret = i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
 		data->conf1);
 	if (ret < 0)
@@ -362,15 +440,25 @@ static int isl29125_suspend(struct device *dev)
 {
 	struct isl29125_data *data = iio_priv(i2c_get_clientdata(
 		to_i2c_client(dev)));
-	return isl29125_powerdown(data);
+	int ret;
+
+	mutex_lock(&data->lock);
+	ret = isl29125_powerdown(data);
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static int isl29125_resume(struct device *dev)
 {
 	struct isl29125_data *data = iio_priv(i2c_get_clientdata(
 		to_i2c_client(dev)));
-	return i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
+	int ret;
+
+	mutex_lock(&data->lock);
+	ret = i2c_smbus_write_byte_data(data->client, ISL29125_CONF1,
 		data->conf1);
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(isl29125_pm_ops, isl29125_suspend,
