@@ -16,6 +16,9 @@
 #include <linux/kthread.h>
 #include <linux/io.h>
 #include <linux/random.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
 #include <asm/unaligned.h>
 
 #include <soc.h>
@@ -2431,7 +2434,7 @@ static const struct pci_device_id brcmf_pcie_devid_table[];
 static int
 brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-	int ret;
+	int ret, wake_irq;
 	struct brcmf_fw_request *fwreq;
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_pciedev *pcie_bus_dev;
@@ -2516,6 +2519,18 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bus->wowl_supported = pci_pme_capable(pdev, PCI_D3hot);
 	dev_set_drvdata(&pdev->dev, bus);
 
+	wake_irq = devinfo->settings->bus.pcie.host_wake_irq;
+	if (wake_irq > 0) {
+		ret = dev_pm_set_dedicated_wake_irq(&pdev->dev, wake_irq);
+		if (ret) {
+			brcmf_err(bus, "host-wake IRQ %d not usable: %d\n",
+				  wake_irq, ret);
+		} else {
+			device_init_wakeup(&pdev->dev, true);
+			bus->host_wake = true;
+		}
+	}
+
 	ret = brcmf_alloc(&devinfo->pdev->dev, devinfo->settings);
 	if (ret)
 		goto fail_bus;
@@ -2547,6 +2562,10 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 fail_brcmf:
 	brcmf_free(&devinfo->pdev->dev);
 fail_bus:
+	if (bus->host_wake) {
+		device_init_wakeup(&pdev->dev, false);
+		dev_pm_clear_wake_irq(&pdev->dev);
+	}
 	kfree(bus->msgbuf);
 	kfree(bus);
 fail:
@@ -2577,6 +2596,11 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
+
+	if (bus->host_wake) {
+		device_init_wakeup(&pdev->dev, false);
+		dev_pm_clear_wake_irq(&pdev->dev);
+	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	if (devinfo->ci)
@@ -2610,13 +2634,32 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 #ifdef CONFIG_PM
 
+/* How long to keep the host awake after the dongle woke it, so the
+ * traffic that caused the wake reaches userspace before the next suspend.
+ */
+#define BRCMF_PCIE_HOST_WAKE_HOLD_MS	500
 
-static int __maybe_unused brcmf_pcie_pm_enter_D3(struct device *dev)
+static bool brcmf_pcie_woke_host(struct brcmf_bus *bus,
+				 struct brcmf_pciedev_info *devinfo)
 {
+#ifdef CONFIG_PM_SLEEP
+	return bus->host_wake &&
+	       pm_wakeup_irq() == devinfo->settings->bus.pcie.host_wake_irq;
+#else
+	return false;
+#endif
+}
+
+static int brcmf_pcie_pm_enter_D3(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
 
 	brcmf_dbg(PCIE, "Enter\n");
+
+	/* Keep PCIe hardware link in L0 on Exynos 7420 s2idle (no RC D3 retrain). */
+	pdev->skip_bus_pm = true;
 
 	/* No bus left: the probe after the last resume failed. */
 	bus = dev_get_drvdata(dev);
@@ -2635,6 +2678,13 @@ static int __maybe_unused brcmf_pcie_pm_enter_D3(struct device *dev)
 	if (!devinfo->mbdata_completed) {
 		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+		brcmf_pcie_fwcon_timer(devinfo, true);
+		/* A dongle that misses the D3 ACK keeps missing it, and every
+		 * later system suspend would fail here. Recover it the way a
+		 * halted firmware is recovered: reset the bus, which reloads
+		 * the firmware once this suspend has been aborted.
+		 */
+		brcmf_fw_crashed(dev);
 		return -EIO;
 	}
 
@@ -2644,7 +2694,7 @@ static int __maybe_unused brcmf_pcie_pm_enter_D3(struct device *dev)
 }
 
 
-static int __maybe_unused brcmf_pcie_pm_leave_D3(struct device *dev)
+static int brcmf_pcie_pm_leave_D3(struct device *dev)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
@@ -2671,6 +2721,8 @@ static int __maybe_unused brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
 		brcmf_pcie_fwcon_timer(devinfo, true);
+		if (brcmf_pcie_woke_host(bus, devinfo))
+			pm_wakeup_event(dev, BRCMF_PCIE_HOST_WAKE_HOLD_MS);
 		return 0;
 	}
 
@@ -2688,24 +2740,11 @@ cleanup:
 }
 
 
-static int brcmf_pcie_pm_suspend(struct device *dev)
-{
-	struct pci_dev *pdev = to_pci_dev(dev);
-
-	pdev->skip_bus_pm = true;
-	return 0;
-}
-
 static int brcmf_pcie_pm_suspend_noirq(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 
 	pdev->skip_bus_pm = true;
-	return 0;
-}
-
-static int brcmf_pcie_pm_resume(struct device *dev)
-{
 	return 0;
 }
 
@@ -2715,13 +2754,15 @@ static int brcmf_pcie_pm_resume_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
-	/* On Exynos 7420, PCIe root complex does not support dynamic D3 link re-training;
-	 * keep PCIe link in stable L0 to prevent AXI bus hang during s2idle.
+	/*
+	 * Send firmware D3_INFORM / D0_INFORM so the dongle enters host-sleep
+	 * and wakes the host via WLAN_HOST_WAKE, while skip_bus_pm retains the
+	 * Exynos 7420 PCIe link in L0 across s2idle (no RC D3 retrain).
 	 */
-	.suspend = brcmf_pcie_pm_suspend,
-	.resume = brcmf_pcie_pm_resume,
-	.freeze = brcmf_pcie_pm_suspend,
-	.restore = brcmf_pcie_pm_resume,
+	.suspend = brcmf_pcie_pm_enter_D3,
+	.resume = brcmf_pcie_pm_leave_D3,
+	.freeze = brcmf_pcie_pm_enter_D3,
+	.restore = brcmf_pcie_pm_leave_D3,
 	.suspend_noirq = brcmf_pcie_pm_suspend_noirq,
 	.resume_noirq = brcmf_pcie_pm_resume_noirq,
 };

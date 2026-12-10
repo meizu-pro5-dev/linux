@@ -4172,6 +4172,85 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
 
 #endif /* CONFIG_PM */
 
+/* While the host sleeps with the link kept, the dongle forwards only frames
+ * sent to our own MAC address. Broadcast and multicast frames would otherwise
+ * raise the host-wake line for every ARP, mDNS or IPv6 RA on the network; ARP
+ * and neighbour solicitations for our addresses are answered by the firmware
+ * offload, which runs before the filter.
+ */
+static bool brcmf_suspend_rx_filter = true;
+module_param_named(suspend_rx_filter, brcmf_suspend_rx_filter, bool, 0644);
+MODULE_PARM_DESC(suspend_rx_filter,
+		 "Forward only unicast frames while suspended with the link kept");
+
+static bool brcmf_suspend_listen = true;
+module_param_named(suspend_listen_interval, brcmf_suspend_listen, bool, 0644);
+MODULE_PARM_DESC(suspend_listen_interval,
+		 "Skip DTIM beacons (up to 900 ms) while suspended with the link kept");
+
+#define BRCMF_SUSPEND_PKT_FILTER_ID	100
+#define BRCMF_PKT_FILTER_FORWARD_ON_MATCH	1
+
+static int brcmf_suspend_pkt_filter(struct brcmf_if *ifp, bool enable)
+{
+	struct brcmf_pkt_filter_enable_le en = {
+		.id = cpu_to_le32(BRCMF_SUSPEND_PKT_FILTER_ID),
+		.enable = cpu_to_le32(enable),
+	};
+	u8 buf[sizeof(struct brcmf_pkt_filter_le) + 1] = {};
+	struct brcmf_pkt_filter_le *pf = (void *)buf;
+	const size_t mp = offsetof(struct brcmf_pkt_filter_le,
+				   u.pattern.mask_and_pattern);
+	int err;
+
+	if (!enable) {
+		brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
+					 sizeof(en));
+		return brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
+					       BRCMF_SUSPEND_PKT_FILTER_ID);
+	}
+
+	/* Match the group bit of the destination address being clear. */
+	pf->id = cpu_to_le32(BRCMF_SUSPEND_PKT_FILTER_ID);
+	pf->u.pattern.offset = 0;
+	pf->u.pattern.size_bytes = cpu_to_le32(1);
+	buf[mp] = 0x01;		/* mask */
+	buf[mp + 1] = 0x00;	/* pattern */
+	err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_add", pf, mp + 2);
+	if (!err)
+		err = brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode",
+					      BRCMF_PKT_FILTER_FORWARD_ON_MATCH);
+	if (!err)
+		err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
+					       sizeof(en));
+	if (err)
+		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
+					BRCMF_SUSPEND_PKT_FILTER_ID);
+	return err;
+}
+
+/* Listen to one beacon in up to 900 ms instead of every DTIM beacon while the
+ * host sleeps, within the listen interval the association announced (the
+ * firmware default is 10 beacons).
+ */
+#define BRCMF_SUSPEND_LISTEN_TU		900
+#define BRCMF_DEFAULT_ASSOC_LISTEN	10
+
+static u32 brcmf_suspend_bcn_li_dtim(struct brcmf_if *ifp)
+{
+	u32 bcn = 0, dtim = 0, listen = 0, n;
+
+	if (brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_BCNPRD, &bcn) || !bcn ||
+	    brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD, &dtim) || !dtim)
+		return 0;
+	if (brcmf_fil_iovar_int_get(ifp, "assoc_listen", &listen) || !listen)
+		listen = BRCMF_DEFAULT_ASSOC_LISTEN;
+
+	n = BRCMF_SUSPEND_LISTEN_TU / (bcn * dtim);
+	n = min(n, listen / dtim);
+	return n > 1 ? n : 0;
+}
+
 static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
@@ -4179,6 +4258,16 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 	struct brcmf_if *ifp = netdev_priv(ndev);
 
 	brcmf_dbg(TRACE, "Enter\n");
+
+	if (cfg->wowl.keep_link) {
+		if (cfg->wowl.pkt_filter)
+			brcmf_suspend_pkt_filter(ifp, false);
+		cfg->wowl.pkt_filter = false;
+		brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", 0);
+		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
+				      cfg->wowl.pre_pmmode);
+		cfg->wowl.keep_link = false;
+	}
 
 	if (cfg->wowl.active) {
 		brcmf_report_wowl_wakeind(wiphy, ifp);
@@ -4298,7 +4387,49 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
 		brcmf_abort_scanning(cfg);
 
-	if (wowl == NULL) {
+	cancel_delayed_work(&cfg->pm_sync_work);
+
+	if (wowl && wowl->any) {
+		struct brcmf_bus *bus = cfg->pub->bus_if;
+
+		/* "any": the dongle keeps running as it is and wakes the
+		 * host through its host-wake line. Without a usable line,
+		 * refuse, and cfg80211 suspends again without WoWLAN.
+		 */
+		if (!bus->host_wake || !device_may_wakeup(bus->dev))
+			return 1;
+
+		brcmf_bus_wowl_config(bus, false);
+		brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM,
+				      &cfg->wowl.pre_pmmode);
+		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+			u32 bcn_li_dtim = brcmf_suspend_listen ?
+					  brcmf_suspend_bcn_li_dtim(ifp) : 0;
+			int err = 0;
+			u8 state;
+
+			brcmf_keepalive_start(ifp, 30);
+			if (brcmf_suspend_rx_filter)
+				err = brcmf_suspend_pkt_filter(ifp, true);
+			cfg->wowl.pkt_filter = brcmf_suspend_rx_filter && !err;
+			if (bcn_li_dtim)
+				brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim",
+							bcn_li_dtim);
+			/* Log each combination of settings once. */
+			state = BIT(0) | cfg->wowl.pkt_filter << 1 |
+				!!bcn_li_dtim << 2;
+			if (cfg->wowl.reported != state) {
+				cfg->wowl.reported = state;
+				brcmf_info("suspend: unicast-only rx filter %s (%d), bcn_li_dtim %u\n",
+					   cfg->wowl.pkt_filter ? "on" : "off",
+					   err, bcn_li_dtim);
+			}
+		} else {
+			brcmf_set_mpc(ifp, 1);
+		}
+		cfg->wowl.keep_link = true;
+	} else if (!wowl) {
 		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
 		list_for_each_entry(vif, &cfg->vif_list, list) {
 			if (!test_bit(BRCMF_VIF_STATUS_READY, &vif->sme_state))
@@ -7604,7 +7735,18 @@ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
 #ifdef CONFIG_PM
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_pub *drvr = cfg->pub;
+	bool fw_wowl = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL);
 	struct wiphy_wowlan_support *wowl;
+
+	/* "any" needs no firmware WoWLAN, only the host-wake line. */
+	if (!fw_wowl) {
+		wowl = kzalloc(sizeof(*wowl), GFP_KERNEL);
+		if (wowl) {
+			wowl->flags = WIPHY_WOWLAN_ANY;
+			wiphy->wowlan = wowl;
+		}
+		return;
+	}
 
 	wowl = kmemdup(&brcmf_wowlan_support, sizeof(brcmf_wowlan_support),
 		       GFP_KERNEL);
@@ -7625,8 +7767,44 @@ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
 		wowl->flags |= WIPHY_WOWLAN_SUPPORTS_GTK_REKEY;
 		wowl->flags |= WIPHY_WOWLAN_GTK_REKEY_FAILURE;
 	}
+	/* With a host-wake line the dongle can keep running while the
+	 * host sleeps and wake it for traffic: the "any" trigger.
+	 */
+	if (drvr->bus_if->host_wake)
+		wowl->flags |= WIPHY_WOWLAN_ANY;
 
 	wiphy->wowlan = wowl;
+#endif
+}
+
+/* Android never configures WoWLAN, and without a configuration cfg80211
+ * disconnects every interface before suspend. When the "any" trigger is
+ * supported, start with it, so the link stays up and the host-wake line
+ * wakes the host; userspace can change or disable it as usual. cfg80211
+ * owns the configuration and frees it on unregister or replacement.
+ */
+static void brcmf_wowl_set_default(struct brcmf_cfg80211_info *cfg)
+{
+#ifdef CONFIG_PM
+	struct wiphy *wiphy = cfg->wiphy;
+	struct cfg80211_wowlan *config;
+
+	if (!wiphy->wowlan || !(wiphy->wowlan->flags & WIPHY_WOWLAN_ANY))
+		return;
+
+	config = kzalloc(sizeof(*config), GFP_KERNEL);
+	if (!config)
+		return;
+	config->any = true;
+
+	wiphy_lock(wiphy);
+	if (!wiphy->wowlan_config) {
+		wiphy->wowlan_config = config;
+		config = NULL;
+		brcmf_info("WoWLAN \"any\" set by default: host-wake line present\n");
+	}
+	wiphy_unlock(wiphy);
+	kfree(config);
 #endif
 }
 
@@ -7711,7 +7889,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
 	wiphy->vendor_commands = brcmf_vendor_cmds;
 	wiphy->n_vendor_commands = BRCMF_VNDR_CMDS_LAST - 1;
 
-	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL) ||
+	    drvr->bus_if->host_wake)
 		brcmf_wiphy_wowl_params(wiphy, ifp);
 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
 				     sizeof(bandlist));
@@ -8395,6 +8574,7 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 		bphy_err(drvr, "Could not register wiphy device (%d)\n", err);
 		goto priv_out;
 	}
+	brcmf_wowl_set_default(cfg);
 
 	err = brcmf_setup_wiphybands(cfg);
 	if (err) {
