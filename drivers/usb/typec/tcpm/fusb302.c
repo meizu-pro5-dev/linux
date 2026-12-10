@@ -596,6 +596,13 @@ static const enum src_current_status cc_src_current[] = {
 	[TYPEC_CC_RP_3_0]	= SRC_CURRENT_HIGH,
 };
 
+static int fusb302_get_src_cc_status(struct fusb302_chip *chip,
+				     enum typec_cc_polarity cc_polarity,
+				     enum typec_cc_status *cc);
+static int fusb302_set_cc_polarity_and_pull(struct fusb302_chip *chip,
+					    enum typec_cc_polarity cc_polarity,
+					    bool pull_up, bool pull_down);
+
 static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
 {
 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
@@ -605,9 +612,11 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
 			    FUSB_REG_SWITCHES0_CC1_PD_EN |
 			    FUSB_REG_SWITCHES0_CC2_PD_EN;
 	u8 rd_mda, switches0_data = 0x00;
+	bool was_src;
 	int ret = 0;
 
 	mutex_lock(&chip->lock);
+	was_src = chip->intr_comp_chng || chip->pd_rx_on || chip->vconn_on;
 	switch (cc) {
 	case TYPEC_CC_OPEN:
 		break;
@@ -643,9 +652,12 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
 		fusb302_log(chip, "cannot set pull-up/-down, ret = %d", ret);
 		goto done;
 	}
-	/* reset the cc status */
-	chip->cc1 = TYPEC_CC_OPEN;
-	chip->cc2 = TYPEC_CC_OPEN;
+	/* Reset CC status unless updating Rp current while already attached as SRC */
+	if (!was_src || (cc != TYPEC_CC_RP_DEF && cc != TYPEC_CC_RP_1_5 &&
+			 cc != TYPEC_CC_RP_3_0)) {
+		chip->cc1 = TYPEC_CC_OPEN;
+		chip->cc2 = TYPEC_CC_OPEN;
+	}
 
 	/* adjust current for SRC */
 	ret = fusb302_set_src_current(chip, cc_src_current[cc]);
@@ -661,6 +673,49 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
 	case TYPEC_CC_RP_1_5:
 	case TYPEC_CC_RP_3_0:
 		rd_mda = rd_mda_value[cc_src_current[cc]];
+		/*
+		 * When transitioning from SNK/Open into SRC (e.g. SNK_TRY ->
+		 * SRC_TRYWAIT with try-power-role = "sink" and a passive UFP
+		 * OTG hub), COMP is already 0 so COMP_CHNG will never fire.
+		 * Actively sample both CC lines and report any present Rd/Ra.
+		 */
+		if (!was_src) {
+			enum typec_cc_status cc1, cc2;
+			enum typec_cc_polarity pol = chip->cc_polarity;
+
+			ret = fusb302_get_src_cc_status(chip,
+							TYPEC_POLARITY_CC1,
+							&cc1);
+			if (ret < 0)
+				goto done;
+			ret = fusb302_get_src_cc_status(chip,
+							TYPEC_POLARITY_CC2,
+							&cc2);
+			if (ret < 0)
+				goto done;
+
+			if (cc1 == TYPEC_CC_RD &&
+			    (cc2 == TYPEC_CC_OPEN || cc2 == TYPEC_CC_RA))
+				pol = TYPEC_POLARITY_CC1;
+			else if (cc2 == TYPEC_CC_RD &&
+				 (cc1 == TYPEC_CC_OPEN || cc1 == TYPEC_CC_RA))
+				pol = TYPEC_POLARITY_CC2;
+
+			ret = fusb302_set_cc_polarity_and_pull(chip, pol,
+							       true, false);
+			if (ret < 0)
+				goto done;
+
+			if (chip->cc1 != cc1 || chip->cc2 != cc2) {
+				chip->cc1 = cc1;
+				chip->cc2 = cc2;
+				fusb302_log(chip,
+					    "set_cc SRC detected cc1=%s, cc2=%s",
+					    typec_cc_status_name[cc1],
+					    typec_cc_status_name[cc2]);
+				tcpm_cc_change(chip->tcpm_port);
+			}
+		}
 		ret = fusb302_i2c_write(chip, FUSB_REG_MEASURE, rd_mda);
 		if (ret < 0) {
 			fusb302_log(chip,
@@ -692,6 +747,12 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
 		}
 		chip->intr_bc_lvl = true;
 		chip->intr_comp_chng = false;
+		/*
+		 * Schedule a settled BC_LVL check so SNK_TRY detects a DRP
+		 * partner already presenting Rp in the same BC_LVL band.
+		 */
+		mod_delayed_work(chip->wq, &chip->bc_lvl_handler,
+				 msecs_to_jiffies(T_BC_LVL_DEBOUNCE_DELAY_MS));
 		break;
 	default:
 		break;
@@ -1577,6 +1638,28 @@ static void fusb302_irq_work(struct work_struct *work)
 			chip->cc1 = TYPEC_CC_OPEN;
 			chip->cc2 = TYPEC_CC_OPEN;
 			tcpm_cc_change(chip->tcpm_port);
+		} else if (!chip->pd_rx_on && !chip->vconn_on) {
+			/* cc level < Rd_threshold, partner Rd/Ra attached */
+			enum typec_cc_status cc_status;
+			enum typec_cc_status cc1 = chip->cc1, cc2 = chip->cc2;
+			u8 rd_mda = rd_mda_value[chip->src_current_status];
+
+			ret = fusb302_get_src_cc_status(chip, chip->cc_polarity,
+							&cc_status);
+			if (ret < 0)
+				goto done;
+			ret = fusb302_i2c_write(chip, FUSB_REG_MEASURE, rd_mda);
+			if (ret < 0)
+				goto done;
+			if (chip->cc_polarity == TYPEC_POLARITY_CC1)
+				cc1 = cc_status;
+			else
+				cc2 = cc_status;
+			if (chip->cc1 != cc1 || chip->cc2 != cc2) {
+				chip->cc1 = cc1;
+				chip->cc2 = cc2;
+				tcpm_cc_change(chip->tcpm_port);
+			}
 		}
 	}
 
