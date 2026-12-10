@@ -3112,6 +3112,92 @@ brcmf_cfg80211_get_station_ibss(struct brcmf_if *ifp,
 	return 0;
 }
 
+#define BRCMF_RSPEC_RATE_MASK		0x000000ff
+#define BRCMF_RSPEC_VHT_MCS_MASK	0x0000000f
+#define BRCMF_RSPEC_VHT_NSS_MASK	0x000000f0
+#define BRCMF_RSPEC_VHT_NSS_SHIFT	4
+#define BRCMF_RSPEC_BW_MASK		0x00070000
+#define BRCMF_RSPEC_BW_SHIFT		16
+#define BRCMF_RSPEC_BW_UNSPECIFIED	0
+#define BRCMF_RSPEC_BW_20MHZ		1
+#define BRCMF_RSPEC_BW_40MHZ		2
+#define BRCMF_RSPEC_BW_80MHZ		3
+#define BRCMF_RSPEC_BW_160MHZ		4
+#define BRCMF_RSPEC_SGI			0x00800000
+#define BRCMF_RSPEC_ENCODING_MASK	0x03000000
+#define BRCMF_RSPEC_ENCODE_RATE		0x00000000
+#define BRCMF_RSPEC_ENCODE_HT		0x01000000
+#define BRCMF_RSPEC_ENCODE_VHT		0x02000000
+
+static bool brcmf_parse_rspec(u32 rspec, struct rate_info *rate_info)
+{
+	struct rate_info parsed = {};
+	u32 encode = rspec & BRCMF_RSPEC_ENCODING_MASK;
+	u32 bw = (rspec & BRCMF_RSPEC_BW_MASK) >> BRCMF_RSPEC_BW_SHIFT;
+
+	if (!rspec || rspec == U32_MAX)
+		return false;
+
+	switch (bw) {
+	case BRCMF_RSPEC_BW_UNSPECIFIED:
+	case BRCMF_RSPEC_BW_20MHZ:
+		parsed.bw = RATE_INFO_BW_20;
+		break;
+	case BRCMF_RSPEC_BW_40MHZ:
+		parsed.bw = RATE_INFO_BW_40;
+		break;
+	case BRCMF_RSPEC_BW_80MHZ:
+		parsed.bw = RATE_INFO_BW_80;
+		break;
+	case BRCMF_RSPEC_BW_160MHZ:
+		parsed.bw = RATE_INFO_BW_160;
+		break;
+	default:
+		return false;
+	}
+
+	switch (encode) {
+	case BRCMF_RSPEC_ENCODE_RATE: {
+		u32 rate_500k = rspec & BRCMF_RSPEC_RATE_MASK;
+
+		if (!rate_500k || rate_500k > BRCM_MAXRATE)
+			return false;
+		parsed.legacy = rate_500k * 5;
+		break;
+	}
+	case BRCMF_RSPEC_ENCODE_HT: {
+		u32 mcs = rspec & BRCMF_RSPEC_RATE_MASK;
+
+		if (mcs >= 32 || parsed.bw > RATE_INFO_BW_40)
+			return false;
+		parsed.flags = RATE_INFO_FLAGS_MCS;
+		if (rspec & BRCMF_RSPEC_SGI)
+			parsed.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		parsed.mcs = mcs;
+		break;
+	}
+	case BRCMF_RSPEC_ENCODE_VHT: {
+		u32 mcs = rspec & BRCMF_RSPEC_VHT_MCS_MASK;
+		u32 nss = (rspec & BRCMF_RSPEC_VHT_NSS_MASK) >>
+			  BRCMF_RSPEC_VHT_NSS_SHIFT;
+
+		if (mcs > 11 || !nss || nss > 8)
+			return false;
+		parsed.flags = RATE_INFO_FLAGS_VHT_MCS;
+		if (rspec & BRCMF_RSPEC_SGI)
+			parsed.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		parsed.mcs = mcs;
+		parsed.nss = nss;
+		break;
+	}
+	default:
+		return false;
+	}
+
+	*rate_info = parsed;
+	return true;
+}
+
 static s32
 brcmf_cfg80211_get_station(struct wiphy *wiphy, struct net_device *ndev,
 			   const u8 *mac, struct station_info *sinfo)
@@ -3186,6 +3272,16 @@ brcmf_cfg80211_get_station(struct wiphy *wiphy, struct net_device *ndev,
 			sinfo->rxrate.legacy =
 				le32_to_cpu(sta_info_le.rx_rate) / 100;
 		}
+		if (le16_to_cpu(sta_info_le.ver) >= 7) {
+			if (brcmf_parse_rspec(le32_to_cpu(sta_info_le.v7.tx_rspec),
+					      &sinfo->txrate))
+				sinfo->filled |=
+					BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+			if (brcmf_parse_rspec(le32_to_cpu(sta_info_le.v7.rx_rspec),
+					      &sinfo->rxrate))
+				sinfo->filled |=
+					BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+		}
 		if (le16_to_cpu(sta_info_le.ver) >= 4) {
 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES);
 			sinfo->tx_bytes = le64_to_cpu(sta_info_le.tx_tot_bytes);
@@ -3228,6 +3324,29 @@ brcmf_cfg80211_get_station(struct wiphy *wiphy, struct net_device *ndev,
 				sinfo->signal = rssi;
 				brcmf_dbg(CONN, "RSSI %d dBm\n", rssi);
 			}
+		}
+	}
+	if ((sta_flags & BRCMF_STA_ASSOC) &&
+	    ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+	    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state) &&
+	    !(sinfo->txrate.flags & (RATE_INFO_FLAGS_MCS |
+				     RATE_INFO_FLAGS_VHT_MCS |
+				     RATE_INFO_FLAGS_HE_MCS))) {
+		u32 rspec = 0;
+		u32 rate = 0;
+
+		if (!brcmf_fil_iovar_int_get(ifp, "nrate", &rspec) &&
+		    brcmf_parse_rspec(rspec, &sinfo->txrate))
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+
+		if (!(sinfo->txrate.flags & (RATE_INFO_FLAGS_MCS |
+					     RATE_INFO_FLAGS_VHT_MCS |
+					     RATE_INFO_FLAGS_HE_MCS)) &&
+		    !brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_RATE, &rate) &&
+		    rate > 0 && rate <= U16_MAX / 5) {
+			memset(&sinfo->txrate, 0, sizeof(sinfo->txrate));
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+			sinfo->txrate.legacy = rate * 5;
 		}
 	}
 done:
