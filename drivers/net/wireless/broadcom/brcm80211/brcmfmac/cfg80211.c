@@ -211,30 +211,6 @@ static const struct ieee80211_supported_band __wl_band_5ghz = {
 	.n_bitrates = wl_a_rates_size,
 };
 
-/* This is to override regulatory domains defined in cfg80211 module (reg.c)
- * By default world regulatory domain defined in reg.c puts the flags
- * NL80211_RRF_NO_IR for 5GHz channels (for * 36..48 and 149..165).
- * With respect to these flags, wpa_supplicant doesn't * start p2p
- * operations on 5GHz channels. All the changes in world regulatory
- * domain are to be done here.
- */
-static const struct ieee80211_regdomain brcmf_regdom = {
-	.n_reg_rules = 4,
-	.alpha2 =  "99",
-	.reg_rules = {
-		/* IEEE 802.11b/g, channels 1..11 */
-		REG_RULE(2412-10, 2472+10, 40, 6, 20, 0),
-		/* If any */
-		/* IEEE 802.11 channel 14 - Only JP enables
-		 * this and for 802.11b only
-		 */
-		REG_RULE(2484-10, 2484+10, 20, 6, 20, 0),
-		/* IEEE 802.11a, channel 36..64 */
-		REG_RULE(5150-10, 5350+10, 160, 6, 20, 0),
-		/* IEEE 802.11a, channel 100..165 */
-		REG_RULE(5470-10, 5850+10, 160, 6, 20, 0), }
-};
-
 /* Note: brcmf_cipher_suites is an array of int defining which cipher suites
  * are supported. A pointer to this array and the number of entries is passed
  * on to upper layers. AES_CMAC defines whether or not the driver supports MFP.
@@ -8255,6 +8231,16 @@ static bool brmcf_use_iso3166_ccode_fallback(struct brcmf_pub *drvr)
 	}
 }
 
+static void brcmf_set_iso3166_ccode_rev0(const char alpha2[2],
+					 struct brcmf_fil_country_le *ccreq)
+{
+	memset(ccreq, 0, sizeof(*ccreq));
+	ccreq->country_abbrev[0] = alpha2[0];
+	ccreq->country_abbrev[1] = alpha2[1];
+	ccreq->ccode[0] = alpha2[0];
+	ccreq->ccode[1] = alpha2[1];
+}
+
 static s32 brcmf_translate_country_code(struct brcmf_pub *drvr, char alpha2[2],
 					struct brcmf_fil_country_le *ccreq)
 {
@@ -8273,11 +8259,7 @@ static s32 brcmf_translate_country_code(struct brcmf_pub *drvr, char alpha2[2],
 	if (!country_codes) {
 		if (brmcf_use_iso3166_ccode_fallback(drvr)) {
 			brcmf_dbg(TRACE, "No country codes configured for device, using ISO3166 code and 0 rev\n");
-			memset(ccreq, 0, sizeof(*ccreq));
-			ccreq->country_abbrev[0] = alpha2[0];
-			ccreq->country_abbrev[1] = alpha2[1];
-			ccreq->ccode[0] = alpha2[0];
-			ccreq->ccode[1] = alpha2[1];
+			brcmf_set_iso3166_ccode_rev0(alpha2, ccreq);
 			return 0;
 		}
 
@@ -8297,6 +8279,12 @@ static s32 brcmf_translate_country_code(struct brcmf_pub *drvr, char alpha2[2],
 		}
 	}
 	if (found_index == -1) {
+		if (brmcf_use_iso3166_ccode_fallback(drvr)) {
+			brcmf_dbg(TRACE, "No country code match found, using ISO3166 code and 0 rev\n");
+			brcmf_set_iso3166_ccode_rev0(alpha2, ccreq);
+			return 0;
+		}
+
 		brcmf_dbg(TRACE, "No country code match found\n");
 		return -EINVAL;
 	}
@@ -8668,10 +8656,12 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 	if (err < 0)
 		goto priv_out;
 
-	brcmf_dbg(INFO, "Registering custom regulatory\n");
+	/* Follow the global cfg80211 regdomain (signed regulatory.db) and
+	 * push country changes to firmware via the notifier. No private
+	 * "99" custom regdomain: wiphy->regd stays NULL so NL80211_CMD_GET_REG
+	 * reports the real country to userspace.
+	 */
 	wiphy->reg_notifier = brcmf_cfg80211_reg_notifier;
-	wiphy->regulatory_flags |= REGULATORY_CUSTOM_REG;
-	wiphy_apply_custom_regulatory(wiphy, &brcmf_regdom);
 
 	/* firmware defaults to 40MHz disabled in 2G band. We signal
 	 * cfg80211 here that we do and have it decide we can enable
