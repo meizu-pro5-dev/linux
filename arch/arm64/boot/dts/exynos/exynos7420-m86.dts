@@ -116,6 +116,14 @@
 		regulator-always-on;
 	};
 
+	m86_battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		charge-full-design-microamp-hours = <3050000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4352000>;
+	};
+
 	m86_gpio_keys: gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
@@ -599,13 +607,12 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			led@0 {
-				reg = <0>;
+			led@3 {
+				reg = <3>;
 				chan-name = "m86:white:breath";
 				color = <LED_COLOR_ID_WHITE>;
 				led-cur = /bits/ 8 <80>;
 				max-cur = /bits/ 8 <80>;
-				linux,default-trigger = "heartbeat";
 			};
 		};
 	};
@@ -1256,6 +1263,7 @@
 	m86_gauge: gauge@55 {
 		compatible = "meizu,m86-bq27532-readonly";
 		reg = <0x55>;
+		monitored-battery = <&m86_battery>;
 	};
 
 	m86_secondary_charger: charger@6b {
