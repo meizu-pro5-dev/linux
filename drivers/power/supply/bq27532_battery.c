@@ -26,6 +26,7 @@ static enum power_supply_property m86_props[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
@@ -68,6 +69,7 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 		reg = 0x06;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		reg = 0x10;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -98,6 +100,7 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = v * 1000;
 		break;

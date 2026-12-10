@@ -128,6 +128,7 @@ struct bq25890_device {
 	/* PRO 5 OEM ordinary-5V parallel charging policy. */
 	bool m86, m86_secondary, m86_charge_enabled, otg_vbus_enabled, m86_temp_tripped;
 	bool m86_terminate, m86_conv_rate, m86_applied, m86_wd_enabled, m86_suspended;
+	bool m86_inhibit_charge;
 	int m86_input_limit, m86_charge_current, m86_source_type, m86_source_max, m86_source_voltage;
 	struct power_supply *m86_source_psy;
 	int m86_ico_stage, m86_budget;
@@ -499,6 +500,9 @@ static void bq25890_update_state(struct bq25890_device *bq,
 			ret, !ret, 25000, 1000000);
 }
 
+static int bq25890_m86_set_charge_inhibit(struct bq25890_device *bq,
+					  bool inhibit);
+
 static int bq25890_power_supply_get_property(struct power_supply *psy,
 					     enum power_supply_property psp,
 					     union power_supply_propval *val)
@@ -689,6 +693,26 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		val->intval = bq25890_find_val(ret, TBL_TSPCT);
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (bq->m86) {
+			bool inhibited;
+
+			mutex_lock(&bq->lock);
+			inhibited = bq->m86_inhibit_charge;
+			mutex_unlock(&bq->lock);
+			val->intval = inhibited ?
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		} else {
+			ret = bq25890_field_read(bq, F_CHG_CFG);
+			if (ret < 0)
+				return ret;
+			val->intval = ret ?
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		}
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -705,7 +729,19 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 	int maxval, ret;
 	u8 lval;
 
-	if (bq->m86) return -EPERM;
+	if (bq->m86) {
+		if (bq->m86_secondary ||
+		    psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+			return -EPERM;
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			return bq25890_m86_set_charge_inhibit(bq, false);
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+			return bq25890_m86_set_charge_inhibit(bq, true);
+		default:
+			return -EINVAL;
+		}
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
@@ -725,6 +761,15 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 			bq->force_hiz = !val->intval;
 		bq25890_update_state(bq, psp, &state);
 		return ret;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			return bq25890_field_write(bq, F_CHG_CFG, 1);
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+			return bq25890_field_write(bq, F_CHG_CFG, 0);
+		default:
+			return -EINVAL;
+		}
 	default:
 		return -EINVAL;
 	}
@@ -735,12 +780,15 @@ static int bq25890_power_supply_property_is_writeable(struct power_supply *psy,
 {
 	struct bq25890_device *bq = power_supply_get_drvdata(psy);
 
-	if (bq->m86) return 0;
+	if (bq->m86)
+		return !bq->m86_secondary &&
+		       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
 	default:
 		return false;
@@ -1035,6 +1083,95 @@ static int bq25890_m86_apply(struct bq25890_device *bq, bool enable,
 	return ret;
 }
 
+static int bq25890_m86_set_charge_inhibit(struct bq25890_device *bq,
+					  bool inhibit)
+{
+	struct bq25890_device *aux;
+
+	if (!bq->m86 || bq->m86_secondary)
+		return -EPERM;
+
+	aux = bq->secondary_chrg ?
+	      power_supply_get_drvdata(bq->secondary_chrg) : NULL;
+
+	mutex_lock(&bq->lock);
+	if (aux)
+		mutex_lock(&aux->lock);
+
+	bq->m86_inhibit_charge = inhibit;
+	if (inhibit && !bq->otg_vbus_enabled && !bq->m86_suspended) {
+		/*
+		 * Stop charging on both chargers while keeping primary EN_HIZ=0
+		 * so VBUS continues powering VSYS (bypass mode).
+		 */
+		if (aux) {
+			bq25890_m86_apply(aux, false, 100000,
+					  aux->m86_charge_current ?: 450000,
+					  false);
+			bq25890_m86_sync_watchdog(aux, false);
+		}
+		bq25890_m86_apply(bq, false, max(bq->m86_budget, 500000),
+				  bq->m86_charge_current ?: 450000, false);
+		bq25890_m86_sync_watchdog(bq, false);
+	}
+
+	if (aux)
+		mutex_unlock(&aux->lock);
+	mutex_unlock(&bq->lock);
+
+	if (!READ_ONCE(bq->m86_suspended))
+		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
+	power_supply_changed(bq->charger);
+	return 0;
+}
+
+static ssize_t charging_enabled_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct bq25890_device *bq = power_supply_get_drvdata(psy);
+	bool enabled;
+
+	mutex_lock(&bq->lock);
+	enabled = !bq->m86_inhibit_charge;
+	mutex_unlock(&bq->lock);
+
+	return sysfs_emit(buf, "%d\n", enabled ? 1 : 0);
+}
+
+static ssize_t charging_enabled_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct bq25890_device *bq = power_supply_get_drvdata(psy);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	ret = bq25890_m86_set_charge_inhibit(bq, !enable);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(charging_enabled, 0664, charging_enabled_show,
+		   charging_enabled_store);
+
+static struct attribute *bq25890_m86_main_attrs[] = {
+	&dev_attr_charging_enabled.attr,
+	NULL,
+};
+
+static const struct attribute_group bq25890_m86_main_attr_group = {
+	.attrs = bq25890_m86_main_attrs,
+};
+
+static const struct attribute_group *bq25890_m86_main_attr_groups[] = {
+	&bq25890_m86_main_attr_group,
+	NULL,
+};
+
 static void bq25890_m86_poll(struct work_struct *work)
 {
 	struct bq25890_device *bq = container_of(to_delayed_work(work),
@@ -1094,7 +1231,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 		}
 		enable = present.intval && online.intval && temp.intval >= 0 && !bq->m86_temp_tripped &&
 			 voltage.intval >= 2500000 && voltage.intval <= 4500000 &&
-			 capacity.intval < 100 && !terminate;
+			 capacity.intval < 100 && !terminate && !bq->m86_inhibit_charge;
 		charge = bq25890_m86_charge_current(cell.strval, temp.intval, voltage.intval);
 		if (temp.intval >= 420)
 			charge = min(charge, 1000000);
@@ -1103,10 +1240,38 @@ static void bq25890_m86_poll(struct work_struct *work)
 	if (!enable) {
 		if (bq->m86_ico_stage != 0)
 			bq25890_field_write(bq, F_ICO_EN, 0);
-		bq->m86_ico_stage = 0;
-		bq->m86_source_type = -1;
-		bq->m86_source_max = 0;
-		bq->m86_budget = 500000;
+		if (!ret && bq->m86_inhibit_charge && online.intval) {
+			/*
+			 * Bypass charging: keep CHG_CFG=0 (aux isolated in HIZ)
+			 * while sizing primary IINLIM so VBUS powers VSYS
+			 * without draining the battery.
+			 */
+			if (type.intval != bq->m86_source_type ||
+			    maximum.intval != bq->m86_source_max ||
+			    pd_volt.intval != bq->m86_source_voltage) {
+				bq->m86_ico_stage = 0;
+				bq->m86_source_type = type.intval;
+				bq->m86_source_max = maximum.intval;
+				bq->m86_source_voltage = pd_volt.intval;
+				bq->m86_budget = 500000;
+			} else if (bq->m86_ico_stage == 1) {
+				bq->m86_ico_stage = 0;
+				bq->m86_budget = 500000;
+			}
+			if (is_pd)
+				budget = clamp(maximum.intval, 500000, 3000000);
+			else if (bq->m86_ico_stage == 2)
+				budget = clamp(bq->m86_budget, 500000,
+					       max(maximum.intval, 500000));
+			else
+				budget = clamp(maximum.intval, 500000, 1500000);
+		} else {
+			bq->m86_ico_stage = 0;
+			bq->m86_source_type = -1;
+			bq->m86_source_max = 0;
+			bq->m86_source_voltage = 0;
+			bq->m86_budget = 500000;
+		}
 		goto apply;
 	}
 	if (type.intval != bq->m86_source_type || maximum.intval != bq->m86_source_max ||
@@ -1416,6 +1581,7 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static char *bq25890_charger_supplied_to[] = {
@@ -1454,6 +1620,8 @@ static int bq25890_power_supply_init(struct bq25890_device *bq)
 			"m86-charger-main", sizeof(bq->name));
 		psy_cfg.supplied_to = battery;
 		psy_cfg.num_supplicants = bq->m86_secondary ? 0 : 1;
+		if (!bq->m86_secondary)
+			psy_cfg.attr_grp = bq25890_m86_main_attr_groups;
 	} else {
 	psy_cfg.supplied_to = bq25890_charger_supplied_to;
 	psy_cfg.num_supplicants = ARRAY_SIZE(bq25890_charger_supplied_to);
