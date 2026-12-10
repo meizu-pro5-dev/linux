@@ -199,6 +199,33 @@ static bool s2mps15_writeable(struct device *dev, unsigned int reg)
 	return reg <= S2MPS15_REG_LDODSCH4;
 }
 
+/*
+ * Only the interrupt, status, power-on/off source, reserved registers, and
+ * PRO 5's observation-only registers (0x57, 0x59, 0xc0) stay uncached; the
+ * regulator controls can be served from the maple cache to avoid repeated
+ * I2C reads on DVFS hot paths.
+ */
+static bool s2mps15_volatile(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case S2MPS15_REG_INT1:
+	case S2MPS15_REG_INT2:
+	case S2MPS15_REG_INT3:
+	case S2MPS15_REG_ST1:
+	case S2MPS15_REG_ST2:
+	case S2MPS15_REG_PWRONSRC:
+	case S2MPS15_REG_OFFSRC:
+	case S2MPS15_REG_RSVD1 ... S2MPS15_REG_RSVD6:
+	case S2MPS15_REG_RSVD7 ... S2MPS15_REG_RSVD9:
+	case 0x57:
+	case 0x59:
+	case 0xc0:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static const struct regmap_config s2mps15_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
@@ -206,12 +233,12 @@ static const struct regmap_config s2mps15_regmap_config = {
 	.max_register = 0xc0,
 	.readable_reg = s2mps15_readable,
 	.writeable_reg = s2mps15_writeable,
-	.volatile_reg = s2mps11_volatile,
-	/* In 6.6 a flat-cache hit precedes readable checks. NONE ensures the
-	 * sparse access whitelist rejects holes instead of returning cache zeros.
-	 * Other Samsung PMICs retain their existing cache policy.
+	.volatile_reg = s2mps15_volatile,
+	/* Sparse maple cache reads each cacheable register from hardware once
+	 * and rejects unread holes via s2mps15_readable() (unlike FLAT, which
+	 * returns cached zeros before readable_reg checks).
 	 */
-	.cache_type = REGCACHE_NONE,
+	.cache_type = REGCACHE_MAPLE,
 };
 
 static const struct regmap_config s2mpu02_regmap_config = {
