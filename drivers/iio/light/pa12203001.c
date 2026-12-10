@@ -12,15 +12,20 @@
 #include <linux/acpi.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iio/events.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/sysfs.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/time.h>
 
 #define PA12203001_DRIVER_NAME	"pa12203001"
 
@@ -29,6 +34,8 @@
 #define PA12203001_REG_CFG2		0x02
 #define PA12203001_REG_CFG3		0x03
 
+#define PA12203001_REG_PTL		0x08
+#define PA12203001_REG_PTH		0x0a
 #define PA12203001_REG_ADL		0x0b
 #define PA12203001_REG_PDH		0x0e
 
@@ -43,6 +50,17 @@
 #define PA12203001_PX_NORMAL_MODE_MASK		GENMASK(7, 6)
 #define PA12203001_AFSR_MASK		GENMASK(5, 4)
 #define PA12203001_AFSR_SHIFT		4
+
+#define PA224_CFG2_INT_SET_MASK		GENMASK(3, 2)
+#define PA224_CFG2_INT_PS		BIT(2)
+#define PA224_CFG2_PS_INTF		BIT(1)
+#define PA224_CFG2_ALS_INTF		BIT(0)
+#define PA224_CFG2_INTF_MASK		(PA224_CFG2_PS_INTF | PA224_CFG2_ALS_INTF)
+#define PA224_CFG3_INT_TYPE_MASK	BIT(6)
+
+#define PA224_PX_THRESH_HIGH_DEFAULT	60
+#define PA224_PX_THRESH_LOW_DEFAULT	45
+#define PA224_WAKE_EVENT_HOLD_MS	500
 
 #define PA12203001_PSCAN			0x03
 
@@ -70,12 +88,20 @@ struct pa12203001_data {
 
 	/* protect device states */
 	struct mutex lock;
+	/* serialize proximity IRQ event enable/disable */
+	struct mutex event_lock;
 
 	bool als_enabled;
 	bool px_enabled;
 	bool als_needs_enable;
 	bool px_needs_enable;
 	bool vdd_led_enabled;
+
+	bool px_event_enabled;
+	bool px_near;
+	bool irq_wake_enabled;
+	u8 px_thresh_high;
+	u8 px_thresh_low;
 
 	struct regulator *vdd_led;
 	struct regmap *map;
@@ -117,6 +143,24 @@ static const struct attribute_group pa12203001_attr_group = {
 	.attrs = pa12203001_attrs,
 };
 
+static const struct iio_event_spec pa12203001_px_events[] = {
+	{
+		.type = IIO_EV_TYPE_THRESH,
+		.dir = IIO_EV_DIR_RISING,
+		.mask_separate = BIT(IIO_EV_INFO_VALUE),
+	},
+	{
+		.type = IIO_EV_TYPE_THRESH,
+		.dir = IIO_EV_DIR_FALLING,
+		.mask_separate = BIT(IIO_EV_INFO_VALUE),
+	},
+	{
+		.type = IIO_EV_TYPE_THRESH,
+		.dir = IIO_EV_DIR_EITHER,
+		.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+	},
+};
+
 static const struct iio_chan_spec pa12203001_channels[] = {
 	{
 		.type = IIO_LIGHT,
@@ -126,6 +170,8 @@ static const struct iio_chan_spec pa12203001_channels[] = {
 	{
 		.type = IIO_PROXIMITY,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.event_spec = pa12203001_px_events,
+		.num_event_specs = ARRAY_SIZE(pa12203001_px_events),
 	}
 };
 
@@ -133,10 +179,13 @@ static const struct iio_chan_spec pa224_channels[] = {
 	{
 		.type = IIO_PROXIMITY,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.event_spec = pa12203001_px_events,
+		.num_event_specs = ARRAY_SIZE(pa12203001_px_events),
 	}
 };
 
 static const struct regmap_range pa12203001_volatile_regs_ranges[] = {
+	regmap_reg_range(PA12203001_REG_CFG2, PA12203001_REG_CFG2),
 	regmap_reg_range(PA12203001_REG_ADL, PA12203001_REG_ADL + 1),
 	regmap_reg_range(PA12203001_REG_PDH, PA12203001_REG_PDH),
 	regmap_reg_range(PA224_REG_CHIP_ID, PA224_REG_CHIP_ID),
@@ -374,15 +423,277 @@ static int pa12203001_write_raw(struct iio_dev *indio_dev,
 	return -EINVAL;
 }
 
+static int pa12203001_px_clear_int_locked(struct pa12203001_data *data)
+{
+	return regmap_update_bits(data->map, PA12203001_REG_CFG2,
+				  PA224_CFG2_INTF_MASK, 0);
+}
+
+/*
+ * Program the PA224/PA12203001 window-mode thresholds so INT asserts on the
+ * opposite state transition only:
+ *   - When currently FAR:  [PTL=0x00, PTH=thresh_high] -> fires on PDH > high
+ *   - When currently NEAR: [PTL=thresh_low, PTH=0xff]  -> fires on PDH < low
+ */
+static int pa12203001_px_update_thresholds_locked(struct pa12203001_data *data)
+{
+	u8 pth = data->px_near ? 0xff : data->px_thresh_high;
+	u8 ptl = data->px_near ? data->px_thresh_low : 0x00;
+	int ret;
+
+	ret = regmap_write(data->map, PA12203001_REG_PTH, pth);
+	if (ret < 0)
+		return ret;
+
+	return regmap_write(data->map, PA12203001_REG_PTL, ptl);
+}
+
+static irqreturn_t pa12203001_irq_thread(int irq, void *dev_id)
+{
+	struct iio_dev *indio_dev = dev_id;
+	struct pa12203001_data *data = iio_priv(indio_dev);
+	enum iio_event_direction dir = IIO_EV_DIR_NONE;
+	unsigned int pdh = 0;
+	bool changed = false;
+	bool wake_hold = false;
+	s64 ts = iio_get_time_ns(indio_dev);
+	int ret;
+
+	mutex_lock(&data->lock);
+	if (!data->px_event_enabled) {
+		if (data->px_enabled)
+			pa12203001_px_clear_int_locked(data);
+		mutex_unlock(&data->lock);
+		return IRQ_HANDLED;
+	}
+
+	ret = regmap_read(data->map, PA12203001_REG_PDH, &pdh);
+	if (ret == 0) {
+		if (!data->px_near && pdh >= data->px_thresh_high) {
+			data->px_near = true;
+			dir = IIO_EV_DIR_RISING;
+			changed = true;
+		} else if (data->px_near && pdh <= data->px_thresh_low) {
+			data->px_near = false;
+			dir = IIO_EV_DIR_FALLING;
+			changed = true;
+		}
+		pa12203001_px_update_thresholds_locked(data);
+	}
+	pa12203001_px_clear_int_locked(data);
+	wake_hold = data->irq_wake_enabled;
+	mutex_unlock(&data->lock);
+
+	if (changed) {
+		iio_push_event(indio_dev,
+			       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+						    IIO_EV_TYPE_THRESH, dir),
+			       ts);
+		if (wake_hold)
+			pm_wakeup_event(&data->client->dev,
+					PA224_WAKE_EVENT_HOLD_MS);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static int pa12203001_set_px_event(struct pa12203001_data *data, bool enable)
+{
+	unsigned int pdh = 0;
+	int ret;
+
+	mutex_lock(&data->event_lock);
+
+	if (enable) {
+		if (data->client->irq <= 0) {
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+		if (data->px_event_enabled) {
+			ret = 0;
+			goto out_unlock;
+		}
+
+		ret = pa12203001_set_power_state(data, true,
+						 PA12203001_PX_EN_MASK);
+		if (ret < 0)
+			goto out_unlock;
+
+		mutex_lock(&data->lock);
+		ret = regmap_update_bits(data->map, PA12203001_REG_CFG3,
+					 PA224_CFG3_INT_TYPE_MASK, 0);
+		if (!ret)
+			ret = regmap_update_bits(data->map, PA12203001_REG_CFG2,
+						 PA224_CFG2_INT_SET_MASK |
+						 PA224_CFG2_INTF_MASK,
+						 PA224_CFG2_INT_PS);
+		if (!ret)
+			ret = regmap_read(data->map, PA12203001_REG_PDH, &pdh);
+		if (!ret) {
+			data->px_near = (pdh >= data->px_thresh_high);
+			ret = pa12203001_px_update_thresholds_locked(data);
+		}
+		if (!ret)
+			ret = pa12203001_px_clear_int_locked(data);
+		if (!ret) {
+			data->px_event_enabled = true;
+			if (device_may_wakeup(&data->client->dev) &&
+			    !enable_irq_wake(data->client->irq))
+				data->irq_wake_enabled = true;
+		}
+		mutex_unlock(&data->lock);
+
+		if (ret < 0) {
+			pa12203001_set_power_state(data, false,
+						   PA12203001_PX_EN_MASK);
+			goto out_unlock;
+		}
+
+		enable_irq(data->client->irq);
+		ret = 0;
+	} else {
+		mutex_lock(&data->lock);
+		if (!data->px_event_enabled) {
+			mutex_unlock(&data->lock);
+			ret = 0;
+			goto out_unlock;
+		}
+		data->px_event_enabled = false;
+		if (data->irq_wake_enabled) {
+			disable_irq_wake(data->client->irq);
+			data->irq_wake_enabled = false;
+		}
+		mutex_unlock(&data->lock);
+
+		disable_irq(data->client->irq);
+
+		mutex_lock(&data->lock);
+		regmap_write(data->map, PA12203001_REG_PTH, 0xff);
+		regmap_write(data->map, PA12203001_REG_PTL, 0x00);
+		pa12203001_px_clear_int_locked(data);
+		mutex_unlock(&data->lock);
+
+		ret = pa12203001_set_power_state(data, false,
+						 PA12203001_PX_EN_MASK);
+	}
+
+out_unlock:
+	mutex_unlock(&data->event_lock);
+	return ret;
+}
+
+static int pa12203001_read_event_config(struct iio_dev *indio_dev,
+					const struct iio_chan_spec *chan,
+					enum iio_event_type type,
+					enum iio_event_direction dir)
+{
+	struct pa12203001_data *data = iio_priv(indio_dev);
+	int enabled;
+
+	if (chan->type != IIO_PROXIMITY || type != IIO_EV_TYPE_THRESH)
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	enabled = data->px_event_enabled ? 1 : 0;
+	mutex_unlock(&data->lock);
+
+	return enabled;
+}
+
+static int pa12203001_write_event_config(struct iio_dev *indio_dev,
+					 const struct iio_chan_spec *chan,
+					 enum iio_event_type type,
+					 enum iio_event_direction dir,
+					 int state)
+{
+	struct pa12203001_data *data = iio_priv(indio_dev);
+
+	if (chan->type != IIO_PROXIMITY || type != IIO_EV_TYPE_THRESH)
+		return -EINVAL;
+
+	return pa12203001_set_px_event(data, !!state);
+}
+
+static int pa12203001_read_event_value(struct iio_dev *indio_dev,
+				       const struct iio_chan_spec *chan,
+				       enum iio_event_type type,
+				       enum iio_event_direction dir,
+				       enum iio_event_info info,
+				       int *val, int *val2)
+{
+	struct pa12203001_data *data = iio_priv(indio_dev);
+
+	if (chan->type != IIO_PROXIMITY || type != IIO_EV_TYPE_THRESH ||
+	    info != IIO_EV_INFO_VALUE)
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	switch (dir) {
+	case IIO_EV_DIR_RISING:
+		*val = data->px_thresh_high;
+		break;
+	case IIO_EV_DIR_FALLING:
+		*val = data->px_thresh_low;
+		break;
+	default:
+		mutex_unlock(&data->lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&data->lock);
+
+	return IIO_VAL_INT;
+}
+
+static int pa12203001_write_event_value(struct iio_dev *indio_dev,
+					const struct iio_chan_spec *chan,
+					enum iio_event_type type,
+					enum iio_event_direction dir,
+					enum iio_event_info info,
+					int val, int val2)
+{
+	struct pa12203001_data *data = iio_priv(indio_dev);
+	int ret = 0;
+
+	if (chan->type != IIO_PROXIMITY || type != IIO_EV_TYPE_THRESH ||
+	    info != IIO_EV_INFO_VALUE || val < 0 || val > 255 || val2 != 0)
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	switch (dir) {
+	case IIO_EV_DIR_RISING:
+		data->px_thresh_high = val;
+		break;
+	case IIO_EV_DIR_FALLING:
+		data->px_thresh_low = val;
+		break;
+	default:
+		mutex_unlock(&data->lock);
+		return -EINVAL;
+	}
+	if (data->px_event_enabled)
+		ret = pa12203001_px_update_thresholds_locked(data);
+	mutex_unlock(&data->lock);
+
+	return ret;
+}
+
 static const struct iio_info pa12203001_info = {
 	.read_raw = pa12203001_read_raw,
 	.write_raw = pa12203001_write_raw,
+	.read_event_config = pa12203001_read_event_config,
+	.write_event_config = pa12203001_write_event_config,
+	.read_event_value = pa12203001_read_event_value,
+	.write_event_value = pa12203001_write_event_value,
 	.attrs = &pa12203001_attr_group,
 };
 
 static const struct iio_info pa224_info = {
 	.read_raw = pa12203001_read_raw,
 	.write_raw = pa12203001_write_raw,
+	.read_event_config = pa12203001_read_event_config,
+	.write_event_config = pa12203001_write_event_config,
+	.read_event_value = pa12203001_read_event_value,
+	.write_event_value = pa12203001_write_event_value,
 };
 
 static int pa12203001_init(struct iio_dev *indio_dev)
@@ -422,6 +733,9 @@ static int pa12203001_init(struct iio_dev *indio_dev)
 				pofs = min_t(unsigned int, xtalk - 30, 0xf0);
 			regmap_write(data->map, PA12203001_REG_POFS, pofs);
 		}
+		regmap_write(data->map, PA12203001_REG_PTH, 0xff);
+		regmap_write(data->map, PA12203001_REG_PTL, 0x00);
+		pa12203001_px_clear_int_locked(data);
 		/* Turn off proximity sensor after crosstalk calibration */
 		ret = regmap_write(data->map, PA12203001_REG_CFG0, 0x00);
 		pa12203001_set_vdd_led(data, false);
@@ -491,6 +805,9 @@ static int pa12203001_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&data->lock);
+	mutex_init(&data->event_lock);
+	data->px_thresh_high = PA224_PX_THRESH_HIGH_DEFAULT;
+	data->px_thresh_low = PA224_PX_THRESH_LOW_DEFAULT;
 
 	if (device_is_compatible(&client->dev, "txc,pa224")) {
 		indio_dev->info = &pa224_info;
@@ -525,6 +842,26 @@ static int pa12203001_probe(struct i2c_client *client)
 					 PA12203001_SLEEP_DELAY_MS);
 	pm_runtime_use_autosuspend(&client->dev);
 
+	ret = iio_device_set_clock(indio_dev, CLOCK_BOOTTIME);
+	if (ret)
+		dev_warn(&client->dev, "failed to set BOOTTIME clock: %d\n", ret);
+
+	if (client->irq > 0) {
+		unsigned long irqflags = irq_get_trigger_type(client->irq);
+
+		if (!irqflags)
+			irqflags = IRQF_TRIGGER_FALLING;
+		ret = devm_request_threaded_irq(&client->dev, client->irq,
+						NULL, pa12203001_irq_thread,
+						irqflags | IRQF_ONESHOT |
+						IRQF_NO_AUTOEN,
+						PA12203001_DRIVER_NAME,
+						indio_dev);
+		if (ret < 0)
+			goto out_err;
+		device_init_wakeup(&client->dev, true);
+	}
+
 	ret = iio_device_register(indio_dev);
 	if (ret < 0)
 		goto out_err;
@@ -532,6 +869,7 @@ static int pa12203001_probe(struct i2c_client *client)
 	return 0;
 
 out_err:
+	device_init_wakeup(&client->dev, false);
 	pa12203001_power_chip(indio_dev, PA12203001_CHIP_DISABLE);
 	return ret;
 }
@@ -539,9 +877,13 @@ out_err:
 static void pa12203001_remove(struct i2c_client *client)
 {
 	struct iio_dev *indio_dev = i2c_get_clientdata(client);
+	struct pa12203001_data *data = iio_priv(indio_dev);
 	int ret;
 
 	iio_device_unregister(indio_dev);
+
+	pa12203001_set_px_event(data, false);
+	device_init_wakeup(&client->dev, false);
 
 	pm_runtime_disable(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
@@ -552,21 +894,24 @@ static void pa12203001_remove(struct i2c_client *client)
 			 ERR_PTR(ret));
 }
 
-#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_PM)
+#ifdef CONFIG_PM_SLEEP
 static int pa12203001_suspend(struct device *dev)
 {
 	struct iio_dev *indio_dev = i2c_get_clientdata(to_i2c_client(dev));
+	struct pa12203001_data *data = iio_priv(indio_dev);
+
+	if (data->px_event_enabled)
+		return 0;
 
 	return pa12203001_power_chip(indio_dev, PA12203001_CHIP_DISABLE);
 }
-#endif
 
-#ifdef CONFIG_PM_SLEEP
 static int pa12203001_resume(struct device *dev)
 {
 	struct iio_dev *indio_dev = i2c_get_clientdata(to_i2c_client(dev));
+	struct pa12203001_data *data = iio_priv(indio_dev);
 
-	if (pm_runtime_status_suspended(dev))
+	if (data->px_event_enabled || pm_runtime_status_suspended(dev))
 		return 0;
 
 	return pa12203001_power_chip(indio_dev, PA12203001_CHIP_ENABLE);
@@ -574,6 +919,13 @@ static int pa12203001_resume(struct device *dev)
 #endif
 
 #ifdef CONFIG_PM
+static int pa12203001_runtime_suspend(struct device *dev)
+{
+	struct iio_dev *indio_dev = i2c_get_clientdata(to_i2c_client(dev));
+
+	return pa12203001_power_chip(indio_dev, PA12203001_CHIP_DISABLE);
+}
+
 static int pa12203001_runtime_resume(struct device *dev)
 {
 	struct pa12203001_data *data;
@@ -603,7 +955,8 @@ out:
 
 static const struct dev_pm_ops pa12203001_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(pa12203001_suspend, pa12203001_resume)
-	SET_RUNTIME_PM_OPS(pa12203001_suspend, pa12203001_runtime_resume, NULL)
+	SET_RUNTIME_PM_OPS(pa12203001_runtime_suspend,
+			   pa12203001_runtime_resume, NULL)
 };
 
 static const struct of_device_id pa12203001_of_match[] = {

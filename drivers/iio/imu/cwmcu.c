@@ -24,6 +24,7 @@
 #include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
+#include <linux/time.h>
 #include <linux/workqueue.h>
 #include <asm/unaligned.h>
 
@@ -70,16 +71,60 @@
 #define CWMCU_ID_STEP_COUNTER		15
 #define CWMCU_MAX_SENSORS		32
 
-/* Vendor 3.10 mx-hub.c active_set() defaults to 200ms (5 Hz) report period */
+/* Vendor 3.10 mx-hub.c active_set() defaults to 200ms (5 Hz) report period;
+ * batch_set() updates RegMapW_SetEnable byte 2 (period in ms, min 10ms = 100Hz).
+ */
 #define CWMCU_DEFAULT_RATE_MS		200
+#define CWMCU_DEFAULT_SAMP_FREQ		5
 #define CWMCU_IDLE_DISABLE_MS		5000
 #define CWMCU_CACHE_FRESH_MS		500
 #define CWMCU_STREAM_SENSORS_MASK	(BIT(CWMCU_ID_ACCEL) | \
 					 BIT(CWMCU_ID_MAG) | \
 					 BIT(CWMCU_ID_GYRO))
 
+enum m86_cwmcu_scan_index {
+	CWMCU_SCAN_ACCEL_X = 0,
+	CWMCU_SCAN_ACCEL_Y,
+	CWMCU_SCAN_ACCEL_Z,
+	CWMCU_SCAN_MAG_X,
+	CWMCU_SCAN_MAG_Y,
+	CWMCU_SCAN_MAG_Z,
+	CWMCU_SCAN_GYRO_X,
+	CWMCU_SCAN_GYRO_Y,
+	CWMCU_SCAN_GYRO_Z,
+	CWMCU_SCAN_COUNT,
+	CWMCU_SCAN_TIMESTAMP = CWMCU_SCAN_COUNT,
+};
+
+static const u8 m86_cwmcu_scan_sensor[CWMCU_SCAN_COUNT] = {
+	[CWMCU_SCAN_ACCEL_X] = CWMCU_ID_ACCEL,
+	[CWMCU_SCAN_ACCEL_Y] = CWMCU_ID_ACCEL,
+	[CWMCU_SCAN_ACCEL_Z] = CWMCU_ID_ACCEL,
+	[CWMCU_SCAN_MAG_X]   = CWMCU_ID_MAG,
+	[CWMCU_SCAN_MAG_Y]   = CWMCU_ID_MAG,
+	[CWMCU_SCAN_MAG_Z]   = CWMCU_ID_MAG,
+	[CWMCU_SCAN_GYRO_X]  = CWMCU_ID_GYRO,
+	[CWMCU_SCAN_GYRO_Y]  = CWMCU_ID_GYRO,
+	[CWMCU_SCAN_GYRO_Z]  = CWMCU_ID_GYRO,
+};
+
+static const u8 m86_cwmcu_scan_axis[CWMCU_SCAN_COUNT] = {
+	[CWMCU_SCAN_ACCEL_X] = 0,
+	[CWMCU_SCAN_ACCEL_Y] = 1,
+	[CWMCU_SCAN_ACCEL_Z] = 2,
+	[CWMCU_SCAN_MAG_X]   = 0,
+	[CWMCU_SCAN_MAG_Y]   = 1,
+	[CWMCU_SCAN_MAG_Z]   = 2,
+	[CWMCU_SCAN_GYRO_X]  = 0,
+	[CWMCU_SCAN_GYRO_Y]  = 1,
+	[CWMCU_SCAN_GYRO_Z]  = 2,
+};
+
+static const int m86_cwmcu_samp_freqs[] = { 5, 15, 50, 100 };
+
 struct m86_cwmcu_data {
 	struct i2c_client *client;
+	struct iio_dev *indio_dev;
 	struct gpio_desc *wakeup_gpiod;
 	struct gpio_desc *sleep_gpiod;
 	struct gpio_desc *busy_gpiod;
@@ -88,8 +133,13 @@ struct m86_cwmcu_data {
 
 	struct mutex lock;
 	struct delayed_work idle_work;
+	struct delayed_work stream_work;
 	u32 enabled_mask;
 	u32 valid_mask;
+	u32 buf_sensor_mask;
+	bool buffer_active;
+	int samp_freq;
+	u8 rate_ms;
 	int last_error;
 	u32 reset_count;
 	u32 sample_seq[CWMCU_MAX_SENSORS];
@@ -205,7 +255,10 @@ static int m86_cwmcu_end(struct m86_cwmcu_data *data, int ret)
 
 static int m86_cwmcu_enable(struct m86_cwmcu_data *data, u8 id)
 {
-	u8 cmd[5] = { 0, id, CWMCU_DEFAULT_RATE_MS, 0, 0 };
+	u8 rate_ms = (id == CWMCU_ID_STEP_COUNTER) ? CWMCU_DEFAULT_RATE_MS :
+						     data->rate_ms;
+	u8 cmd[5] = { 0, id, rate_ms, 0, 0 };
+	bool was_enabled = !!(data->enabled_mask & BIT(id));
 	u8 list[8];
 	int attempt, poll, ret;
 
@@ -233,7 +286,7 @@ static int m86_cwmcu_enable(struct m86_cwmcu_data *data, u8 id)
 				data->enabled_mask |= BIT(id);
 				if (id == CWMCU_ID_STEP_COUNTER)
 					data->valid_mask |= BIT(id);
-				else
+				else if (!was_enabled)
 					data->valid_mask &= ~BIT(id);
 				return 0;
 			}
@@ -311,10 +364,42 @@ static int m86_cwmcu_status(struct m86_cwmcu_data *data)
 	return 0;
 }
 
+static int m86_cwmcu_half_to_micro(u16 bits, int *val);
+
+static void m86_cwmcu_push_sample(struct m86_cwmcu_data *data)
+{
+	struct iio_dev *indio_dev = data->indio_dev;
+	struct {
+		s32 chans[CWMCU_SCAN_COUNT];
+		s64 ts __aligned(8);
+	} scan;
+	unsigned int bit, idx = 0;
+
+	if (!data->buffer_active || !indio_dev || !indio_dev->active_scan_mask)
+		return;
+
+	memset(&scan, 0, sizeof(scan));
+	for_each_set_bit(bit, indio_dev->active_scan_mask, CWMCU_SCAN_COUNT) {
+		u8 sensor_id = m86_cwmcu_scan_sensor[bit];
+		u8 axis = m86_cwmcu_scan_axis[bit];
+		int val = 0;
+
+		if (data->valid_mask & BIT(sensor_id)) {
+			if (m86_cwmcu_half_to_micro(data->sample[sensor_id][axis], &val))
+				val = 0;
+		}
+		scan.chans[idx++] = val;
+	}
+
+	iio_push_to_buffers_with_timestamp(indio_dev, &scan,
+					   iio_get_time_ns(indio_dev));
+}
+
 static int m86_cwmcu_drain(struct m86_cwmcu_data *data)
 {
 	u8 buf[9];
 	u16 count;
+	u32 pending_mask = 0;
 	int i, id, ret;
 
 	ret = m86_cwmcu_read(data, CWMCU_REG_STREAM_COUNT, buf, 2);
@@ -326,7 +411,7 @@ static int m86_cwmcu_drain(struct m86_cwmcu_data *data)
 	for (i = 0; i < min_t(int, count, 64); i++) {
 		ret = m86_cwmcu_read(data, CWMCU_REG_STREAM_EVENT, buf, 9);
 		if (ret)
-			return ret;
+			goto out_flush;
 		id = buf[0];
 		/* The FIFO also carries metadata IDs outside the sensor range. */
 		if (id >= CWMCU_MAX_SENSORS || !(data->enabled_mask & BIT(id)))
@@ -340,14 +425,29 @@ static int m86_cwmcu_drain(struct m86_cwmcu_data *data)
 			/* Skip initial all-zero FIFO tick before first physical sample. */
 			continue;
 		}
+		if (data->buffer_active && (pending_mask & BIT(id))) {
+			m86_cwmcu_push_sample(data);
+			pending_mask = 0;
+		}
 		data->sample[id][0] = get_unaligned_le16(buf + 1);
 		data->sample[id][1] = get_unaligned_le16(buf + 3);
 		data->sample[id][2] = get_unaligned_le16(buf + 5);
 		data->valid_mask |= BIT(id);
 		data->sample_seq[id]++;
 		data->last_sample_jiffies[id] = jiffies;
+		if (data->buffer_active && (data->buf_sensor_mask & BIT(id))) {
+			pending_mask |= BIT(id);
+			if (pending_mask == data->buf_sensor_mask) {
+				m86_cwmcu_push_sample(data);
+				pending_mask = 0;
+			}
+		}
 	}
-	return 0;
+	ret = 0;
+out_flush:
+	if (data->buffer_active && pending_mask)
+		m86_cwmcu_push_sample(data);
+	return ret;
 }
 
 static void m86_cwmcu_idle_work(struct work_struct *work)
@@ -357,7 +457,7 @@ static void m86_cwmcu_idle_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&data->lock);
-	if (!data->stopping && !data->suspended &&
+	if (!data->stopping && !data->suspended && !data->buffer_active &&
 	    (data->enabled_mask & CWMCU_STREAM_SENSORS_MASK)) {
 		ret = m86_cwmcu_begin(data);
 		if (!ret) {
@@ -365,6 +465,41 @@ static void m86_cwmcu_idle_work(struct work_struct *work)
 			m86_cwmcu_drain(data);
 		}
 		m86_cwmcu_end(data, ret);
+	}
+	mutex_unlock(&data->lock);
+}
+
+static void m86_cwmcu_stream_work(struct work_struct *work)
+{
+	struct m86_cwmcu_data *data =
+		container_of(work, struct m86_cwmcu_data, stream_work.work);
+	unsigned long delay;
+	int id, ret;
+
+	mutex_lock(&data->lock);
+	if (data->stopping || data->suspended || !data->buffer_active) {
+		mutex_unlock(&data->lock);
+		return;
+	}
+
+	ret = m86_cwmcu_begin(data);
+	if (!ret) {
+		u32 missing = data->buf_sensor_mask & ~data->enabled_mask;
+
+		for (id = 0; id < CWMCU_MAX_SENSORS && !ret && missing; id++) {
+			if (missing & BIT(id))
+				ret = m86_cwmcu_enable(data, id);
+		}
+		if (!ret)
+			ret = m86_cwmcu_drain(data);
+	}
+	m86_cwmcu_end(data, ret);
+
+	if (!data->stopping && !data->suspended && data->buffer_active) {
+		delay = msecs_to_jiffies(data->rate_ms);
+		if (!delay)
+			delay = 1;
+		queue_delayed_work(system_highpri_wq, &data->stream_work, delay);
 	}
 	mutex_unlock(&data->lock);
 }
@@ -472,23 +607,30 @@ static int m86_cwmcu_read_raw(struct iio_dev *indio_dev,
 		}
 
 		mutex_lock(&data->lock);
-		if (BIT(sensor_id) & CWMCU_STREAM_SENSORS_MASK)
+		if (!data->buffer_active &&
+		    (BIT(sensor_id) & CWMCU_STREAM_SENSORS_MASK))
 			mod_delayed_work(system_wq, &data->idle_work,
 					 msecs_to_jiffies(CWMCU_IDLE_DISABLE_MS));
 
 		/* Fast path: matching vendor 3.10 cw_read_raw(), if the sensor
-		 * is already enabled and a fresh sample was cached within
-		 * CWMCU_CACHE_FRESH_MS (e.g. by the IRQ thread or the preceding
-		 * X/Y axis read), return the cached value without waking the MCU.
+		 * is already enabled and a fresh sample was cached within the
+		 * current freshness window (e.g. by the stream/IRQ drain or the
+		 * preceding X/Y axis read), return it without waking the MCU.
 		 */
 		if ((data->enabled_mask & BIT(sensor_id)) &&
 		    (data->valid_mask & BIT(sensor_id)) &&
-		    sensor_id != CWMCU_ID_STEP_COUNTER &&
-		    time_before(jiffies, data->last_sample_jiffies[sensor_id] +
-				msecs_to_jiffies(CWMCU_CACHE_FRESH_MS))) {
-			ret = m86_cwmcu_half_to_micro(data->sample[sensor_id][axis], val);
-			mutex_unlock(&data->lock);
-			return ret ? ret : IIO_VAL_INT;
+		    sensor_id != CWMCU_ID_STEP_COUNTER) {
+			unsigned int fresh_ms = data->buffer_active ?
+				max_t(unsigned int, data->rate_ms * 2, 50) :
+				min_t(unsigned int, CWMCU_CACHE_FRESH_MS,
+				      max_t(unsigned int, data->rate_ms, 20));
+
+			if (time_before(jiffies, data->last_sample_jiffies[sensor_id] +
+					msecs_to_jiffies(fresh_ms))) {
+				ret = m86_cwmcu_half_to_micro(data->sample[sensor_id][axis], val);
+				mutex_unlock(&data->lock);
+				return ret ? ret : IIO_VAL_INT;
+			}
 		}
 
 		ret = m86_cwmcu_begin(data);
@@ -566,6 +708,87 @@ out:
 			return -EINVAL;
 		}
 
+	case IIO_CHAN_INFO_SAMP_FREQ:
+		mutex_lock(&data->lock);
+		*val = data->samp_freq;
+		mutex_unlock(&data->lock);
+		return IIO_VAL_INT;
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static int m86_cwmcu_write_raw(struct iio_dev *indio_dev,
+			       struct iio_chan_spec const *chan,
+			       int val, int val2, long mask)
+{
+	struct m86_cwmcu_data *data = iio_priv(indio_dev);
+	int freq_hz, id, ret = 0;
+	u8 rate_ms;
+
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EINVAL;
+
+	if (val < 0 || (val == 0 && val2 <= 0))
+		return -EINVAL;
+
+	if (val <= 5) {
+		freq_hz = 5;
+		rate_ms = 200;
+	} else if (val <= 15) {
+		freq_hz = 15;
+		rate_ms = 66;
+	} else if (val <= 50) {
+		freq_hz = 50;
+		rate_ms = 20;
+	} else {
+		freq_hz = 100;
+		rate_ms = 10;
+	}
+
+	mutex_lock(&data->lock);
+	if (data->samp_freq == freq_hz && data->rate_ms == rate_ms) {
+		mutex_unlock(&data->lock);
+		return 0;
+	}
+	data->samp_freq = freq_hz;
+	data->rate_ms = rate_ms;
+
+	if (!data->stopping && !data->suspended &&
+	    (data->enabled_mask & CWMCU_STREAM_SENSORS_MASK)) {
+		ret = m86_cwmcu_begin(data);
+		if (!ret) {
+			u32 active = data->enabled_mask & CWMCU_STREAM_SENSORS_MASK;
+
+			for (id = 0; id < CWMCU_MAX_SENSORS && !ret; id++) {
+				if (active & BIT(id))
+					ret = m86_cwmcu_enable(data, id);
+			}
+		}
+		ret = m86_cwmcu_end(data, ret);
+	}
+	if (!ret && data->buffer_active && !data->stopping && !data->suspended) {
+		unsigned long delay = msecs_to_jiffies(data->rate_ms);
+
+		mod_delayed_work(system_highpri_wq, &data->stream_work,
+				 delay ? delay : 1);
+	}
+	mutex_unlock(&data->lock);
+	return ret;
+}
+
+static int m86_cwmcu_read_avail(struct iio_dev *indio_dev,
+				struct iio_chan_spec const *chan,
+				const int **vals, int *type, int *length,
+				long mask)
+{
+	switch (mask) {
+	case IIO_CHAN_INFO_SAMP_FREQ:
+		*vals = m86_cwmcu_samp_freqs;
+		*type = IIO_VAL_INT;
+		*length = ARRAY_SIZE(m86_cwmcu_samp_freqs);
+		return IIO_AVAIL_LIST;
 	default:
 		return -EINVAL;
 	}
@@ -625,51 +848,156 @@ static const struct iio_chan_spec_ext_info m86_cwmcu_ext_info[] = {
 	{ }
 };
 
-#define CWMCU_CHANNEL_ACCEL(_axis, _mod) { \
+#define CWMCU_CHANNEL_ACCEL(_axis, _mod, _idx) { \
 	.type = IIO_ACCEL, \
 	.modified = 1, \
 	.channel2 = _mod, \
 	.address = CWMCU_ID_ACCEL, \
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.info_mask_shared_by_all_available = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.scan_index = _idx, \
+	.scan_type = { \
+		.sign = 's', \
+		.realbits = 32, \
+		.storagebits = 32, \
+		.endianness = IIO_CPU, \
+	}, \
 	.ext_info = m86_cwmcu_ext_info, \
 }
 
-#define CWMCU_CHANNEL_MAG(_axis, _mod) { \
+#define CWMCU_CHANNEL_MAG(_axis, _mod, _idx) { \
 	.type = IIO_MAGN, \
 	.modified = 1, \
 	.channel2 = _mod, \
 	.address = CWMCU_ID_MAG, \
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.info_mask_shared_by_all_available = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.scan_index = _idx, \
+	.scan_type = { \
+		.sign = 's', \
+		.realbits = 32, \
+		.storagebits = 32, \
+		.endianness = IIO_CPU, \
+	}, \
 	.ext_info = m86_cwmcu_ext_info, \
 }
 
-#define CWMCU_CHANNEL_GYRO(_axis, _mod) { \
+#define CWMCU_CHANNEL_GYRO(_axis, _mod, _idx) { \
 	.type = IIO_ANGL_VEL, \
 	.modified = 1, \
 	.channel2 = _mod, \
 	.address = CWMCU_ID_GYRO, \
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.info_mask_shared_by_all_available = BIT(IIO_CHAN_INFO_SAMP_FREQ), \
+	.scan_index = _idx, \
+	.scan_type = { \
+		.sign = 's', \
+		.realbits = 32, \
+		.storagebits = 32, \
+		.endianness = IIO_CPU, \
+	}, \
 	.ext_info = m86_cwmcu_ext_info, \
 }
 
 static const struct iio_chan_spec m86_cwmcu_channels[] = {
-	CWMCU_CHANNEL_ACCEL(X, IIO_MOD_X),
-	CWMCU_CHANNEL_ACCEL(Y, IIO_MOD_Y),
-	CWMCU_CHANNEL_ACCEL(Z, IIO_MOD_Z),
-	CWMCU_CHANNEL_MAG(X, IIO_MOD_X),
-	CWMCU_CHANNEL_MAG(Y, IIO_MOD_Y),
-	CWMCU_CHANNEL_MAG(Z, IIO_MOD_Z),
-	CWMCU_CHANNEL_GYRO(X, IIO_MOD_X),
-	CWMCU_CHANNEL_GYRO(Y, IIO_MOD_Y),
-	CWMCU_CHANNEL_GYRO(Z, IIO_MOD_Z),
+	CWMCU_CHANNEL_ACCEL(X, IIO_MOD_X, CWMCU_SCAN_ACCEL_X),
+	CWMCU_CHANNEL_ACCEL(Y, IIO_MOD_Y, CWMCU_SCAN_ACCEL_Y),
+	CWMCU_CHANNEL_ACCEL(Z, IIO_MOD_Z, CWMCU_SCAN_ACCEL_Z),
+	CWMCU_CHANNEL_MAG(X, IIO_MOD_X, CWMCU_SCAN_MAG_X),
+	CWMCU_CHANNEL_MAG(Y, IIO_MOD_Y, CWMCU_SCAN_MAG_Y),
+	CWMCU_CHANNEL_MAG(Z, IIO_MOD_Z, CWMCU_SCAN_MAG_Z),
+	CWMCU_CHANNEL_GYRO(X, IIO_MOD_X, CWMCU_SCAN_GYRO_X),
+	CWMCU_CHANNEL_GYRO(Y, IIO_MOD_Y, CWMCU_SCAN_GYRO_Y),
+	CWMCU_CHANNEL_GYRO(Z, IIO_MOD_Z, CWMCU_SCAN_GYRO_Z),
 	{
 		.type = IIO_STEPS,
 		.address = CWMCU_ID_STEP_COUNTER,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) | BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = -1,
 	},
+	IIO_CHAN_SOFT_TIMESTAMP(CWMCU_SCAN_TIMESTAMP),
+};
+
+static int m86_cwmcu_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct m86_cwmcu_data *data = iio_priv(indio_dev);
+	u32 mask = 0;
+	int id, ret = 0;
+
+	if (test_bit(CWMCU_SCAN_ACCEL_X, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_ACCEL_Y, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_ACCEL_Z, indio_dev->active_scan_mask))
+		mask |= BIT(CWMCU_ID_ACCEL);
+	if (test_bit(CWMCU_SCAN_MAG_X, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_MAG_Y, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_MAG_Z, indio_dev->active_scan_mask))
+		mask |= BIT(CWMCU_ID_MAG);
+	if (test_bit(CWMCU_SCAN_GYRO_X, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_GYRO_Y, indio_dev->active_scan_mask) ||
+	    test_bit(CWMCU_SCAN_GYRO_Z, indio_dev->active_scan_mask))
+		mask |= BIT(CWMCU_ID_GYRO);
+
+	cancel_delayed_work_sync(&data->idle_work);
+
+	mutex_lock(&data->lock);
+	if (mask) {
+		ret = m86_cwmcu_begin(data);
+		if (!ret) {
+			for (id = 0; id < CWMCU_MAX_SENSORS && !ret; id++) {
+				if (mask & BIT(id))
+					ret = m86_cwmcu_enable(data, id);
+			}
+		}
+		ret = m86_cwmcu_end(data, ret);
+	}
+	if (!ret) {
+		unsigned long delay = msecs_to_jiffies(data->rate_ms);
+
+		data->buf_sensor_mask = mask;
+		data->buffer_active = true;
+		if (mask)
+			queue_delayed_work(system_highpri_wq, &data->stream_work,
+					   delay ? delay : 1);
+	}
+	mutex_unlock(&data->lock);
+	return ret;
+}
+
+static int m86_cwmcu_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct m86_cwmcu_data *data = iio_priv(indio_dev);
+	int ret = 0;
+
+	mutex_lock(&data->lock);
+	data->buffer_active = false;
+	data->buf_sensor_mask = 0;
+	mutex_unlock(&data->lock);
+
+	cancel_delayed_work_sync(&data->stream_work);
+
+	mutex_lock(&data->lock);
+	if (!data->stopping && !data->suspended &&
+	    (data->enabled_mask & CWMCU_STREAM_SENSORS_MASK)) {
+		ret = m86_cwmcu_begin(data);
+		if (!ret) {
+			ret = m86_cwmcu_disable_stream_sensors(data);
+			m86_cwmcu_drain(data);
+		}
+		m86_cwmcu_end(data, ret);
+	}
+	mutex_unlock(&data->lock);
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops m86_cwmcu_buffer_ops = {
+	.postenable = m86_cwmcu_buffer_postenable,
+	.predisable = m86_cwmcu_buffer_predisable,
 };
 
 static int m86_cwmcu_reg_access(struct iio_dev *indio_dev, unsigned int reg,
@@ -714,6 +1042,8 @@ static int m86_cwmcu_reg_access(struct iio_dev *indio_dev, unsigned int reg,
 
 static const struct iio_info m86_cwmcu_info = {
 	.read_raw = m86_cwmcu_read_raw,
+	.write_raw = m86_cwmcu_write_raw,
+	.read_avail = m86_cwmcu_read_avail,
 	.debugfs_reg_access = m86_cwmcu_reg_access,
 	.attrs = &m86_cwmcu_attribute_group,
 };
@@ -730,8 +1060,12 @@ static int m86_cwmcu_probe(struct i2c_client *client)
 
 	data = iio_priv(indio_dev);
 	data->client = client;
+	data->indio_dev = indio_dev;
+	data->samp_freq = CWMCU_DEFAULT_SAMP_FREQ;
+	data->rate_ms = CWMCU_DEFAULT_RATE_MS;
 	mutex_init(&data->lock);
 	INIT_DELAYED_WORK(&data->idle_work, m86_cwmcu_idle_work);
+	INIT_DELAYED_WORK(&data->stream_work, m86_cwmcu_stream_work);
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK))
 		return -EOPNOTSUPP;
@@ -808,7 +1142,23 @@ init_done:
 	dev_info(&client->dev, "firmware %u.%u, irq %d, protocol fix v2\n",
 		 data->fw_version[1], data->fw_version[0], client->irq);
 
-	/* Threaded IRQ for streaming data */
+	indio_dev->name = "m86-cwmcu";
+	indio_dev->info = &m86_cwmcu_info;
+	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->channels = m86_cwmcu_channels;
+	indio_dev->num_channels = ARRAY_SIZE(m86_cwmcu_channels);
+
+	ret = devm_iio_kfifo_buffer_setup(&client->dev, indio_dev,
+					  &m86_cwmcu_buffer_ops);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "Failed to setup IIO kfifo buffer\n");
+
+	ret = iio_device_set_clock(indio_dev, CLOCK_BOOTTIME);
+	if (ret)
+		dev_warn(&client->dev, "Failed to set BOOTTIME clock: %d\n", ret);
+
+	/* Threaded IRQ for MCU status and streaming events */
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
 						NULL, m86_cwmcu_irq_thread,
@@ -819,12 +1169,6 @@ init_done:
 					     "Failed to request threaded IRQ\n");
 	}
 
-	indio_dev->name = "m86-cwmcu";
-	indio_dev->info = &m86_cwmcu_info;
-	indio_dev->modes = INDIO_DIRECT_MODE;
-	indio_dev->channels = m86_cwmcu_channels;
-	indio_dev->num_channels = ARRAY_SIZE(m86_cwmcu_channels);
-
 	i2c_set_clientdata(client, indio_dev);
 
 	return devm_iio_device_register(&client->dev, indio_dev);
@@ -834,9 +1178,16 @@ static void m86_cwmcu_remove(struct i2c_client *client)
 {
 	struct m86_cwmcu_data *data = iio_priv(i2c_get_clientdata(client));
 
-	cancel_delayed_work_sync(&data->idle_work);
 	mutex_lock(&data->lock);
 	data->stopping = true;
+	data->buffer_active = false;
+	data->buf_sensor_mask = 0;
+	mutex_unlock(&data->lock);
+
+	cancel_delayed_work_sync(&data->stream_work);
+	cancel_delayed_work_sync(&data->idle_work);
+
+	mutex_lock(&data->lock);
 	if (!m86_cwmcu_wake_mcu(data)) {
 		m86_cwmcu_disable_stream_sensors(data);
 		m86_cwmcu_host_status(data, CWMCU_HOST_STATUS_SHUTDOWN);
@@ -848,10 +1199,15 @@ static void m86_cwmcu_remove(struct i2c_client *client)
 static int m86_cwmcu_pm_status(struct device *dev, bool suspend)
 {
 	struct m86_cwmcu_data *data = iio_priv(dev_get_drvdata(dev));
-	int ret;
+	int id, ret;
 
-	if (suspend)
+	if (suspend) {
+		mutex_lock(&data->lock);
+		data->suspended = true;
+		mutex_unlock(&data->lock);
+		cancel_delayed_work_sync(&data->stream_work);
 		cancel_delayed_work_sync(&data->idle_work);
+	}
 
 	mutex_lock(&data->lock);
 	ret = m86_cwmcu_wake_mcu(data);
@@ -862,8 +1218,29 @@ static int m86_cwmcu_pm_status(struct device *dev, bool suspend)
 	if (!ret)
 		ret = m86_cwmcu_host_status(data, suspend ?
 			CWMCU_HOST_STATUS_SUSPEND : CWMCU_HOST_STATUS_RESUME);
-	if (!ret)
-		data->suspended = suspend;
+	if (!ret && !suspend) {
+		data->suspended = false;
+		if (data->buffer_active && data->buf_sensor_mask) {
+			unsigned long delay = msecs_to_jiffies(data->rate_ms);
+			int en_ret = 0;
+
+			for (id = 0; id < CWMCU_MAX_SENSORS && !en_ret; id++) {
+				if (data->buf_sensor_mask & BIT(id))
+					en_ret = m86_cwmcu_enable(data, id);
+			}
+			queue_delayed_work(system_highpri_wq,
+					   &data->stream_work,
+					   delay ? delay : 1);
+		}
+	} else if (ret && suspend) {
+		data->suspended = false;
+		if (data->buffer_active && data->buf_sensor_mask) {
+			unsigned long delay = msecs_to_jiffies(data->rate_ms);
+
+			queue_delayed_work(system_highpri_wq, &data->stream_work,
+					   delay ? delay : 1);
+		}
+	}
 	m86_cwmcu_end(data, ret);
 	mutex_unlock(&data->lock);
 	return ret;
