@@ -18,6 +18,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 #include "regs-mfc.h"
 #include "regs-mfc-v10.h"
@@ -394,6 +395,7 @@ struct s5p_mfc_h264_enc_params {
 	u32 fmo_run_len[4];
 	u8 aso;
 	u32 aso_slice_order[8];
+	u8 prepend_sps_pps_to_idr;
 };
 
 /*
@@ -657,6 +659,7 @@ struct s5p_mfc_ctx {
 	int img_height;
 	int buf_width;
 	int buf_height;
+	u32 src_stride[2];
 
 	int luma_size;
 	int chroma_size;
@@ -678,6 +681,7 @@ struct s5p_mfc_ctx {
 	int src_bufs_cnt;
 	struct s5p_mfc_buf dst_bufs[MFC_MAX_BUFFERS];
 	int dst_bufs_cnt;
+	unsigned long dst_bufs_prepared;
 
 	unsigned int sequence;
 	unsigned long dec_dst_flag;
@@ -795,6 +799,36 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 					MFC_V9_BIT | MFC_V10_BIT)
 #define MFC_V7PLUS_BITS		(MFC_V7_BIT | MFC_V8_BIT | MFC_V9_BIT | \
 					MFC_V10_BIT)
+#define MFC_V8PLUS_BITS		(MFC_V8_BIT | MFC_V9_BIT | MFC_V10_BIT)
 #define MFC_V9PLUS_BITS		(MFC_V9_BIT | MFC_V10_BIT)
+
+static inline bool s5p_mfc_is_packed_rgb(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_RGBA32 ||
+	       fourcc == V4L2_PIX_FMT_RGBX32 ||
+	       fourcc == V4L2_PIX_FMT_ABGR32 ||
+	       fourcc == V4L2_PIX_FMT_XBGR32 ||
+	       fourcc == V4L2_PIX_FMT_ARGB32;
+}
+
+static inline void s5p_mfc_enc_get_plane_addrs(struct s5p_mfc_ctx *ctx,
+					       struct vb2_buffer *vb,
+					       unsigned long *y_addr,
+					       unsigned long *c_addr)
+{
+	unsigned long y = vb2_dma_contig_plane_dma_addr(vb, 0) +
+			  vb->planes[0].data_offset;
+	unsigned long c = 0;
+
+	if (ctx->src_fmt->num_planes > 1) {
+		c = vb2_dma_contig_plane_dma_addr(vb, 1) +
+		    vb->planes[1].data_offset;
+	} else if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		c = y + ctx->luma_size;
+	}
+
+	*y_addr = y;
+	*c_addr = c;
+}
 
 #endif /* S5P_MFC_COMMON_H_ */

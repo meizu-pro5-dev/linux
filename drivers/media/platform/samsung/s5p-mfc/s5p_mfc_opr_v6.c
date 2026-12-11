@@ -447,12 +447,26 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 			"buffer dimensions: %dx%d\n", ctx->img_width,
 			ctx->img_height, ctx->buf_width, ctx->buf_height);
 
-	ctx->luma_size = calc_plane(ctx->img_width, ctx->img_height);
-	ctx->chroma_size = calc_plane(ctx->img_width, (ctx->img_height >> 1));
-	if (IS_MFCV8_PLUS(ctx->dev)) {
-		/* MFCv8 needs additional 64 bytes for luma,chroma dpb*/
-		ctx->luma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
-		ctx->chroma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		/*
+		 * Single-plane linear NV12: chroma immediately follows the
+		 * 16-line aligned luma rows so imported Android/minigbm
+		 * YCBCR_420_888 DMA-BUFs match MFC's plane layout exactly.
+		 * Include MFCv8+'s mandatory +64 B trailing chroma padding so
+		 * VB2/SysMMU enforce mapped slack past the chroma plane.
+		 */
+		ctx->luma_size = ctx->buf_width * ctx->buf_height;
+		ctx->chroma_size = ctx->buf_width * (ctx->buf_height / 2);
+		if (IS_MFCV8_PLUS(ctx->dev))
+			ctx->chroma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+	} else {
+		ctx->luma_size = calc_plane(ctx->img_width, ctx->img_height);
+		ctx->chroma_size = calc_plane(ctx->img_width, (ctx->img_height >> 1));
+		if (IS_MFCV8_PLUS(ctx->dev)) {
+			/* MFCv8 needs additional 64 bytes for luma,chroma dpb*/
+			ctx->luma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+			ctx->chroma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+		}
 	}
 
 	if (ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
@@ -475,19 +489,47 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 
 static void s5p_mfc_enc_calc_src_size_v6(struct s5p_mfc_ctx *ctx)
 {
-	unsigned int mb_width, mb_height;
+	unsigned int aligned_h;
+	bool tiled = (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16 ||
+		      ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12MT);
+	bool packed_rgb = s5p_mfc_is_packed_rgb(ctx->src_fmt->fourcc);
 
-	mb_width = MB_WIDTH(ctx->img_width);
-	mb_height = MB_HEIGHT(ctx->img_height);
+	aligned_h = (tiled || packed_rgb) ? (MB_HEIGHT(ctx->img_height) * 16) :
+					    ALIGN(ctx->img_height, 2);
 
 	ctx->buf_width = ALIGN(ctx->img_width, S5P_FIMV_NV12M_HALIGN_V6);
-	ctx->luma_size = ALIGN((mb_width * mb_height) * 256, 256);
-	ctx->chroma_size = ALIGN((mb_width * mb_height) * 128, 256);
+	ctx->buf_height = aligned_h;
 
-	/* MFCv7 needs pad bytes for Luma and Chroma */
-	if (IS_MFCV7_PLUS(ctx->dev)) {
-		ctx->luma_size += MFC_LUMA_PAD_BYTES_V7;
-		ctx->chroma_size += MFC_CHROMA_PAD_BYTES_V7;
+	if (s5p_mfc_is_packed_rgb(ctx->src_fmt->fourcc)) {
+		u32 min_stride = ALIGN(ctx->img_width * 4, 16);
+		u32 stride = max_t(u32, ALIGN(ctx->src_stride[0], 16), min_stride);
+
+		ctx->src_stride[0] = stride;
+		ctx->src_stride[1] = 0;
+		ctx->luma_size = stride * aligned_h;
+		ctx->chroma_size = 0;
+	} else if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		u32 stride = max_t(u32, ALIGN(ctx->src_stride[0], 16), ctx->buf_width);
+
+		ctx->src_stride[0] = stride;
+		ctx->src_stride[1] = stride;
+		ctx->luma_size = stride * aligned_h;
+		ctx->chroma_size = stride * (aligned_h / 2);
+	} else {
+		u32 stride0 = max_t(u32, ALIGN(ctx->src_stride[0], 16), ctx->buf_width);
+		u32 stride1 = max_t(u32, ALIGN(ctx->src_stride[1], 16), stride0);
+
+		ctx->src_stride[0] = stride0;
+		ctx->src_stride[1] = stride1;
+		ctx->luma_size = stride0 * aligned_h;
+		ctx->chroma_size = stride1 * (aligned_h / 2);
+		/* MFCv7 tiled pad bytes; linear NV12M/NV21M match minigbm exact size */
+		if (tiled && IS_MFCV7_PLUS(ctx->dev)) {
+			ctx->luma_size = ALIGN(ctx->luma_size, 256) +
+					 MFC_LUMA_PAD_BYTES_V7;
+			ctx->chroma_size = ALIGN(ctx->chroma_size, 256) +
+					   MFC_CHROMA_PAD_BYTES_V7;
+		}
 	}
 }
 
@@ -498,15 +540,18 @@ static int s5p_mfc_set_dec_stream_buffer_v6(struct s5p_mfc_ctx *ctx,
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
 	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
+	unsigned int cpb_size = max_t(unsigned int, ctx->dec_src_buf_size,
+				      start_num_byte + strm_size);
 
 	mfc_debug_enter();
-	mfc_debug(2, "inst_no: %d, buf_addr: 0x%08x,\n"
-		"buf_size: 0x%08x (%d)\n",
-		ctx->inst_no, buf_addr, strm_size, strm_size);
+	mfc_debug(2, "inst_no: %d, buf_addr: 0x%08x, offset: 0x%x,\n"
+		"buf_size: 0x%08x (%d), cpb_size: 0x%08x\n",
+		ctx->inst_no, buf_addr, start_num_byte, strm_size, strm_size,
+		cpb_size);
 	writel(strm_size, mfc_regs->d_stream_data_size);
 	writel(buf_addr, mfc_regs->d_cpb_buffer_addr);
 	/* The OUTPUT buffer may be smaller than the variant's maximum CPB */
-	writel(ctx->dec_src_buf_size, mfc_regs->d_cpb_buffer_size);
+	writel(cpb_size, mfc_regs->d_cpb_buffer_size);
 	writel(start_num_byte, mfc_regs->d_cpb_buffer_offset);
 
 	mfc_debug_leave();
@@ -532,16 +577,23 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 	mfc_debug(2, "Setting display delay to %d\n", ctx->display_delay);
 
 	writel(ctx->total_dpb_count, mfc_regs->d_num_dpb);
-	writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
-	writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);
+	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12 && IS_MFCV8_PLUS(dev)) {
+		writel(ctx->luma_size + S5P_FIMV_D_ALIGN_PLANE_SIZE_V8,
+		       mfc_regs->d_first_plane_dpb_size);
+		writel(ctx->chroma_size,
+		       mfc_regs->d_second_plane_dpb_size);
+	} else {
+		writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
+		writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);
+	}
 
 	writel(buf_addr1, mfc_regs->d_scratch_buffer_addr);
 	writel(ctx->scratch_buf_size, mfc_regs->d_scratch_buffer_size);
 
 	if (IS_MFCV8_PLUS(dev)) {
-		writel(ctx->img_width,
+		writel(ctx->buf_width,
 			mfc_regs->d_first_plane_dpb_stride_size);
-		writel(ctx->img_width,
+		writel(ctx->buf_width,
 			mfc_regs->d_second_plane_dpb_stride_size);
 	}
 
@@ -811,27 +863,37 @@ static int s5p_mfc_set_enc_params(struct s5p_mfc_ctx *ctx)
 	writel(reg, mfc_regs->e_enc_options);
 
 	/* memory structure cur. frame */
-	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12M) {
-		/* 0: Linear, 1: 2D tiled*/
-		reg = readl(mfc_regs->e_enc_options);
-		reg &= ~(0x1 << 7);
-		writel(reg, mfc_regs->e_enc_options);
-		/* 0: NV12(CbCr), 1: NV21(CrCb) */
-		writel(0x0, mfc_regs->pixel_format);
-	} else if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV21M) {
-		/* 0: Linear, 1: 2D tiled*/
-		reg = readl(mfc_regs->e_enc_options);
-		reg &= ~(0x1 << 7);
-		writel(reg, mfc_regs->e_enc_options);
-		/* 0: NV12(CbCr), 1: NV21(CrCb) */
-		writel(0x1, mfc_regs->pixel_format);
-	} else if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16) {
+	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16) {
 		/* 0: Linear, 1: 2D tiled*/
 		reg = readl(mfc_regs->e_enc_options);
 		reg |= (0x1 << 7);
 		writel(reg, mfc_regs->e_enc_options);
 		/* 0: NV12(CbCr), 1: NV21(CrCb) */
 		writel(0x0, mfc_regs->pixel_format);
+	} else {
+		/* 0: Linear, 1: 2D tiled*/
+		reg = readl(mfc_regs->e_enc_options);
+		reg &= ~(0x1 << 7);
+		writel(reg, mfc_regs->e_enc_options);
+		switch (ctx->src_fmt->fourcc) {
+		case V4L2_PIX_FMT_NV21M:
+			writel(0x1, mfc_regs->pixel_format);
+			break;
+		case V4L2_PIX_FMT_ARGB32:
+			writel(0x8, mfc_regs->pixel_format);
+			break;
+		case V4L2_PIX_FMT_RGBA32:
+		case V4L2_PIX_FMT_RGBX32:
+		case V4L2_PIX_FMT_ABGR32:
+		case V4L2_PIX_FMT_XBGR32:
+			writel(0xc, mfc_regs->pixel_format);
+			break;
+		case V4L2_PIX_FMT_NV12:
+		case V4L2_PIX_FMT_NV12M:
+		default:
+			writel(0x0, mfc_regs->pixel_format);
+			break;
+		}
 	}
 
 	/* memory structure recon. frame */
@@ -1137,6 +1199,12 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 	}
 	/* number of coding layer should be zero when hierarchical is disable */
 	writel(reg, mfc_regs->e_h264_num_t_layer);
+
+	/* prepend SPS/PPS to every IDR frame (MFCv6+ bit 29) */
+	reg = readl(mfc_regs->e_h264_options);
+	reg &= ~(0x1 << 29);
+	reg |= ((p_h264->prepend_sps_pps_to_idr & 0x1) << 29);
+	writel(reg, mfc_regs->e_h264_options);
 
 	/* frame packing SEI generation */
 	reg = readl(mfc_regs->e_h264_options);
@@ -1733,8 +1801,10 @@ static int s5p_mfc_init_encode_v6(struct s5p_mfc_ctx *ctx)
 
 	/* Set stride lengths for v7 & above */
 	if (IS_MFCV7_PLUS(dev)) {
-		writel(ctx->img_width, mfc_regs->e_source_first_plane_stride);
-		writel(ctx->img_width, mfc_regs->e_source_second_plane_stride);
+		writel(ctx->src_stride[0] ? ctx->src_stride[0] : ctx->buf_width,
+		       mfc_regs->e_source_first_plane_stride);
+		writel(ctx->src_stride[1],
+		       mfc_regs->e_source_second_plane_stride);
 	}
 
 	writel(ctx->inst_no, mfc_regs->instance_id);
@@ -1823,17 +1893,23 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
 	temp_vb->flags |= MFC_BUF_FLAG_USED;
 	/* D_STREAM_DATA_SIZE counts from D_CPB_BUFFER_OFFSET, not from 0 */
-	s5p_mfc_set_dec_stream_buffer_v6(ctx,
-		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
-			ctx->consumed_stream,
-			temp_vb->b->vb2_buf.planes[0].bytesused -
-			ctx->consumed_stream);
+	{
+		unsigned int data_off = temp_vb->b->vb2_buf.planes[0].data_offset;
+		unsigned int bytesused = temp_vb->b->vb2_buf.planes[0].bytesused;
+		unsigned int start_off = data_off + ctx->consumed_stream;
+		unsigned int strm_len = (bytesused > start_off) ?
+					(bytesused - start_off) : 0;
 
-	dev->curr_ctx = ctx->num;
-	if (temp_vb->b->vb2_buf.planes[0].bytesused == 0) {
-		last_frame = 1;
-		mfc_debug(2, "Setting ctx->state to FINISHING\n");
-		ctx->state = MFCINST_FINISHING;
+		s5p_mfc_set_dec_stream_buffer_v6(ctx,
+			vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
+			start_off, strm_len);
+
+		dev->curr_ctx = ctx->num;
+		if (strm_len == 0) {
+			last_frame = 1;
+			mfc_debug(2, "Setting ctx->state to FINISHING\n");
+			ctx->state = MFCINST_FINISHING;
+		}
 	}
 	s5p_mfc_decode_one_frame_v6(ctx, last_frame);
 
@@ -1872,8 +1948,8 @@ static inline int s5p_mfc_run_enc_frame(struct s5p_mfc_ctx *ctx)
 			s5p_mfc_set_enc_frame_buffer_v6(ctx, 0, 0);
 			ctx->state = MFCINST_FINISHING;
 		} else {
-			src_y_addr = vb2_dma_contig_plane_dma_addr(&src_mb->b->vb2_buf, 0);
-			src_c_addr = vb2_dma_contig_plane_dma_addr(&src_mb->b->vb2_buf, 1);
+			s5p_mfc_enc_get_plane_addrs(ctx, &src_mb->b->vb2_buf,
+						    &src_y_addr, &src_c_addr);
 
 			mfc_debug(2, "enc src y addr: 0x%08lx\n", src_y_addr);
 			mfc_debug(2, "enc src c addr: 0x%08lx\n", src_c_addr);
@@ -1886,8 +1962,10 @@ static inline int s5p_mfc_run_enc_frame(struct s5p_mfc_ctx *ctx)
 
 	dst_mb = list_entry(ctx->dst_queue.next, struct s5p_mfc_buf, list);
 	dst_mb->flags |= MFC_BUF_FLAG_USED;
-	dst_addr = vb2_dma_contig_plane_dma_addr(&dst_mb->b->vb2_buf, 0);
-	dst_size = vb2_plane_size(&dst_mb->b->vb2_buf, 0);
+	dst_addr = vb2_dma_contig_plane_dma_addr(&dst_mb->b->vb2_buf, 0) +
+		   dst_mb->b->vb2_buf.planes[0].data_offset;
+	dst_size = vb2_plane_size(&dst_mb->b->vb2_buf, 0) -
+		   dst_mb->b->vb2_buf.planes[0].data_offset;
 
 	s5p_mfc_set_enc_stream_buffer_v6(ctx, dst_addr, dst_size);
 
@@ -1901,14 +1979,18 @@ static inline void s5p_mfc_run_init_dec(struct s5p_mfc_ctx *ctx)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
 	struct s5p_mfc_buf *temp_vb;
+	unsigned int data_off, bytesused, strm_len;
 
 	/* Initializing decoding - parsing header */
 	mfc_debug(2, "Preparing to init decoding.\n");
 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
-	mfc_debug(2, "Header size: %d\n", temp_vb->b->vb2_buf.planes[0].bytesused);
+	data_off = temp_vb->b->vb2_buf.planes[0].data_offset;
+	bytesused = temp_vb->b->vb2_buf.planes[0].bytesused;
+	strm_len = (bytesused > data_off) ? (bytesused - data_off) : 0;
+	mfc_debug(2, "Header size: %u (offset: %u)\n", strm_len, data_off);
 	s5p_mfc_set_dec_stream_buffer_v6(ctx,
-		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0), 0,
-			temp_vb->b->vb2_buf.planes[0].bytesused);
+		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
+		data_off, strm_len);
 	dev->curr_ctx = ctx->num;
 	s5p_mfc_init_decode_v6(ctx);
 }
@@ -1921,8 +2003,10 @@ static inline void s5p_mfc_run_init_enc(struct s5p_mfc_ctx *ctx)
 	unsigned int dst_size;
 
 	dst_mb = list_entry(ctx->dst_queue.next, struct s5p_mfc_buf, list);
-	dst_addr = vb2_dma_contig_plane_dma_addr(&dst_mb->b->vb2_buf, 0);
-	dst_size = vb2_plane_size(&dst_mb->b->vb2_buf, 0);
+	dst_addr = vb2_dma_contig_plane_dma_addr(&dst_mb->b->vb2_buf, 0) +
+		   dst_mb->b->vb2_buf.planes[0].data_offset;
+	dst_size = vb2_plane_size(&dst_mb->b->vb2_buf, 0) -
+		   dst_mb->b->vb2_buf.planes[0].data_offset;
 	s5p_mfc_set_enc_stream_buffer_v6(ctx, dst_addr, dst_size);
 	dev->curr_ctx = ctx->num;
 	s5p_mfc_init_encode_v6(ctx);

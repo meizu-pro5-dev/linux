@@ -235,7 +235,8 @@ static void s5p_mfc_handle_frame_all_extracted(struct s5p_mfc_ctx *ctx)
 		mfc_debug(2, "Cleaning up buffer: %d\n",
 					  dst_buf->b->vb2_buf.index);
 		vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0, 0);
-		vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1, 0);
+		if (ctx->dst_fmt->num_planes > 1)
+			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1, 0);
 		list_del(&dst_buf->list);
 		dst_buf->flags |= MFC_BUF_FLAG_EOS;
 		ctx->dst_queue_cnt--;
@@ -272,7 +273,8 @@ static void s5p_mfc_handle_frame_copy_time(struct s5p_mfc_ctx *ctx)
 	 */
 	src_buf = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
 	list_for_each_entry(dst_buf, &ctx->dst_queue, list) {
-		u32 addr = (u32)vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0);
+		u32 addr = (u32)(vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0) +
+				 dst_buf->b->vb2_buf.planes[0].data_offset);
 
 		if (addr == dec_y_addr) {
 			dst_buf->b->timecode = src_buf->b->timecode;
@@ -337,7 +339,8 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 	 * check which vb2_buffer does it correspond to
 	 */
 	list_for_each_entry(dst_buf, &ctx->dst_queue, list) {
-		u32 addr = (u32)vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0);
+		u32 addr = (u32)(vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0) +
+				 dst_buf->b->vb2_buf.planes[0].data_offset);
 
 		/* Check if this is the buffer we're looking for */
 		if (addr == dspl_y_addr) {
@@ -352,10 +355,18 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 			else
 				dst_buf->b->field =
 							V4L2_FIELD_INTERLACED;
-			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
-						ctx->luma_size);
-			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1,
-						ctx->chroma_size);
+			if (ctx->dst_fmt->num_planes == 1) {
+				vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
+						ctx->luma_size + ctx->chroma_size +
+						dst_buf->b->vb2_buf.planes[0].data_offset);
+			} else {
+				vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
+						ctx->luma_size +
+						dst_buf->b->vb2_buf.planes[0].data_offset);
+				vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1,
+						ctx->chroma_size +
+						dst_buf->b->vb2_buf.planes[1].data_offset);
+			}
 			clear_bit(dst_buf->b->vb2_buf.index,
 							&ctx->dec_dst_flag);
 
@@ -438,7 +449,8 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 						get_consumed_stream, dev);
 		if (ctx->codec_mode != S5P_MFC_CODEC_H264_DEC &&
 			ctx->codec_mode != S5P_MFC_CODEC_VP8_DEC &&
-			ctx->consumed_stream + STUFF_BYTE <
+			ctx->consumed_stream +
+			src_buf->b->vb2_buf.planes[0].data_offset + STUFF_BYTE <
 			src_buf->b->vb2_buf.planes[0].bytesused) {
 			/* Run MFC again on the same buffer */
 			mfc_debug(2, "Running again the same buffer\n");
@@ -540,10 +552,18 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 		if (FW_HAS_E_MIN_SCRATCH_BUF(dev))
 			ctx->scratch_buf_size = s5p_mfc_hw_call(dev->mfc_ops,
 						get_min_scratch_buf_size, dev);
-		if (ctx->img_width == 0 || ctx->img_height == 0)
+		if (ctx->img_width == 0 || ctx->img_height == 0) {
 			ctx->state = MFCINST_ERROR;
-		else
+		} else {
+			static const struct v4l2_event ev_src_ch = {
+				.type = V4L2_EVENT_SOURCE_CHANGE,
+				.u.src_change.changes =
+					V4L2_EVENT_SRC_CH_RESOLUTION,
+			};
+
 			ctx->state = MFCINST_HEAD_PARSED;
+			v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+		}
 
 		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC ||
@@ -554,7 +574,8 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 			src_buf = list_entry(ctx->src_queue.next,
 					struct s5p_mfc_buf, list);
 			if (s5p_mfc_hw_call(dev->mfc_ops, get_consumed_stream,
-						dev) <
+						dev) +
+					src_buf->b->vb2_buf.planes[0].data_offset <
 					src_buf->b->vb2_buf.planes[0].bytesused)
 				ctx->head_processed = 0;
 			else
@@ -641,6 +662,7 @@ static void s5p_mfc_handle_stream_complete(struct s5p_mfc_ctx *ctx)
 									list);
 		list_del(&mb_entry->list);
 		ctx->dst_queue_cnt--;
+		mb_entry->b->flags |= V4L2_BUF_FLAG_LAST;
 		vb2_set_plane_payload(&mb_entry->b->vb2_buf, 0, 0);
 		vb2_buffer_done(&mb_entry->b->vb2_buf, VB2_BUF_STATE_DONE);
 	}
@@ -873,10 +895,16 @@ static int s5p_mfc_open(struct file *file)
 	q->drv_priv = &ctx->fh;
 	q->lock = &dev->mfc_mutex;
 	if (vdev == dev->vfd_dec) {
-		q->io_modes = VB2_MMAP;
+		q->io_modes = VB2_MMAP | VB2_DMABUF;
+		/*
+		 * Decoder DPB frames are both written by MFC and read back as
+		 * motion-compensation reference frames. With VB2_DMABUF, map
+		 * them DMA_BIDIRECTIONAL so Exynos SysMMU allows HW reads.
+		 */
+		q->bidirectional = 1;
 		q->ops = get_dec_queue_ops();
 	} else if (vdev == dev->vfd_enc) {
-		q->io_modes = VB2_MMAP | VB2_USERPTR;
+		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
 		q->ops = get_enc_queue_ops();
 	} else {
 		ret = -ENOENT;
@@ -900,10 +928,10 @@ static int s5p_mfc_open(struct file *file)
 	q->drv_priv = &ctx->fh;
 	q->lock = &dev->mfc_mutex;
 	if (vdev == dev->vfd_dec) {
-		q->io_modes = VB2_MMAP;
+		q->io_modes = VB2_MMAP | VB2_DMABUF;
 		q->ops = get_dec_queue_ops();
 	} else if (vdev == dev->vfd_enc) {
-		q->io_modes = VB2_MMAP | VB2_USERPTR;
+		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
 		q->ops = get_enc_queue_ops();
 	} else {
 		ret = -ENOENT;

@@ -29,6 +29,13 @@
 
 static struct s5p_mfc_fmt formats[] = {
 	{
+		.fourcc		= V4L2_PIX_FMT_NV12,
+		.codec_mode	= S5P_MFC_CODEC_NONE,
+		.type		= MFC_FMT_RAW,
+		.num_planes	= 1,
+		.versions	= MFC_V8PLUS_BITS,
+	},
+	{
 		.fourcc		= V4L2_PIX_FMT_NV12MT_16X16,
 		.codec_mode	= S5P_MFC_CODEC_NONE,
 		.type		= MFC_FMT_RAW,
@@ -257,8 +264,7 @@ static int s5p_mfc_ctx_ready(struct s5p_mfc_ctx *ctx)
 	    ctx->dst_queue_cnt >= ctx->pb_count)
 		return 1;
 	/* Context is to set buffers */
-	if (ctx->src_queue_cnt >= 1 &&
-	    ctx->state == MFCINST_HEAD_PARSED &&
+	if (ctx->state == MFCINST_HEAD_PARSED &&
 	    ctx->capture_state == QUEUE_BUFS_MMAPED)
 		return 1;
 	/* Resolution change */
@@ -338,14 +344,14 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	pix_mp = &f->fmt.pix_mp;
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    (ctx->state == MFCINST_GOT_INST || ctx->state ==
-						MFCINST_RES_CHANGE_END)) {
+						MFCINST_RES_CHANGE_END) &&
+	    ctx->src_queue_cnt > 0) {
 		/* If the MFC is parsing the header,
 		 * so wait until it is finished */
 		s5p_mfc_wait_for_done_ctx(ctx, S5P_MFC_R2H_CMD_SEQ_DONE_RET,
 									0);
 	}
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
-	    ctx->state >= MFCINST_HEAD_PARSED &&
 	    ctx->state < MFCINST_ABORT) {
 		/* This is run on CAPTURE (decode output) */
 		/* Width and height are set to the dimensions
@@ -355,14 +361,20 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		pix_mp->width = ctx->buf_width;
 		pix_mp->height = ctx->buf_height;
 		pix_mp->field = V4L2_FIELD_NONE;
-		pix_mp->num_planes = 2;
+		pix_mp->num_planes = ctx->dst_fmt->num_planes;
 		/* Set pixelformat to the format in which MFC
 		   outputs the decoded frame */
 		pix_mp->pixelformat = ctx->dst_fmt->fourcc;
-		pix_mp->plane_fmt[0].bytesperline = ctx->buf_width;
-		pix_mp->plane_fmt[0].sizeimage = ctx->luma_size;
-		pix_mp->plane_fmt[1].bytesperline = ctx->buf_width;
-		pix_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
+		if (ctx->dst_fmt->num_planes == 1) {
+			pix_mp->plane_fmt[0].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[0].sizeimage =
+				ctx->luma_size + ctx->chroma_size;
+		} else {
+			pix_mp->plane_fmt[0].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[0].sizeimage = ctx->luma_size;
+			pix_mp->plane_fmt[1].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
+		}
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		/* This is run on OUTPUT
 		   The buffer contains compressed image
@@ -434,14 +446,46 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	pix_mp = &f->fmt.pix_mp;
 	if (ret)
 		return ret;
-	if (vb2_is_streaming(&ctx->vq_src) || vb2_is_streaming(&ctx->vq_dst)) {
-		v4l2_err(&dev->v4l2_dev, "%s queue busy\n", __func__);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    vb2_is_streaming(&ctx->vq_src)) {
+		v4l2_err(&dev->v4l2_dev, "%s OUTPUT queue busy\n", __func__);
+		ret = -EBUSY;
+		goto out;
+	}
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    vb2_is_streaming(&ctx->vq_dst) &&
+	    ctx->state == MFCINST_RUNNING) {
+		v4l2_err(&dev->v4l2_dev, "%s CAPTURE queue busy\n", __func__);
 		ret = -EBUSY;
 		goto out;
 	}
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		/* dst_fmt is validated by call to vidioc_try_fmt */
 		ctx->dst_fmt = find_format(f, MFC_FMT_RAW);
+		if (ctx->state < MFCINST_HEAD_PARSED) {
+			u32 w = pix_mp->width ? clamp_t(u32, pix_mp->width, 32, 3840) : 128;
+			u32 h = pix_mp->height ? clamp_t(u32, pix_mp->height, 32, 2176) : 128;
+
+			ctx->img_width = w;
+			ctx->img_height = h;
+			s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
+		} else {
+			s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
+		}
+		pix_mp->width = ctx->buf_width;
+		pix_mp->height = ctx->buf_height;
+		pix_mp->field = V4L2_FIELD_NONE;
+		pix_mp->num_planes = ctx->dst_fmt->num_planes;
+		if (ctx->dst_fmt->num_planes == 1) {
+			pix_mp->plane_fmt[0].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[0].sizeimage =
+				ctx->luma_size + ctx->chroma_size;
+		} else {
+			pix_mp->plane_fmt[0].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[0].sizeimage = ctx->luma_size;
+			pix_mp->plane_fmt[1].bytesperline = ctx->buf_width;
+			pix_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
+		}
 		ret = 0;
 		goto out;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
@@ -455,6 +499,7 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		min_size = min_t(unsigned int, min_size, buf_size->cpb);
 		pix_mp->height = 0;
 		pix_mp->width = 0;
+		pix_mp->num_planes = ctx->src_fmt->num_planes;
 		if (pix_mp->plane_fmt[0].sizeimage < min_size)
 			pix_mp->plane_fmt[0].sizeimage = ctx->dec_src_buf_size =
 								min_size;
@@ -539,16 +584,27 @@ static int reqbufs_capture(struct s5p_mfc_dev *dev, struct s5p_mfc_ctx *ctx,
 			goto out;
 		s5p_mfc_hw_call(dev->mfc_ops, release_codec_buffers, ctx);
 		ctx->dst_bufs_cnt = 0;
+		ctx->dst_bufs_prepared = 0;
+		ctx->capture_state = QUEUE_FREE;
 	} else if (ctx->capture_state == QUEUE_FREE) {
 		WARN_ON(ctx->dst_bufs_cnt != 0);
 		mfc_debug(2, "Allocating %d buffers for CAPTURE queue\n",
 				reqbufs->count);
+		ctx->dst_bufs_prepared = 0;
 		ret = vb2_reqbufs(&ctx->vq_dst, reqbufs);
 		if (ret)
 			goto out;
 
 		ctx->capture_state = QUEUE_BUFS_REQUESTED;
 		ctx->total_dpb_count = reqbufs->count;
+
+		/*
+		 * Pre-header setup (e.g. v4l2_codec2's initial 1-buffer CAPTURE
+		 * queue for EOS handling): defer codec buffer allocation and
+		 * INIT_BUFFERS until SEQ_DONE and DRC re-allocation.
+		 */
+		if (ctx->state < MFCINST_HEAD_PARSED)
+			goto out;
 
 		ret = s5p_mfc_hw_call(dev->mfc_ops, alloc_codec_buffers, ctx);
 		if (ret) {
@@ -557,6 +613,15 @@ static int reqbufs_capture(struct s5p_mfc_dev *dev, struct s5p_mfc_ctx *ctx,
 			vb2_reqbufs(&ctx->vq_dst, reqbufs);
 			ret = -ENOMEM;
 			ctx->capture_state = QUEUE_FREE;
+			goto out;
+		}
+
+		if (reqbufs->memory == V4L2_MEMORY_DMABUF) {
+			/*
+			 * DMABUF addresses are attached per-buffer at QBUF time;
+			 * defer INIT_BUFFERS until all total_dpb_count buffers
+			 * have been prepared and queued.
+			 */
 			goto out;
 		}
 
@@ -586,8 +651,9 @@ static int vidioc_reqbufs(struct file *file, void *priv,
 	struct s5p_mfc_dev *dev = video_drvdata(file);
 	struct s5p_mfc_ctx *ctx = fh_to_ctx(priv);
 
-	if (reqbufs->memory != V4L2_MEMORY_MMAP) {
-		mfc_debug(2, "Only V4L2_MEMORY_MMAP is supported\n");
+	if (reqbufs->memory != V4L2_MEMORY_MMAP &&
+	    reqbufs->memory != V4L2_MEMORY_DMABUF) {
+		mfc_debug(2, "Only MMAP and DMABUF are supported\n");
 		return -EINVAL;
 	}
 
@@ -609,19 +675,22 @@ static int vidioc_querybuf(struct file *file, void *priv,
 	int ret;
 	int i;
 
-	if (buf->memory != V4L2_MEMORY_MMAP) {
-		mfc_err("Only mmapped buffers can be used\n");
+	if (buf->memory != V4L2_MEMORY_MMAP &&
+	    buf->memory != V4L2_MEMORY_DMABUF) {
+		mfc_err("Only MMAP and DMABUF buffers can be used\n");
 		return -EINVAL;
 	}
 	mfc_debug(2, "State: %d, buf->type: %d\n", ctx->state, buf->type);
-	if (ctx->state == MFCINST_GOT_INST &&
+	if (ctx->output_state != QUEUE_FREE &&
 			buf->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		ret = vb2_querybuf(&ctx->vq_src, buf);
-	} else if (ctx->state == MFCINST_RUNNING &&
+	} else if (ctx->capture_state != QUEUE_FREE &&
 			buf->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vb2_querybuf(&ctx->vq_dst, buf);
-		for (i = 0; i < buf->length; i++)
-			buf->m.planes[i].m.mem_offset += DST_QUEUE_OFF_BASE;
+		if (!ret && buf->memory == V4L2_MEMORY_MMAP) {
+			for (i = 0; i < buf->length; i++)
+				buf->m.planes[i].m.mem_offset += DST_QUEUE_OFF_BASE;
+		}
 	} else {
 		mfc_err("vidioc_querybuf called in an inappropriate state\n");
 		ret = -EINVAL;
@@ -757,7 +826,12 @@ static int s5p_mfc_dec_g_v_ctrl(struct v4l2_ctrl *ctrl)
 		    ctx->state < MFCINST_ABORT) {
 			ctrl->val = ctx->pb_count;
 			break;
+		} else if (ctx->src_queue_cnt == 0 &&
+			   ctx->state < MFCINST_ABORT) {
+			ctrl->val = ctx->pb_count ? ctx->pb_count : 1;
+			break;
 		} else if (ctx->state != MFCINST_INIT &&
+				ctx->state != MFCINST_GOT_INST &&
 				ctx->state != MFCINST_RES_CHANGE_END) {
 			v4l2_err(&dev->v4l2_dev, "Decoding not initialised\n");
 			return -EINVAL;
@@ -795,14 +869,13 @@ static int vidioc_g_selection(struct file *file, void *priv,
 	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return -EINVAL;
 
-	if (ctx->state != MFCINST_HEAD_PARSED &&
-	    ctx->state != MFCINST_RUNNING &&
-	    ctx->state != MFCINST_FINISHING &&
-	    ctx->state != MFCINST_FINISHED) {
+	if (ctx->state >= MFCINST_ABORT) {
 		mfc_err("Can not get compose information\n");
 		return -EINVAL;
 	}
-	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_H264) {
+	if (ctx->state >= MFCINST_HEAD_PARSED &&
+	    (ctx->src_fmt->fourcc == V4L2_PIX_FMT_H264 ||
+	     ctx->src_fmt->fourcc == V4L2_PIX_FMT_HEVC)) {
 		left = s5p_mfc_hw_call(dev->mfc_ops, get_crop_info_h, ctx);
 		right = left >> S5P_FIMV_SHARED_CROP_RIGHT_SHIFT;
 		left = left & S5P_FIMV_SHARED_CROP_LEFT_MASK;
@@ -811,8 +884,8 @@ static int vidioc_g_selection(struct file *file, void *priv,
 		top = top & S5P_FIMV_SHARED_CROP_TOP_MASK;
 		width = ctx->img_width - left - right;
 		height = ctx->img_height - top - bottom;
-		mfc_debug(2, "Composing info [h264]: l=%d t=%d w=%d h=%d (r=%d b=%d fw=%d fh=%d\n",
-			  left, top, s->r.width, s->r.height, right, bottom,
+		mfc_debug(2, "Composing info [h264/hevc]: l=%d t=%d w=%d h=%d (r=%d b=%d fw=%d fh=%d)\n",
+			  left, top, width, height, right, bottom,
 			  ctx->buf_width, ctx->buf_height);
 	} else {
 		left = 0;
@@ -839,6 +912,47 @@ static int vidioc_g_selection(struct file *file, void *priv,
 	return 0;
 }
 
+static int vidioc_try_decoder_cmd(struct file *file, void *priv,
+				  struct v4l2_decoder_cmd *cmd)
+{
+	switch (cmd->cmd) {
+	case V4L2_DEC_CMD_STOP:
+	case V4L2_DEC_CMD_START:
+		if (cmd->flags != 0)
+			return -EINVAL;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int vidioc_enum_framesizes(struct file *file, void *priv,
+				  struct v4l2_frmsizeenum *fsize)
+{
+	struct s5p_mfc_dev *dev = video_drvdata(file);
+	unsigned int i;
+
+	if (fsize->index != 0)
+		return -EINVAL;
+
+	for (i = 0; i < NUM_FORMATS; i++) {
+		if (formats[i].fourcc == fsize->pixel_format &&
+		    (dev->variant->version_bit & formats[i].versions))
+			break;
+	}
+	if (i == NUM_FORMATS)
+		return -EINVAL;
+
+	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fsize->stepwise.min_width = 32;
+	fsize->stepwise.max_width = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
+	fsize->stepwise.step_width = 16;
+	fsize->stepwise.min_height = 32;
+	fsize->stepwise.max_height = IS_MFCV8_PLUS(dev) ? 2176 : 1088;
+	fsize->stepwise.step_height = 16;
+	return 0;
+}
+
 static int vidioc_decoder_cmd(struct file *file, void *priv,
 			      struct v4l2_decoder_cmd *cmd)
 {
@@ -855,16 +969,19 @@ static int vidioc_decoder_cmd(struct file *file, void *priv,
 		if (!vb2_is_streaming(&ctx->vq_src))
 			return -EINVAL;
 
+		if (ctx->state == MFCINST_FINISHED)
+			return 0;
+
 		spin_lock_irqsave(&dev->irqlock, flags);
 		if (list_empty(&ctx->src_queue)) {
-			mfc_err("EOS: empty src queue, entering finishing state");
+			mfc_debug(2, "EOS: empty src queue, entering finishing state\n");
 			ctx->state = MFCINST_FINISHING;
 			if (s5p_mfc_ctx_ready(ctx))
 				set_work_bit_irqsave(ctx);
 			spin_unlock_irqrestore(&dev->irqlock, flags);
 			s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
 		} else {
-			mfc_err("EOS: marking last buffer of stream");
+			mfc_debug(2, "EOS: marking last buffer of stream\n");
 			buf = list_entry(ctx->src_queue.prev,
 						struct s5p_mfc_buf, list);
 			if (buf->flags & MFC_BUF_FLAG_USED)
@@ -873,6 +990,20 @@ static int vidioc_decoder_cmd(struct file *file, void *priv,
 				buf->flags |= MFC_BUF_FLAG_EOS;
 			spin_unlock_irqrestore(&dev->irqlock, flags);
 		}
+		break;
+	case V4L2_DEC_CMD_START:
+		if (cmd->flags != 0)
+			return -EINVAL;
+
+		spin_lock_irqsave(&dev->irqlock, flags);
+		if (ctx->state == MFCINST_FINISHED ||
+		    ctx->state == MFCINST_FINISHING) {
+			ctx->state = MFCINST_RUNNING;
+			if (s5p_mfc_ctx_ready(ctx))
+				set_work_bit_irqsave(ctx);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
 		break;
 	default:
 		return -EINVAL;
@@ -913,7 +1044,9 @@ static const struct v4l2_ioctl_ops s5p_mfc_dec_ioctl_ops = {
 	.vidioc_streamon = vidioc_streamon,
 	.vidioc_streamoff = vidioc_streamoff,
 	.vidioc_g_selection = vidioc_g_selection,
+	.vidioc_try_decoder_cmd = vidioc_try_decoder_cmd,
 	.vidioc_decoder_cmd = vidioc_decoder_cmd,
+	.vidioc_enum_framesizes = vidioc_enum_framesizes,
 	.vidioc_subscribe_event = vidioc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
@@ -936,19 +1069,37 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			*buf_count = 1;
 		if (*buf_count > MFC_MAX_BUFFERS)
 			*buf_count = MFC_MAX_BUFFERS;
-	/* Video capture for decoding (destination)
-	 * this can be set after the header was parsed */
-	} else if (ctx->state == MFCINST_HEAD_PARSED &&
-		   vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		/* Output plane count is 2 - one for Y and one for CbCr */
-		*plane_count = 2;
-		/* Setup buffer count */
-		if (*buf_count < ctx->pb_count)
-			*buf_count = ctx->pb_count;
-		if (*buf_count > ctx->pb_count + MFC_MAX_EXTRA_DPB)
-			*buf_count = ctx->pb_count + MFC_MAX_EXTRA_DPB;
+		psize[0] = ctx->dec_src_buf_size;
+		alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
+	/* Video capture for decoding (destination):
+	 * allow both pre-header provisional setup and post-SEQ_DONE setup */
+	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+		   ctx->state < MFCINST_ABORT) {
+		*plane_count = ctx->dst_fmt->num_planes;
+		if (ctx->state >= MFCINST_HEAD_PARSED) {
+			if (*buf_count < ctx->pb_count)
+				*buf_count = ctx->pb_count;
+			if (*buf_count > ctx->pb_count + MFC_MAX_EXTRA_DPB)
+				*buf_count = ctx->pb_count + MFC_MAX_EXTRA_DPB;
+		} else {
+			if (*buf_count < 1)
+				*buf_count = 1;
+		}
 		if (*buf_count > MFC_MAX_BUFFERS)
 			*buf_count = MFC_MAX_BUFFERS;
+
+		if (ctx->dst_fmt->num_planes == 1) {
+			psize[0] = ctx->luma_size + ctx->chroma_size;
+			alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
+		} else {
+			psize[0] = ctx->luma_size;
+			psize[1] = ctx->chroma_size;
+			if (IS_MFCV6_PLUS(dev))
+				alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
+			else
+				alloc_devs[0] = ctx->dev->mem_dev[BANK_R_CTX];
+			alloc_devs[1] = ctx->dev->mem_dev[BANK_L_CTX];
+		}
 	} else {
 		mfc_err("State seems invalid. State = %d, vq->type = %d\n",
 							ctx->state, vq->type);
@@ -956,28 +1107,10 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 	}
 	mfc_debug(2, "Buffer count=%d, plane count=%d\n",
 						*buf_count, *plane_count);
-	if (ctx->state == MFCINST_HEAD_PARSED &&
-	    vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		psize[0] = ctx->luma_size;
-		psize[1] = ctx->chroma_size;
-
-		if (IS_MFCV6_PLUS(dev))
-			alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
-		else
-			alloc_devs[0] = ctx->dev->mem_dev[BANK_R_CTX];
-		alloc_devs[1] = ctx->dev->mem_dev[BANK_L_CTX];
-	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
-		   ctx->state == MFCINST_INIT) {
-		psize[0] = ctx->dec_src_buf_size;
-		alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
-	} else {
-		mfc_err("This video node is dedicated to decoding. Decoding not initialized\n");
-		return -EINVAL;
-	}
 	return 0;
 }
 
-static int s5p_mfc_buf_init(struct vb2_buffer *vb)
+static int s5p_mfc_dec_fill_buf(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct vb2_queue *vq = vb->vb2_queue;
@@ -985,47 +1118,89 @@ static int s5p_mfc_buf_init(struct vb2_buffer *vb)
 	unsigned int i;
 
 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		if (ctx->capture_state == QUEUE_BUFS_MMAPED)
-			return 0;
 		for (i = 0; i < ctx->dst_fmt->num_planes; i++) {
-			if (IS_ERR_OR_NULL(ERR_PTR(
-					vb2_dma_contig_plane_dma_addr(vb, i)))) {
+			if (!vb2_dma_contig_plane_dma_addr(vb, i)) {
 				mfc_err("Plane mem not allocated\n");
 				return -EINVAL;
 			}
 		}
-		if (vb2_plane_size(vb, 0) < ctx->luma_size ||
-			vb2_plane_size(vb, 1) < ctx->chroma_size) {
-			mfc_err("Plane buffer (CAPTURE) is too small\n");
-			return -EINVAL;
-		}
 		i = vb->index;
-		ctx->dst_bufs[i].b = vbuf;
-		ctx->dst_bufs[i].cookie.raw.luma =
-					vb2_dma_contig_plane_dma_addr(vb, 0);
-		ctx->dst_bufs[i].cookie.raw.chroma =
-					vb2_dma_contig_plane_dma_addr(vb, 1);
-		ctx->dst_bufs_cnt++;
+		if (ctx->dst_fmt->num_planes == 1) {
+			unsigned long required = ctx->luma_size + ctx->chroma_size +
+						 vb->planes[0].data_offset;
+			dma_addr_t luma;
+
+			if (vb2_plane_size(vb, 0) < required) {
+				mfc_err("Plane buffer (CAPTURE NV12) is too small (%lu < %lu)\n",
+					vb2_plane_size(vb, 0), required);
+				return -EINVAL;
+			}
+			luma = vb2_dma_contig_plane_dma_addr(vb, 0) +
+			       vb->planes[0].data_offset;
+			ctx->dst_bufs[i].b = vbuf;
+			ctx->dst_bufs[i].cookie.raw.luma = luma;
+			ctx->dst_bufs[i].cookie.raw.chroma = luma + ctx->luma_size;
+		} else {
+			if (vb2_plane_size(vb, 0) < ctx->luma_size + vb->planes[0].data_offset ||
+			    vb2_plane_size(vb, 1) < ctx->chroma_size + vb->planes[1].data_offset) {
+				mfc_err("Plane buffer (CAPTURE) is too small\n");
+				return -EINVAL;
+			}
+			ctx->dst_bufs[i].b = vbuf;
+			ctx->dst_bufs[i].cookie.raw.luma =
+				vb2_dma_contig_plane_dma_addr(vb, 0) +
+				vb->planes[0].data_offset;
+			ctx->dst_bufs[i].cookie.raw.chroma =
+				vb2_dma_contig_plane_dma_addr(vb, 1) +
+				vb->planes[1].data_offset;
+		}
+		if (!test_and_set_bit(i, &ctx->dst_bufs_prepared))
+			ctx->dst_bufs_cnt++;
 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		if (IS_ERR_OR_NULL(ERR_PTR(
-					vb2_dma_contig_plane_dma_addr(vb, 0)))) {
+		if (!vb2_dma_contig_plane_dma_addr(vb, 0)) {
 			mfc_err("Plane memory not allocated\n");
 			return -EINVAL;
 		}
-		if (vb2_plane_size(vb, 0) < ctx->dec_src_buf_size) {
+		if (vq->memory == V4L2_MEMORY_MMAP &&
+		    vb2_plane_size(vb, 0) < ctx->dec_src_buf_size) {
 			mfc_err("Plane buffer (OUTPUT) is too small\n");
 			return -EINVAL;
 		}
-
+		if (vb->planes[0].bytesused > vb2_plane_size(vb, 0)) {
+			mfc_err("OUTPUT bytesused (%u) > plane size (%lu)\n",
+				vb->planes[0].bytesused, vb2_plane_size(vb, 0));
+			return -EINVAL;
+		}
 		i = vb->index;
 		ctx->src_bufs[i].b = vbuf;
 		ctx->src_bufs[i].cookie.stream =
 					vb2_dma_contig_plane_dma_addr(vb, 0);
-		ctx->src_bufs_cnt++;
+		if (vq->memory == V4L2_MEMORY_MMAP)
+			ctx->src_bufs_cnt++;
 	} else {
-		mfc_err("s5p_mfc_buf_init: unknown queue type\n");
+		mfc_err("s5p_mfc_dec_fill_buf: unknown queue type\n");
 		return -EINVAL;
 	}
+	return 0;
+}
+
+static int s5p_mfc_buf_init(struct vb2_buffer *vb)
+{
+	struct vb2_queue *vq = vb->vb2_queue;
+	struct s5p_mfc_ctx *ctx = fh_to_ctx(vq->drv_priv);
+
+	if (vq->memory == V4L2_MEMORY_DMABUF)
+		return 0;
+	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    ctx->capture_state == QUEUE_BUFS_MMAPED)
+		return 0;
+	return s5p_mfc_dec_fill_buf(vb);
+}
+
+static int s5p_mfc_buf_prepare(struct vb2_buffer *vb)
+{
+	if (vb->vb2_queue->memory == V4L2_MEMORY_DMABUF)
+		return s5p_mfc_dec_fill_buf(vb);
 	return 0;
 }
 
@@ -1113,6 +1288,13 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 		set_bit(vb->index, &ctx->dec_dst_flag);
 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
 		ctx->dst_queue_cnt++;
+		if (ctx->state == MFCINST_HEAD_PARSED &&
+		    ctx->capture_state == QUEUE_BUFS_REQUESTED &&
+		    ctx->dst_bufs_cnt == ctx->total_dpb_count) {
+			ctx->capture_state = QUEUE_BUFS_MMAPED;
+			mfc_debug(2, "Deferred DMABUF INIT_BUFFERS ready (%d DPBs)\n",
+				  ctx->dst_bufs_cnt);
+		}
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else {
 		mfc_err("Unsupported buffer type (%d)\n", vq->type);
@@ -1127,6 +1309,7 @@ static struct vb2_ops s5p_mfc_dec_qops = {
 	.wait_prepare		= vb2_ops_wait_prepare,
 	.wait_finish		= vb2_ops_wait_finish,
 	.buf_init		= s5p_mfc_buf_init,
+	.buf_prepare		= s5p_mfc_buf_prepare,
 	.start_streaming	= s5p_mfc_start_streaming,
 	.stop_streaming		= s5p_mfc_stop_streaming,
 	.buf_queue		= s5p_mfc_buf_queue,
@@ -1209,12 +1392,19 @@ void s5p_mfc_dec_init(struct s5p_mfc_ctx *ctx)
 	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
 	ctx->src_fmt = find_format(&f, MFC_FMT_DEC);
 	if (IS_MFCV8_PLUS(ctx->dev))
-		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12M;
+		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
 	else if (IS_MFCV6_PLUS(ctx->dev))
 		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12MT_16X16;
 	else
 		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12MT;
 	ctx->dst_fmt = find_format(&f, MFC_FMT_RAW);
+	ctx->img_width = 128;
+	ctx->img_height = 128;
+	ctx->buf_width = 128;
+	ctx->buf_height = 128;
+	ctx->luma_size = 128 * 128;
+	ctx->chroma_size = 128 * 64;
+	ctx->pb_count = 1;
 	mfc_debug(2, "Default src_fmt is %p, dest_fmt is %p\n",
 			ctx->src_fmt, ctx->dst_fmt);
 }
