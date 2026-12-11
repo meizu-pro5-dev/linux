@@ -12,6 +12,7 @@
  * Finger-detect state remains pending TEE-mediated access (Phase 7).
  */
 
+#include <linux/amba/bus.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -22,14 +23,23 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/platform_device.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spi/spi.h>
+
+/*
+ * FPC1150B runs its SPI bus at 4.8 MHz inside TrustZone (0702.tlbin).
+ * Exynos 7420 SPI4 has a fixed /2 source divider, so set SCLK_SPI4 to 9.6 MHz.
+ * Driving higher clocks (e.g. 16 MHz) causes FPC_ERROR_RESET_HARDWARE.
+ */
+#define FPC_SPI_SRC_CLK_HZ	(4800000UL * 2)
 
 struct fpc1155_data {
 	struct device *dev;
+	struct device *pdma_dev;
 	struct input_dev *input;
 	struct gpio_desc *irq_gpio;
 	struct gpio_desc *reset_gpio;
@@ -43,6 +53,7 @@ struct fpc1155_data {
 	bool wakeup_enabled;
 	bool irq_wake_enabled;
 	bool mback_input_enable;
+	bool mback_nav_enable;
 
 	/* Bus QoS */
 	struct device *bus_dev;
@@ -130,7 +141,12 @@ static ssize_t clk_enable_store(struct device *dev, struct device_attribute *att
 {
 	struct fpc1155_data *fpc = dev_get_drvdata(dev);
 	bool enable;
+	int ret = 0;
 
+	/*
+	 * Flyme 8 lib_fpc_tac_shared.so writes 2-byte "11" to enable and "01"
+	 * to disable; inspect buf[0] to support both 2-byte and 1-byte forms.
+	 */
 	if (!count)
 		return -EINVAL;
 	if (buf[0] == '1')
@@ -142,21 +158,53 @@ static ssize_t clk_enable_store(struct device *dev, struct device_attribute *att
 
 	mutex_lock(&fpc->lock);
 	if (enable && !fpc->clocks_enabled) {
-		if (fpc->pclk)
-			clk_prepare_enable(fpc->pclk);
-		if (fpc->sclk)
-			clk_prepare_enable(fpc->sclk);
+		if (fpc->pdma_dev) {
+			ret = pm_runtime_get_sync(fpc->pdma_dev);
+			if (ret < 0) {
+				pm_runtime_put_noidle(fpc->pdma_dev);
+				dev_err(dev, "pdma1 pm_runtime_get_sync failed: %d\n", ret);
+				goto out;
+			}
+			ret = 0;
+		}
+		if (fpc->sclk) {
+			ret = clk_set_rate(fpc->sclk, FPC_SPI_SRC_CLK_HZ);
+			if (ret)
+				dev_warn(dev, "clk_set_rate(sclk, %lu) failed: %d\n",
+					 FPC_SPI_SRC_CLK_HZ, ret);
+		}
+		if (fpc->pclk) {
+			ret = clk_prepare_enable(fpc->pclk);
+			if (ret) {
+				if (fpc->pdma_dev)
+					pm_runtime_put_sync(fpc->pdma_dev);
+				goto out;
+			}
+		}
+		if (fpc->sclk) {
+			ret = clk_prepare_enable(fpc->sclk);
+			if (ret) {
+				if (fpc->pclk)
+					clk_disable_unprepare(fpc->pclk);
+				if (fpc->pdma_dev)
+					pm_runtime_put_sync(fpc->pdma_dev);
+				goto out;
+			}
+		}
 		fpc->clocks_enabled = true;
 	} else if (!enable && fpc->clocks_enabled) {
 		if (fpc->sclk)
 			clk_disable_unprepare(fpc->sclk);
 		if (fpc->pclk)
 			clk_disable_unprepare(fpc->pclk);
+		if (fpc->pdma_dev)
+			pm_runtime_put_sync(fpc->pdma_dev);
 		fpc->clocks_enabled = false;
 	}
-	mutex_unlock(&fpc->lock);
 
-	return count;
+out:
+	mutex_unlock(&fpc->lock);
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(clk_enable);
 
@@ -221,6 +269,28 @@ static ssize_t mback_input_enable_store(struct device *dev, struct device_attrib
 }
 static DEVICE_ATTR_RW(mback_input_enable);
 
+static ssize_t mback_nav_enable_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct fpc1155_data *fpc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", fpc->mback_nav_enable ? 1 : 0);
+}
+
+static ssize_t mback_nav_enable_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct fpc1155_data *fpc = dev_get_drvdata(dev);
+	bool enable;
+	int ret = kstrtobool(buf, &enable);
+
+	if (ret)
+		return ret;
+
+	fpc->mback_nav_enable = enable;
+	return count;
+}
+static DEVICE_ATTR_RW(mback_nav_enable);
+
 static struct attribute *fpc1155_attrs[] = {
 	&dev_attr_irq.attr,
 	&dev_attr_hw_reset.attr,
@@ -228,6 +298,7 @@ static struct attribute *fpc1155_attrs[] = {
 	&dev_attr_clk_enable.attr,
 	&dev_attr_lock_freq.attr,
 	&dev_attr_mback_input_enable.attr,
+	&dev_attr_mback_nav_enable.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(fpc1155);
@@ -251,9 +322,20 @@ static irqreturn_t fpc1155_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int fpc1155_probe(struct platform_device *pdev)
+static void fpc1155_put_pdma_dev(void *data)
 {
-	struct device *dev = &pdev->dev;
+	put_device(data);
+}
+
+static void fpc1155_disable_vdd(void *data)
+{
+	regulator_disable(data);
+}
+
+static int fpc1155_probe(struct spi_device *spi)
+{
+	struct device *dev = &spi->dev;
+	struct device_node *pdma_np;
 	struct fpc1155_data *fpc;
 	int ret;
 
@@ -263,9 +345,32 @@ static int fpc1155_probe(struct platform_device *pdev)
 
 	fpc->dev = dev;
 	mutex_init(&fpc->lock);
-	fpc->mback_input_enable = true;
+	/*
+	 * Keep raw kernel IRQ-to-KEY_BACK disabled by default once TEE Fingerprint
+	 * HAL owns /dev/uinput mBack navigation so enrollment/auth touches do not
+	 * spam KEY_BACK. Userspace IKeyDisabler controls mback_nav_enable instead.
+	 */
+	fpc->mback_input_enable = false;
+	fpc->mback_nav_enable = true;
 
-	platform_set_drvdata(pdev, fpc);
+	spi_set_drvdata(spi, fpc);
+
+	/* Resolve AMBA PDMA1 (10eb0000.dma-controller) for Secure SPI4 DMA PM */
+	pdma_np = of_parse_phandle(dev->of_node, "pdma", 0);
+	if (pdma_np) {
+		fpc->pdma_dev = bus_find_device_by_of_node(&amba_bustype, pdma_np);
+		of_node_put(pdma_np);
+	}
+	if (!fpc->pdma_dev)
+		fpc->pdma_dev = bus_find_device_by_name(&amba_bustype, NULL,
+							"10eb0000.dma-controller");
+	if (fpc->pdma_dev) {
+		ret = devm_add_action_or_reset(dev, fpc1155_put_pdma_dev, fpc->pdma_dev);
+		if (ret)
+			return ret;
+	} else {
+		dev_warn(dev, "pdma1 AMBA device not found; secure SPI4 DMA PM inactive\n");
+	}
 
 	/* Clocks (pclk, sclk) */
 	fpc->pclk = devm_clk_get_optional(dev, "pclk");
@@ -280,8 +385,14 @@ static int fpc1155_probe(struct platform_device *pdev)
 	fpc->vdd = devm_regulator_get_optional(dev, "vdd");
 	if (!IS_ERR(fpc->vdd)) {
 		ret = regulator_enable(fpc->vdd);
-		if (ret)
+		if (ret) {
 			dev_warn(dev, "failed to enable vdd regulator: %d\n", ret);
+			fpc->vdd = NULL;
+		} else {
+			ret = devm_add_action_or_reset(dev, fpc1155_disable_vdd, fpc->vdd);
+			if (ret)
+				return ret;
+		}
 	} else {
 		fpc->vdd = NULL;
 	}
@@ -331,7 +442,8 @@ static int fpc1155_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request irq\n");
 
-	dev_info(dev, "FPC1155 mBack capacitive touch and TEE IRQ bridge probed\n");
+	dev_info(dev, "FPC1155 TEE SPI4 IRQ bridge probed (pdma1=%s)\n",
+		 fpc->pdma_dev ? dev_name(fpc->pdma_dev) : "none");
 	return 0;
 }
 
@@ -365,9 +477,9 @@ static int fpc1155_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(fpc1155_pm_ops, fpc1155_suspend,
 				fpc1155_resume);
 
-static int fpc1155_remove(struct platform_device *pdev)
+static void fpc1155_remove(struct spi_device *spi)
 {
-	struct fpc1155_data *fpc = platform_get_drvdata(pdev);
+	struct fpc1155_data *fpc = spi_get_drvdata(spi);
 
 	if (fpc->bus_qos_active) {
 		exynos_bus_qos_remove_request(&fpc->bus_qos_req);
@@ -384,25 +496,30 @@ static int fpc1155_remove(struct platform_device *pdev)
 			clk_disable_unprepare(fpc->sclk);
 		if (fpc->pclk)
 			clk_disable_unprepare(fpc->pclk);
+		if (fpc->pdma_dev)
+			pm_runtime_put_sync(fpc->pdma_dev);
 		fpc->clocks_enabled = false;
 	}
-
-	if (fpc->vdd)
-		regulator_disable(fpc->vdd);
-
-	return 0;
 }
 
+static const struct spi_device_id fpc1155_spi_ids[] = {
+	{ "fpc_irq", 0 },
+	{ "m86-fpc1155", 0 },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(spi, fpc1155_spi_ids);
+
 static const struct of_device_id fpc1155_of_match[] = {
-	{ .compatible = "meizu,m86-fpc1155" },
 	{ .compatible = "fpc,fpc_irq" },
+	{ .compatible = "meizu,m86-fpc1155" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, fpc1155_of_match);
 
-static struct platform_driver fpc1155_driver = {
+static struct spi_driver fpc1155_driver = {
 	.probe = fpc1155_probe,
 	.remove = fpc1155_remove,
+	.id_table = fpc1155_spi_ids,
 	.driver = {
 		.name = "fpc_irq",
 		.of_match_table = fpc1155_of_match,
@@ -410,7 +527,7 @@ static struct platform_driver fpc1155_driver = {
 		.pm = pm_sleep_ptr(&fpc1155_pm_ops),
 	},
 };
-module_platform_driver(fpc1155_driver);
+module_spi_driver(fpc1155_driver);
 
 MODULE_AUTHOR("Antigravity Meizu Mainline Team");
 MODULE_DESCRIPTION("Meizu PRO 5 FPC1155 mBack touch and TEE IRQ bridge driver");

@@ -107,6 +107,19 @@
 		};
 
 		/*
+		 * Dedicated non-reusable 8 MiB < 4 GiB DMA pool for m86-fp-secbuf
+		 * (/dev/ion + /dev/s5p-smem) used by TrustZone 0702.tlbin Secure SPI4
+		 * DMA. Kept completely separate from global CMA so GPU/display pressure
+		 * can never starve fingerprint allocations. Must use a static reg entry
+		 * to satisfy m86-initrd.c's reserved-memory overlap contract.
+		 */
+		fp_secbuf_mem: fp-secbuf@f8800000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0xf8800000 0x0 0x00800000>;
+			no-map;
+		};
+
+		/*
 		 * MFC buffers must sit above the firmware block (RISC base,
 		 * 0x20000000); keep the IOVA allocator out of the range below.
 		 */
@@ -174,16 +187,9 @@
 		};
 	};
 
-	fpc_irq: fpc1155-mback {
-		compatible = "meizu,m86-fpc1155", "fpc,fpc_irq";
-		irq-gpios = <&gpa2 2 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&gpv7 4 GPIO_ACTIVE_HIGH>;
-		vdd-supply = <&ldo14_reg>;
-		clocks = <&clock_peric1 PCLK_SPI4>, <&clock_peric1 SCLK_SPI4>;
-		clock-names = "pclk", "sclk";
-		pinctrl-names = "default";
-		pinctrl-0 = <&fpc_irq_pin &fpc_rst_pin>;
-		wakeup-source;
+	fp_secbuf: fp-secbuf {
+		compatible = "meizu,m86-fp-secbuf";
+		memory-region = <&fp_secbuf_mem>;
 	};
 
 	dvdd29_tf: regulator-tf-2v9 {
@@ -1738,19 +1744,6 @@
 		samsung,pin-function = <1>;
 		samsung,pin-pud = <0>;
 	};
-
-	/* SPI4 CLK/MISO/MOSI only: nCS (gpv7-1) is a GPIO, see &spi_4. */
-	m86_spi4_bus: m86-spi4-bus-pins {
-		samsung,pins = "gpv7-0", "gpv7-2", "gpv7-3";
-		samsung,pin-function = <2>;
-		samsung,pin-pud = <3>;
-	};
-
-	m86_spi4_cs: m86-spi4-cs-pins {
-		samsung,pins = "gpv7-1";
-		samsung,pin-function = <1>;
-		samsung,pin-pud = <3>;
-	};
 };
 
 &pinctrl_ff {
@@ -1977,20 +1970,29 @@
 };
 
 /*
- * Fingerprint sensor bus (vendor DT: secure-mode). Normal-world access
- * verified with diagnostics/kmods/m86-spi4-probe and m86-fpc-hwid: the
- * sensor reports HWID 0x150b (FPC1150 rev B).
+ * Fingerprint sensor bus (TrustZone Secure SPI4 via 0702.tlbin + PDMA1).
+ * Inherits exynos7.dtsi pinctrl-0 = <&spi4_bus> which muxes gpv7-0..3
+ * (including gpv7-1 SPI4_CSn) to FUNC 2 with pull-up for Secure World ownership.
+ * Child node binds fpc1155_mback.c as spi_driver (modalias="spi:fpc_irq") solely
+ * for IRQ, reset, SPI4 clocks (9.6 MHz -> 4.8 MHz), PDMA1 runtime PM, and QoS;
+ * normal-world Linux never submits SPI4 transfers.
  */
 &spi_4 {
 	status = "okay";
-	/* Vendor 3.10 drives nCS manually; CS_AUTO read back MISO as 0. */
-	pinctrl-0 = <&m86_spi4_bus &m86_spi4_cs>;
-	cs-gpios = <&gpv7 1 GPIO_ACTIVE_LOW>;
 
-	fpc_spi: fingerprint@0 {
-		compatible = "fpc,fpc1150";
+	fpc_irq: securefpc_spidev@0 {
+		compatible = "fpc,fpc_irq", "meizu,m86-fpc1155";
 		reg = <0>;
-		spi-max-frequency = <4800000>;
+		spi-max-frequency = <16000000>;
+		irq-gpios = <&gpa2 2 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpv7 4 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&ldo14_reg>;
+		clocks = <&clock_peric1 PCLK_SPI4>, <&clock_peric1 SCLK_SPI4>;
+		clock-names = "pclk", "sclk";
+		pdma = <&pdma1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fpc_irq_pin &fpc_rst_pin>;
+		wakeup-source;
 	};
 };
 

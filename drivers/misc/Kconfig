@@ -603,6 +603,14 @@ config M86_TSU6721
 	help
 	  Say Y here to enable TI TSU6721 MUIC USB routing for Meizu PRO 5.
 
+config M86_FP_SECBUF
+	tristate "Meizu PRO 5 TEE fingerprint secure buffer shim (/dev/ion & /dev/s5p-smem)"
+	depends on OF && OF_RESERVED_MEM && HAS_DMA
+	help
+	  Provides minimal /dev/ion (ALLOC/SHARE/FREE) and /dev/s5p-smem
+	  (SECMEM_IOC_GET_FD_PHYS_ADDR) ioctls backed by a dedicated non-reusable
+	  32-bit reserved-memory DMA pool for Flyme 8 FPC1150B TrustZone DMA.
+
 source "drivers/misc/mipi-lli/Kconfig"
 source "drivers/misc/modem_v1/Kconfig"
 endmenu
