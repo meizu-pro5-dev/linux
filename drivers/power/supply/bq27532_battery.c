@@ -33,9 +33,27 @@ static enum power_supply_property m86_props[] = {
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
 
+/*
+ * TI BQ27532 intermittently NACKs (-ENXIO) when waking from low-power SLEEP or
+ * during internal impedance/measurement updates. Retry transient bus errors
+ * briefly (stock 3.10 bq27532_battery.c retries up to 5 times), while never
+ * retrying -ESHUTDOWN or during system suspend.
+ */
 static int m86_read(struct m86_gauge *g, u8 reg)
 {
-	return i2c_smbus_read_word_data(g->client, reg);
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = i2c_smbus_read_word_data(g->client, reg);
+		if (ret >= 0)
+			return ret;
+		if ((ret != -ENXIO && ret != -EAGAIN && ret != -ETIMEDOUT) ||
+		    READ_ONCE(g->suspended))
+			return ret;
+		if (attempt < 2)
+			usleep_range(10000, 15000);
+	}
+	return ret;
 }
 
 static int m86_get(struct power_supply *psy, enum power_supply_property prop,
@@ -217,7 +235,7 @@ static int m86_probe(struct i2c_client *client)
 {
 	struct power_supply_config cfg = {};
 	struct m86_gauge *g;
-	int ret;
+	int attempt, ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_WORD_DATA))
 		return -EOPNOTSUPP;
@@ -227,10 +245,16 @@ static int m86_probe(struct i2c_client *client)
 	g->client = client;
 	g->manufacturer = "Unknown";
 	i2c_set_clientdata(client, g);
-	ret = i2c_smbus_write_word_data(client, 0x00, 0x0008);
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = i2c_smbus_write_word_data(client, 0x00, 0x0008);
+		if (!ret || (ret != -ENXIO && ret != -EAGAIN && ret != -ETIMEDOUT))
+			break;
+		if (attempt < 2)
+			usleep_range(10000, 15000);
+	}
 	if (!ret) {
 		msleep(10);
-		ret = i2c_smbus_read_word_data(client, 0x00);
+		ret = m86_read(g, 0x00);
 		switch (ret) {
 		case 0x3481:
 		case 0x3602:

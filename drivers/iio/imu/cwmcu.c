@@ -78,6 +78,14 @@
 #define CWMCU_DEFAULT_SAMP_FREQ		5
 #define CWMCU_IDLE_DISABLE_MS		5000
 #define CWMCU_CACHE_FRESH_MS		500
+#define CWMCU_INIT_PROBE_WINDOW_MS	1000
+/*
+ * Post-reset STM32 FW 3.0 scans its internal sensor bus for alternate BOM
+ * chips (0xd2, 0x30, 0x32, 3 retries each), raising IRQ_ERROR with
+ * CWMCU_REG_ERROR bytes { 0xf1, i2c_addr_8bit, 0x00, 0x03 } for unpopulated
+ * second-source addresses during the ~500 ms startup window.
+ */
+#define CWMCU_ERR_BOM_I2C_NACK		0xf1
 #define CWMCU_STREAM_SENSORS_MASK	(BIT(CWMCU_ID_ACCEL) | \
 					 BIT(CWMCU_ID_MAG) | \
 					 BIT(CWMCU_ID_GYRO))
@@ -144,6 +152,7 @@ struct m86_cwmcu_data {
 	u32 reset_count;
 	u32 sample_seq[CWMCU_MAX_SENSORS];
 	unsigned long last_sample_jiffies[CWMCU_MAX_SENSORS];
+	unsigned long init_probe_until;
 	u32 mcu_error;
 	bool suspended;
 	bool stopping;
@@ -358,8 +367,15 @@ static int m86_cwmcu_status(struct m86_cwmcu_data *data)
 		if (ret)
 			return ret;
 		data->mcu_error = get_unaligned_le32(buf);
-		dev_warn_ratelimited(&data->client->dev, "MCU error: %#x\n",
-				     data->mcu_error);
+		if (buf[0] == CWMCU_ERR_BOM_I2C_NACK &&
+		    time_before(jiffies, data->init_probe_until))
+			dev_dbg(&data->client->dev,
+				"MCU boot sensor probe NACK: %#x\n",
+				data->mcu_error);
+		else
+			dev_warn_ratelimited(&data->client->dev,
+					     "MCU error: %#x\n",
+					     data->mcu_error);
 	}
 	return 0;
 }
@@ -531,6 +547,7 @@ static int m86_cwmcu_hw_reset(struct m86_cwmcu_data *data)
 		return ret;
 	/* Firmware version is readable before physical sensor init completes. */
 	msleep(300);
+	data->init_probe_until = jiffies + msecs_to_jiffies(CWMCU_INIT_PROBE_WINDOW_MS);
 
 	return 0;
 }

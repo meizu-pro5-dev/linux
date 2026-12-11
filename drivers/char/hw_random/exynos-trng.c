@@ -69,9 +69,10 @@
 #define HWRNG_RET_OK               0x0
 #define HWRNG_RET_RETRY_ERROR      0x2
 #define HWRNG_RET_INVALID_FLAG_ERROR 0x3
+#define HWRNG_RET_TEST_ERROR       0x4
 #define HWRNG_RET_START_UP_TEST_DONE 0x5
 
-#define HWRNG_MAX_TRIES            100
+#define HWRNG_MAX_TRIES            1000
 
 struct exynos_trng_dev {
 	struct device    *dev;
@@ -148,6 +149,7 @@ static int exynos_trng_self_test(struct exynos_trng_dev *trng)
 	struct arm_smccc_res res;
 	int blocks = 0;
 	int tries = 0;
+	bool rerun = false;
 
 	while (blocks < 129) {
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_GET_DATA, 1, 0, 0, 0, 0, 0,
@@ -164,6 +166,16 @@ static int exynos_trng_self_test(struct exynos_trng_dev *trng)
 				return -ETIMEDOUT;
 			usleep_range(50, 100);
 			break;
+		case HWRNG_RET_TEST_ERROR:
+			if (!rerun) {
+				/* One false positive in ~10^9: retry once per vendor driver. */
+				rerun = true;
+				blocks = 0;
+				tries = 0;
+				break;
+			}
+			dev_err(trng->dev, "SMC TRNG start-up health test failed\n");
+			return -EIO;
 		default:
 			dev_err(trng->dev, "SMC TRNG start-up test failed (ret=%ld)\n",
 				(long)res.a0);
@@ -217,6 +229,10 @@ static int exynos_trng_do_read_smc(struct hwrng *rng, void *data, size_t max,
 			usleep_range(50, 100);
 			cond_resched();
 			break;
+		case HWRNG_RET_TEST_ERROR:
+			/* Transient continuous health-test failure: drop block and retry. */
+			ret = -EAGAIN;
+			goto out_exit;
 		default:
 			ret = -EIO;
 			goto out_exit;
