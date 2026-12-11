@@ -43,9 +43,15 @@
 		clock-output-names = "m86_rtc_32k";
 	};
 
+	/*
+	 * No stdout-path / earlycon / console=ttySAC0: UART2 (serial_2 @
+	 * 0x14c30000) has no external wiring on PRO 5 and is disabled below;
+	 * of_console_check() would otherwise make ttySAC0 the preferred console
+	 * (Android "Serial console enabled"). Kernel logs persist via
+	 * ramoops@f9480000 (console-ramoops-0).
+	 */
 	chosen {
-		stdout-path = "serial0:115200n8";
-		bootargs = "earlycon=exynos4210,0x14c30000 console=ttySAC0,115200n8 rdinit=/init maxcpus=8 loglevel=4 nokaslr panic=5 oops=panic drm.dumb_render_allow=1";
+		bootargs = "rdinit=/init maxcpus=8 loglevel=4 nokaslr panic=5 oops=panic drm.dumb_render_allow=1";
 	};
 
 	/* Populated in-place at early boot from S-Boot's firmware FDT (/bootinfo). */
@@ -1792,10 +1798,18 @@
 	status = "okay";
 };
 
+/*
+ * UART2 has no external wiring on PRO 5. Keep it disabled: with no
+ * preferred console, register_console() would otherwise default-enable
+ * the first tty-backed console (ttySAC0) once the port probes, because
+ * m86log0 / ramoops consoles have no tty binding. The serial0 alias stays
+ * so ttySAC numbering (BT ttySAC4 via serial4) is unchanged; an explicit
+ * earlycon=exynos4210,0x14c30000 still works for bench debugging.
+ */
 &serial_2 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart2_data>;
-	status = "okay";
+	status = "disabled";
 };
 
 &serial_4 {

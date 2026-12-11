@@ -6,14 +6,16 @@
  * Bootargs merge order (written into builtin /chosen/bootargs before
  * early_init_dt_scan):
  *   1. Builtin exynos7420-m86.dts /chosen/bootargs base tokens (preserving
- *      critical PRO 5 early bootargs such as earlycon, console=ttySAC0,
- *      rdinit=/init, maxcpus=8, panic=5, oops=panic, drm.*), omitting any
+ *      critical PRO 5 early bootargs such as rdinit=/init, maxcpus=8,
+ *      panic=5, oops=panic, drm.*; no serial console since UART2 is unwired
+ *      and disabled in DT, pstore ramoops keeps logs), omitting any
  *      token duplicated or overridden by firmware, and omitting Ubuntu-only
  *      args (systemd.*, root=, splash, quiet) when firmware passes androidboot.*.
  *   2. Firmware (S-Boot + boot.img/recovery.img BOARD_KERNEL_CMDLINE) tokens
  *      in original order, with stock-3.10-incompatible tokens stripped
- *      (no_console_suspend, console=ttyFIQ*) and internal duplicate/override
- *      keys collapsed so the last value wins.
+ *      (no_console_suspend, console=ttyFIQ*), serial console tokens from
+ *      older boot/recovery headers stripped (earlycon*, console=ttySAC*),
+ *      and internal duplicate/override keys collapsed so the last value wins.
  */
 #define pr_fmt(fmt) "PRO5-INITRD-r3: " fmt
 
@@ -279,6 +281,16 @@ static bool __init m86_drop_fw_token(const struct m86_cmdline_tok *t)
 	if (m86_tok_eq(t, "no_console_suspend"))
 		return true;
 	if (m86_tok_starts_with(t, "console=ttyFIQ"))
+		return true;
+	/*
+	 * UART2 is unwired and disabled in DT (ttySAC4 is the BT UART). An
+	 * earlycon from an older boot/recovery header would stay registered
+	 * (no tty-backed console replaces it) and keep writing UART2 MMIO after
+	 * clk_disable_unused gates its clocks; console=ttySAC* would steal BT.
+	 */
+	if (m86_tok_eq(t, "earlycon") || m86_tok_starts_with(t, "earlycon="))
+		return true;
+	if (m86_tok_starts_with(t, "console=ttySAC"))
 		return true;
 	return false;
 }
