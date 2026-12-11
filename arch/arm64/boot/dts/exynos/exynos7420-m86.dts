@@ -199,6 +199,16 @@
 		compatible = "samsung,exynos7420-trng", "samsung,exynos850-trng";
 	};
 
+	/*
+	 * Trustonic t-base 302A secure OS, loaded by S-Boot on CPU0 (MPIDR 0x100).
+	 * Its notification interrupt (SSIQ) is GIC SPI 214 rising edge, matching
+	 * stock PRO 5 EXYNOS_7420_STD/platform.h.
+	 */
+	mobicore {
+		compatible = "trustonic,mobicore";
+		interrupts = <GIC_SPI 214 IRQ_TYPE_EDGE_RISING>;
+	};
+
 	m86_dsim_phy: dsim-phy {
 		compatible = "samsung,exynos7420-mipi-video-phy";
 		samsung,pmu-syscon = <&pmu_system_controller>;

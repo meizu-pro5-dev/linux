@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config TRUSTONIC_MOBICORE
+	tristate "Trustonic t-base (MobiCore) normal-world driver"
+	depends on ARM64 && OF
+	help
+	  Driver for the Trustonic t-base 302A secure OS on Exynos 7420.
+	  Provides /dev/mobicore and /dev/mobicore-user for mcDriverDaemon,
+	  which TEE Gatekeeper, Keymaster/KeyMint, and fingerprint trustlets
+	  depend on.
