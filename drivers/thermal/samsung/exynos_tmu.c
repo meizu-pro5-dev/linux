@@ -856,9 +856,41 @@ static int exynos_get_temp_locked(struct exynos_tmu_data *data, int *temp)
 	return ret;
 }
 
+/* Idle die temperature reported for a gated G3D bank before any sample exists. */
+#define EXYNOS7_TMU_GPU_OFF_IDLE_MCELSIUS	25000
+
+/*
+ * TMU bank 2 (G3D) has no sensor output while pd-g3d is power-gated, but
+ * thermal_zone sysfs and the Thermal HAL poll gpu-thermal regardless. A gated
+ * GPU dissipates nothing and cannot run hotter than the surrounding die, so
+ * report the hottest cached sample of the powered banks (live-read once if
+ * none is cached yet), then the last G3D sample, then an idle floor. Called
+ * without data->lock (m86_tmu_read_max_temp() takes exynos7_tmu_access).
+ */
+static int exynos7_tmu_gpu_off_temp(struct exynos_tmu_data *data, int *temp)
+{
+	unsigned long flags;
+	bool valid;
+	int t;
+
+	if (!m86_tmu_get_cached_temp(&t) || !m86_tmu_read_max_temp(&t)) {
+		*temp = t;
+		return 0;
+	}
+
+	spin_lock_irqsave(&exynos7_tmu_cache_lock, flags);
+	valid = data->temp_valid;
+	t = data->last_temp;
+	spin_unlock_irqrestore(&exynos7_tmu_cache_lock, flags);
+
+	*temp = valid ? t : EXYNOS7_TMU_GPU_OFF_IDLE_MCELSIUS;
+	return 0;
+}
+
 static int exynos_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct exynos_tmu_data *data = thermal_zone_device_priv(tz);
+	bool gpu_off;
 	int ret;
 
 	if (!data || !data->tmu_read)
@@ -872,7 +904,13 @@ static int exynos_get_temp(struct thermal_zone_device *tz, int *temp)
 
 	mutex_lock(&data->lock);
 	ret = exynos_get_temp_locked(data, temp);
+	gpu_off = data->soc == SOC_ARCH_EXYNOS7 && data->id == 2 &&
+		  data->gpu_off;
 	mutex_unlock(&data->lock);
+
+	/* Live hardware temperature whenever G3D is powered. */
+	if (ret == -EAGAIN && gpu_off)
+		ret = exynos7_tmu_gpu_off_temp(data, temp);
 
 	return ret;
 }
