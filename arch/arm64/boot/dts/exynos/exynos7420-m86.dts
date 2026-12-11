@@ -15,6 +15,7 @@
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/mfd/arizona.h>
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/usb/pd.h>
 
@@ -997,9 +998,15 @@
 		interrupt-parent = <&gpa3>;
 		interrupts = <6 IRQ_TYPE_LEVEL_HIGH>;
 
-		wlf,reset = <&gpd0 1 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&gpd0 1 GPIO_ACTIVE_HIGH>;
-		wlf,ldoena = <&gpj0 2 GPIO_ACTIVE_HIGH>;
+		wlf,ldoena-gpios = <&gpj0 2 GPIO_ACTIVE_HIGH>;
+		wlf,gpio-defaults = <
+			ARIZONA_GP_DEFAULT
+			ARIZONA_GP_DEFAULT
+			ARIZONA_GP_DEFAULT
+			ARIZONA_GP_DEFAULT
+			ARIZONA_GP_DEFAULT
+		>;
 
 		wlf,micd-ranges = <
 			105 226 /* KEY_MEDIA */
@@ -1199,7 +1206,6 @@
 				regulator-min-microvolt = <2900000>;
 				regulator-max-microvolt = <2900000>;
 				regulator-boot-on;
-				regulator-always-on;
 			};
 			m86_es705_1v1: LDO22 {
 				regulator-name = "vdd11_nr";
@@ -1211,7 +1217,6 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
-				regulator-always-on;
 			};
 			ldo25_reg: LDO25 {
 				regulator-name = "vdd28_ps";
