@@ -18,6 +18,7 @@
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -531,13 +532,32 @@ static void mipi_csis_enable_interrupts(struct mipi_csis_device *csis, bool on)
 		mipi_csis_write(csis, MIPI_CSIS_DBG_INTR_MSK, on ? 0xffffffff : 0);
 }
 
-static void mipi_csis_sw_reset(struct mipi_csis_device *csis)
+static int mipi_csis_sw_reset(struct mipi_csis_device *csis)
 {
 	u32 val = mipi_csis_read(csis, MIPI_CSIS_CMN_CTRL);
+	int ret;
 
 	mipi_csis_write(csis, MIPI_CSIS_CMN_CTRL,
 			val | MIPI_CSIS_CMN_CTRL_RESET);
-	usleep_range(10, 20);
+
+	if (csis->info->version != MIPI_CSIS_V3_4) {
+		usleep_range(10, 20);
+		return 0;
+	}
+
+	/*
+	 * The v3.4 core clears the reset bit when the reset is done and
+	 * drops any register written before that, so wait for it as the
+	 * vendor driver does (100 us).
+	 */
+	ret = read_poll_timeout_atomic(mipi_csis_read, val,
+				       !(val & MIPI_CSIS_CMN_CTRL_RESET),
+				       10, 100, false, csis,
+				       MIPI_CSIS_CMN_CTRL);
+	if (ret)
+		dev_err(csis->dev, "sw reset timed out (0x%08x)\n", val);
+
+	return ret;
 }
 
 static void mipi_csis_system_enable(struct mipi_csis_device *csis, int on)
@@ -747,14 +767,21 @@ static int mipi_csis_clk_get(struct mipi_csis_device *csis)
 	return ret;
 }
 
-static void mipi_csis_start_stream(struct mipi_csis_device *csis,
-				   const struct v4l2_mbus_framefmt *format,
-				   const struct csis_pix_format *csis_fmt)
+static int mipi_csis_start_stream(struct mipi_csis_device *csis,
+				  const struct v4l2_mbus_framefmt *format,
+				  const struct csis_pix_format *csis_fmt)
 {
-	mipi_csis_sw_reset(csis);
+	int ret;
+
+	ret = mipi_csis_sw_reset(csis);
+	if (ret)
+		return ret;
+
 	mipi_csis_set_params(csis, format, csis_fmt);
 	mipi_csis_system_enable(csis, true);
 	mipi_csis_enable_interrupts(csis, true);
+
+	return 0;
 }
 
 static void mipi_csis_stop_stream(struct mipi_csis_device *csis)
@@ -1004,7 +1031,9 @@ static int mipi_csis_s_stream(struct v4l2_subdev *sd, int enable)
 	if (ret < 0)
 		goto err_unlock;
 
-	mipi_csis_start_stream(csis, format, csis_fmt);
+	ret = mipi_csis_start_stream(csis, format, csis_fmt);
+	if (ret < 0)
+		goto err_stop;
 
 	ret = v4l2_subdev_call(csis->src_sd, video, s_stream, 1);
 	if (ret < 0)
