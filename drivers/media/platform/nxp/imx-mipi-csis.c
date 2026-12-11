@@ -1541,13 +1541,6 @@ static int mipi_csis_probe(struct platform_device *pdev)
 			goto err_unregister_all;
 	}
 
-	/*
-	 * Runtime PM owns the clocks from here on, so the CAM power domain can
-	 * be turned off while the receiver is idle.
-	 */
-	if (csis->info->version == MIPI_CSIS_V3_4 && pm_runtime_enabled(dev))
-		mipi_csis_clk_disable(csis);
-
 	dev_info(dev, "lanes: %d, freq: %u\n",
 		 csis->bus.num_data_lanes, csis->clk_frequency);
 
