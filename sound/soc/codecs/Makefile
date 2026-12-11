@@ -774,4 +774,7 @@ obj-$(CONFIG_SND_SOC_LPASS_TX_MACRO)	+= snd-soc-lpass-tx-macro.o
 
 # Mux
 obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
-obj-y					+= es9018k2m.o
+# Meizu PRO 5 ESS9018K2M Hi-Fi DAC: only consumer is the m86-wm8998 machine
+# driver (es9018k2m_jack_notify), so build it alongside it (=m for K18).
+snd-soc-es9018k2m-objs := es9018k2m.o
+obj-$(CONFIG_SND_SOC_SAMSUNG_M86_WM8998)	+= snd-soc-es9018k2m.o
