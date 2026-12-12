@@ -464,7 +464,7 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		ctx->dst_fmt = find_format(f, MFC_FMT_RAW);
 		if (ctx->state < MFCINST_HEAD_PARSED) {
 			u32 w = pix_mp->width ? clamp_t(u32, pix_mp->width, 32, 3840) : 128;
-			u32 h = pix_mp->height ? clamp_t(u32, pix_mp->height, 32, 2176) : 128;
+			u32 h = pix_mp->height ? clamp_t(u32, pix_mp->height, 32, 3840) : 128;
 
 			ctx->img_width = w;
 			ctx->img_height = h;
@@ -948,7 +948,7 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 	fsize->stepwise.max_width = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
 	fsize->stepwise.step_width = 16;
 	fsize->stepwise.min_height = 32;
-	fsize->stepwise.max_height = IS_MFCV8_PLUS(dev) ? 2176 : 1088;
+	fsize->stepwise.max_height = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
 	fsize->stepwise.step_height = 16;
 	return 0;
 }
@@ -1199,9 +1199,19 @@ static int s5p_mfc_buf_init(struct vb2_buffer *vb)
 
 static int s5p_mfc_buf_prepare(struct vb2_buffer *vb)
 {
-	if (vb->vb2_queue->memory == V4L2_MEMORY_DMABUF)
-		return s5p_mfc_dec_fill_buf(vb);
-	return 0;
+	int ret = 0;
+
+	if (vb->vb2_queue->memory == V4L2_MEMORY_DMABUF) {
+		ret = s5p_mfc_dec_fill_buf(vb);
+		if (!ret)
+			s5p_mfc_dmabuf_sync_for_device(vb);
+	}
+	return ret;
+}
+
+static void s5p_mfc_buf_finish(struct vb2_buffer *vb)
+{
+	s5p_mfc_dmabuf_sync_for_cpu(vb);
 }
 
 static int s5p_mfc_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -1310,6 +1320,7 @@ static struct vb2_ops s5p_mfc_dec_qops = {
 	.wait_finish		= vb2_ops_wait_finish,
 	.buf_init		= s5p_mfc_buf_init,
 	.buf_prepare		= s5p_mfc_buf_prepare,
+	.buf_finish		= s5p_mfc_buf_finish,
 	.start_streaming	= s5p_mfc_start_streaming,
 	.stop_streaming		= s5p_mfc_stop_streaming,
 	.buf_queue		= s5p_mfc_buf_queue,

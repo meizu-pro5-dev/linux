@@ -12,6 +12,7 @@
 #ifndef S5P_MFC_COMMON_H_
 #define S5P_MFC_COMMON_H_
 
+#include <linux/dma-buf.h>
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
 #include <linux/videodev2.h>
@@ -782,6 +783,7 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define IS_MFCV6_PLUS(dev)	(dev->variant->version >= 0x60 ? 1 : 0)
 #define IS_MFCV7_PLUS(dev)	(dev->variant->version >= 0x70 ? 1 : 0)
 #define IS_MFCV8_PLUS(dev)	(dev->variant->version >= 0x80 ? 1 : 0)
+#define IS_MFCV9(dev)		(dev->variant->version == 0x90 ? 1 : 0)
 #define IS_MFCV9_PLUS(dev)	(dev->variant->version >= 0x90 ? 1 : 0)
 #define IS_MFCV10(dev)		(dev->variant->version >= 0xA0 ? 1 : 0)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV9_PLUS(dev))
@@ -829,6 +831,51 @@ static inline void s5p_mfc_enc_get_plane_addrs(struct s5p_mfc_ctx *ctx,
 
 	*y_addr = y;
 	*c_addr = c;
+}
+
+/*
+ * Exynos 7420 MFCv9 is non-coherent, while Android Codec2 allocates cached
+ * /dev/dma_heap/system DMA-BUFs and vb2 skips prepare/finish cache syncs and
+ * keeps DMABUFs mapped across QBUF/DQBUF cycles. Sync cached DMABUFs on every
+ * handoff between CPU and MFC (matching Samsung's 3.10 s5p_mfc_mem_prepare/
+ * finish); uncached heaps and DRM PRIME buffers are fast no-ops.
+ */
+static inline void s5p_mfc_dmabuf_sync_for_device(struct vb2_buffer *vb)
+{
+	struct vb2_queue *vq = vb->vb2_queue;
+	unsigned int i;
+
+	if (vq->memory != VB2_MEMORY_DMABUF)
+		return;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		struct dma_buf *dbuf = vb->planes[i].dbuf;
+
+		if (!dbuf)
+			continue;
+		if (i > 0 && dbuf == vb->planes[i - 1].dbuf)
+			continue;
+		dma_buf_end_cpu_access(dbuf, vq->dma_dir);
+	}
+}
+
+static inline void s5p_mfc_dmabuf_sync_for_cpu(struct vb2_buffer *vb)
+{
+	struct vb2_queue *vq = vb->vb2_queue;
+	unsigned int i;
+
+	if (vq->memory != VB2_MEMORY_DMABUF || vq->dma_dir == DMA_TO_DEVICE)
+		return;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		struct dma_buf *dbuf = vb->planes[i].dbuf;
+
+		if (!dbuf)
+			continue;
+		if (i > 0 && dbuf == vb->planes[i - 1].dbuf)
+			continue;
+		dma_buf_begin_cpu_access(dbuf, vq->dma_dir);
+	}
 }
 
 #endif /* S5P_MFC_COMMON_H_ */

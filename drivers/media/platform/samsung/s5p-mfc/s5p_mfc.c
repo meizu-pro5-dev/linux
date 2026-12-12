@@ -181,9 +181,13 @@ static void s5p_mfc_watchdog_worker(struct work_struct *work)
 	mutex_locked = mutex_trylock(&dev->mfc_mutex);
 	if (!mutex_locked)
 		mfc_err("Error: some instance may be closing/opening\n");
+	atomic_set(&dev->watchdog_cnt, 0);
+	if (dev->num_inst == 0)
+		goto unlock;
 	spin_lock_irqsave(&dev->irqlock, flags);
 
-	s5p_mfc_clock_off();
+	if (test_and_clear_bit(0, &dev->hw_lock))
+		s5p_mfc_clock_off();
 
 	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
 		ctx = dev->ctx[i];
@@ -195,7 +199,6 @@ static void s5p_mfc_watchdog_worker(struct work_struct *work)
 		clear_work_bit(ctx);
 		wake_up_ctx(ctx, S5P_MFC_R2H_CMD_ERR_RET, 0);
 	}
-	clear_bit(0, &dev->hw_lock);
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 
 	/* De-init MFC */
@@ -627,11 +630,15 @@ static void s5p_mfc_handle_init_buffers(struct s5p_mfc_ctx *ctx,
 			ctx->dpb_flush_flag = 0;
 		}
 		/*
-		 * An encoder may already hold every buffer userspace will queue
-		 * before it sees output; nothing else would reschedule it.
+		 * An encoder (or a decoder whose DMABUF INIT_BUFFERS was
+		 * deferred until userspace queued all DPBs) may already hold
+		 * every buffer userspace will queue before seeing output;
+		 * nothing else would reschedule it.
 		 */
-		if (ctx->type == MFCINST_ENCODER && ctx->src_queue_cnt &&
-		    ctx->dst_queue_cnt)
+		if ((ctx->type == MFCINST_ENCODER && ctx->src_queue_cnt &&
+		     ctx->dst_queue_cnt) ||
+		    (ctx->type == MFCINST_DECODER && ctx->src_queue_cnt &&
+		     ctx->dst_queue_cnt >= ctx->pb_count))
 			set_work_bit_irqsave(ctx);
 		WARN_ON(test_and_clear_bit(0, &dev->hw_lock) == 0);
 
@@ -718,6 +725,9 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 			if (ctx->state == MFCINST_FINISHING &&
 						list_empty(&ctx->ref_queue)) {
 				s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
+				ctx->int_type = reason;
+				ctx->int_err = err;
+				ctx->int_cond = 1;
 				s5p_mfc_handle_stream_complete(ctx);
 				break;
 			}
@@ -765,6 +775,7 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 		s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
 		ctx->int_type = reason;
 		ctx->int_err = err;
+		ctx->int_cond = 1;
 		s5p_mfc_handle_stream_complete(ctx);
 		break;
 
@@ -1772,4 +1783,5 @@ module_platform_driver(s5p_mfc_driver);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Kamil Debski <k.debski@samsung.com>");
 MODULE_DESCRIPTION("Samsung S5P Multi Format Codec V4L2 driver");
+MODULE_IMPORT_NS(DMA_BUF);
 

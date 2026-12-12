@@ -1503,8 +1503,12 @@ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			return -EINVAL;
 		}
 
-		v4l_bound_align_image(&pix_fmt_mp->width, 32, 1920, 1,
-			&pix_fmt_mp->height, 32, 1920, 1, 0);
+		{
+			u32 max_dim = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
+
+			v4l_bound_align_image(&pix_fmt_mp->width, 32, max_dim, 1,
+				&pix_fmt_mp->height, 32, max_dim, 1, 0);
+		}
 		pix_fmt_mp->num_planes = fmt->num_planes;
 		pix_fmt_mp->field = V4L2_FIELD_NONE;
 	} else {
@@ -1621,8 +1625,9 @@ static int vidioc_reqbufs(struct file *file, void *priv,
 		if (reqbufs->count == 0) {
 			mfc_debug(2, "Freeing buffers\n");
 			ret = vb2_reqbufs(&ctx->vq_src, reqbufs);
-			s5p_mfc_hw_call(dev->mfc_ops, release_codec_buffers,
-					ctx);
+			if (ctx->capture_state == QUEUE_FREE)
+				s5p_mfc_hw_call(dev->mfc_ops,
+						release_codec_buffers, ctx);
 			ctx->output_state = QUEUE_FREE;
 			return ret;
 		}
@@ -2413,10 +2418,10 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise.min_width = 32;
-	fsize->stepwise.max_width = 1920;
+	fsize->stepwise.max_width = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
 	fsize->stepwise.step_width = 16;
 	fsize->stepwise.min_height = 32;
-	fsize->stepwise.max_height = 1920;
+	fsize->stepwise.max_height = IS_MFCV8_PLUS(dev) ? 3840 : 1920;
 	fsize->stepwise.step_height = 16;
 	return 0;
 }
@@ -2753,7 +2758,13 @@ static int s5p_mfc_buf_prepare(struct vb2_buffer *vb)
 		mfc_err("invalid queue type: %d\n", vq->type);
 		return -EINVAL;
 	}
+	s5p_mfc_dmabuf_sync_for_device(vb);
 	return 0;
+}
+
+static void s5p_mfc_buf_finish(struct vb2_buffer *vb)
+{
+	s5p_mfc_dmabuf_sync_for_cpu(vb);
 }
 
 static int s5p_mfc_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -2794,10 +2805,18 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 
 	if ((ctx->state == MFCINST_FINISHING ||
 		ctx->state == MFCINST_RUNNING) &&
-		dev->curr_ctx == ctx->num && dev->hw_lock) {
+		dev->curr_ctx == ctx->num && test_bit(0, &dev->hw_lock)) {
 		ctx->state = MFCINST_ABORT;
-		s5p_mfc_wait_for_done_ctx(ctx, S5P_MFC_R2H_CMD_FRAME_DONE_RET,
-					  0);
+		if (!wait_event_timeout(ctx->queue,
+			!test_bit(0, &dev->hw_lock) ||
+			dev->curr_ctx != ctx->num ||
+			(ctx->int_cond &&
+			 (ctx->int_type == S5P_MFC_R2H_CMD_FRAME_DONE_RET ||
+			  ctx->int_type == S5P_MFC_R2H_CMD_COMPLETE_SEQ_RET ||
+			  ctx->int_type == S5P_MFC_R2H_CMD_ERR_RET)),
+			msecs_to_jiffies(MFC_INT_TIMEOUT)))
+			mfc_err("Timed out waiting for encoder stop (int_type:%d)\n",
+				ctx->int_type);
 	}
 	ctx->state = MFCINST_FINISHED;
 	spin_lock_irqsave(&dev->irqlock, flags);
@@ -2857,6 +2876,7 @@ static struct vb2_ops s5p_mfc_enc_qops = {
 	.wait_finish		= vb2_ops_wait_finish,
 	.buf_init		= s5p_mfc_buf_init,
 	.buf_prepare		= s5p_mfc_buf_prepare,
+	.buf_finish		= s5p_mfc_buf_finish,
 	.start_streaming	= s5p_mfc_start_streaming,
 	.stop_streaming		= s5p_mfc_stop_streaming,
 	.buf_queue		= s5p_mfc_buf_queue,

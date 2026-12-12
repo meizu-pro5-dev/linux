@@ -998,6 +998,9 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 	writel(reg, mfc_regs->e_gop_config);
 
 	/* profile & level */
+	if ((unsigned long)ctx->img_width * ctx->img_height > 1920UL * 1088UL &&
+	    p_h264->level < 51)
+		p_h264->level = 51;
 	reg = 0;
 	/** level */
 	reg |= ((p_h264->level & 0xFF) << 8);
@@ -1149,10 +1152,13 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 	}
 
 	/* intra picture period for H.264 open GOP */
-	/* control */
+	/* control (MFCv9 inverted bit 4: 1 = closed GOP IDR, 0 = open GOP) */
 	reg = readl(mfc_regs->e_h264_options);
 	reg &= ~(0x1 << 4);
-	reg |= ((p_h264->open_gop & 0x1) << 4);
+	if (IS_MFCV9(dev))
+		reg |= (((p_h264->open_gop ^ 0x1) & 0x1) << 4);
+	else
+		reg |= ((p_h264->open_gop & 0x1) << 4);
 	writel(reg, mfc_regs->e_h264_options);
 
 	/* value */
@@ -1182,7 +1188,7 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 	/* hier qp enable */
 	reg = readl(mfc_regs->e_h264_options);
 	reg &= ~(0x1 << 8);
-	reg |= ((p_h264->open_gop & 0x1) << 8);
+	reg |= ((p_h264->hier_qp & 0x1) << 8);
 	writel(reg, mfc_regs->e_h264_options);
 	reg = 0;
 	if (p_h264->hier_qp && p_h264->hier_qp_layer) {
@@ -1533,11 +1539,11 @@ static int s5p_mfc_set_enc_params_hevc(struct s5p_mfc_ctx *ctx)
 	reg |= (p->num_b_frame << 16);
 	writel(reg, mfc_regs->e_gop_config);
 
-	/* UHD encoding case */
-	if ((ctx->img_width == 3840) && (ctx->img_height == 2160)) {
+	/* UHD encoding case (landscape or portrait) */
+	if ((unsigned long)ctx->img_width * ctx->img_height > 1920UL * 1088UL &&
+	    p_hevc->level < 51) {
 		p_hevc->level = 51;
 		p_hevc->tier = 0;
-	/* this tier can be changed */
 	}
 
 	/* tier & level */
@@ -1836,6 +1842,8 @@ static int s5p_mfc_encode_one_frame_v6(struct s5p_mfc_ctx *ctx)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
 	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
+	enum v4l2_mpeg_mfc51_video_force_frame_type force_type;
+	u32 frame_ins = 0;
 	int cmd;
 
 	mfc_debug(2, "++\n");
@@ -1846,6 +1854,14 @@ static int s5p_mfc_encode_one_frame_v6(struct s5p_mfc_ctx *ctx)
 		s5p_mfc_h264_set_aso_slice_order_v6(ctx);
 
 	s5p_mfc_set_slice_mode(ctx);
+
+	force_type = xchg(&ctx->force_frame_type,
+			  V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_DISABLED);
+	if (force_type == V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_I_FRAME)
+		frame_ins = 0x1;
+	else if (force_type == V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_NOT_CODED)
+		frame_ins = 0x2;
+	writel(frame_ins, mfc_regs->e_frame_insertion);
 
 	if (ctx->state != MFCINST_FINISHING)
 		cmd = S5P_FIMV_CH_FRAME_START_V6;
