@@ -320,16 +320,29 @@ static void fail_closed(struct m86_coord *d, int error)
 	orderly_poweroff(true);
 }
 
-static unsigned int cap_for_temp(struct m86_cluster *c, int temp)
+static unsigned int cap_for_temp(struct m86_cluster *c, unsigned int ci,
+				 int temp)
 {
-	/* Conservative bring-up thresholds, not vendor-certified production limits. */
+	bool is_atlas = (ci == 0);
+	unsigned int cap;
+
+	/*
+	 * Gradual OPP steps matching exynos7420-opp.h so sustained camera/4K
+	 * recording steps down smoothly instead of dropping 2.1 -> 1.0 GHz at
+	 * 65 C (which collapsed 4K frame rate and caused 12 C thermal yo-yoing).
+	 */
 	if (temp >= 85000)
 		return c->opp[0].khz;
-	if (temp >= 75000)
-		return 900000;
-	if (temp >= 65000)
-		return 1000000;
-	return c->max_khz;
+	if (temp >= 78000)
+		cap = is_atlas ? 1000000 : 900000;
+	else if (temp >= 72000)
+		cap = is_atlas ? 1400000 : 1104000;
+	else if (temp >= 65000)
+		cap = is_atlas ? 1704000 : 1296000;
+	else
+		return c->max_khz;
+
+	return clamp(cap, c->opp[0].khz, c->max_khz);
 }
 
 static void trace_target(struct m86_coord *d, struct m86_cluster *c,
@@ -400,7 +413,7 @@ static int m86_target_local(struct cpufreq_policy *policy, unsigned int index)
 		goto out;
 	}
 	/* Check fresh temperature on every target, independent of governor/QoS lag. */
-	if (target > min(c->thermal_cap, cap_for_temp(c, temp))) {
+	if (target > min(c->thermal_cap, cap_for_temp(c, ci, temp))) {
 		ret = -EAGAIN;
 		/*
 		 * Fresh reading can outrun published QoS: expedite correction.
@@ -618,7 +631,7 @@ static int m86_policy_init(struct cpufreq_policy *policy)
 				i, coordinator->faulted, r, t, c->opp[0].khz);
 			c->thermal_cap = c->opp[0].khz;
 		} else {
-			c->thermal_cap = cap_for_temp(c, t);
+			c->thermal_cap = cap_for_temp(c, i, t);
 		}
 		r = verify_ema(coordinator, i, uv);
 		if (r)
@@ -824,16 +837,16 @@ static void monitor(struct work_struct *work)
 		return;
 	}
 	/*
-	 * 5C hysteresis: do not relax a cap until below its boundary-5000.
-	 * Under full load the TMU reading moves ~4C per 250 ms sample, so 3C
-	 * toggled 1.0/2.1 GHz every poll at the 65C boundary.
+	 * 8C hysteresis: do not relax a cap until below its boundary-8000.
+	 * Under sustained camera/codec load the TMU steps ~7.1C (65.7C <-> 58.6C)
+	 * when clocks throttle, so 5C still toggled 1.0/2.1 GHz every 250 ms poll.
 	 */
 	for (i = 0; i < 2; i++) {
 		struct m86_cluster *c = &d->cluster[i];
 
-		caps[i] = cap_for_temp(c, temp);
+		caps[i] = cap_for_temp(c, i, temp);
 		if (caps[i] > c->thermal_cap &&
-		    cap_for_temp(c, temp + 5000) < caps[i])
+		    cap_for_temp(c, i, temp + 8000) < caps[i])
 			caps[i] = c->thermal_cap;
 		if (caps[i] != c->thermal_cap)
 			dev_info_ratelimited(d->dev, "thermal cap cluster=%u temp=%d old=%u new=%u\n", i, temp, c->thermal_cap, caps[i]);
@@ -885,13 +898,13 @@ static void monitor(struct work_struct *work)
 	}
 	cpus_read_unlock();
 	/*
-	 * Poll while any cap is active or inside the 5 C relax band of the
+	 * Poll while any cap is active or inside the 8 C relax band of the
 	 * lowest (65 C) cap. Otherwise a cap set on the way down would never
 	 * be lifted: the TMU has no trip below 60 C to wake this work again.
 	 * The 65 C rise trip restarts polling through the notifier.
 	 */
 	if (!d->faulted &&
-	    (temp >= 60000 ||
+	    (temp >= 57000 ||
 	     caps[0] < d->cluster[0].max_khz || caps[1] < d->cluster[1].max_khz))
 		schedule_delayed_work(&d->thermal_work, msecs_to_jiffies(250));
 }
@@ -1181,7 +1194,7 @@ static int m86_probe(struct platform_device *pdev)
 		for (j = 0; j < c->nr; j++)
 			c->table[j].frequency = c->opp[j].khz;
 		c->table[c->nr].frequency = CPUFREQ_TABLE_END;
-		c->thermal_cap = cap_for_temp(c, temp);
+		c->thermal_cap = cap_for_temp(c, i, temp);
 	}
 	d->cur_bus_qos = max(d->cluster[0].cur_bus_qos, d->cluster[1].cur_bus_qos);
 	if (!d->cur_bus_qos)
