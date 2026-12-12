@@ -37,12 +37,14 @@
 #define BUS1_DPLL_CON0		0x0120
 #define MFC_PLL_CON0		0x0130
 #define AUD_PLL_CON0		0x0140
+#define AUD_PLL_CON1		0x0144
 #define MIF_PLL_CON0		0x0150
 #define MUX_SEL_TOPC0		0x0200
 #define MUX_SEL_TOPC1		0x0204
 #define MUX_SEL_TOPC2		0x0208
 #define MUX_SEL_TOPC3		0x020C
 #define MUX_SEL_TOPC5		0x0214
+#define MUX_STAT_TOPC1		0x0404
 #define MUX_STAT_TOPC2		0x0408
 #define MUX_STAT_TOPC5		0x0414
 #define DIV_TOPC0		0x0600
@@ -71,7 +73,6 @@ static const struct samsung_fixed_factor_clock topc_fixed_factor_clks[] __initco
 };
 
 /* List of parent clocks for Muxes in CMU_TOPC */
-PNAME(mout_topc_aud_pll_ctrl_p)	= { "fin_pll", "fout_aud_pll" };
 PNAME(mout_topc_bus0_pll_ctrl_p)	= { "fin_pll", "fout_bus0_pll" };
 PNAME(mout_topc_bus1_pll_ctrl_p)	= { "fin_pll", "fout_bus1_pll" };
 PNAME(mout_topc_cc_pll_ctrl_p)	= { "fin_pll", "fout_cc_pll" };
@@ -112,6 +113,7 @@ static const unsigned long topc_clk_regs[] __initconst = {
 	BUS0_PLL_CON0,
 	BUS1_DPLL_CON0,
 	MFC_PLL_CON0,
+	AUD_PLL_CON1,
 	AUD_PLL_CON0,
 	MUX_SEL_TOPC0,
 	MUX_SEL_TOPC1,
@@ -155,8 +157,6 @@ static const struct samsung_mux_clock topc_mux_clks[] __initconst = {
 	MUX(0, "mout_topc_mfc_pll_half", mout_topc_mfc_pll_half_p,
 		MUX_SEL_TOPC0, 28, 1),
 
-	MUX(0, "mout_topc_aud_pll", mout_topc_aud_pll_ctrl_p,
-		MUX_SEL_TOPC1, 0, 1),
 	MUX(0, "mout_topc_bus0_pll_out", mout_topc_bus0_pll_out_p,
 		MUX_SEL_TOPC1, 16, 1),
 
@@ -187,12 +187,13 @@ static const struct samsung_div_clock topc_div_clks[] __initconst = {
 		DIV_TOPC3, 12, 4),
 	DIV(DOUT_SCLK_MFC_PLL, "dout_sclk_mfc_pll", "mout_topc_mfc_pll",
 		DIV_TOPC3, 16, 4),
-	DIV(DOUT_SCLK_AUD_PLL, "dout_sclk_aud_pll", "mout_topc_aud_pll",
+	DIV(DOUT_SCLK_AUD_PLL, "dout_sclk_aud_pll", "fout_aud_pll",
 		DIV_TOPC3, 28, 4),
 };
 
 static const struct samsung_pll_rate_table pll1460x_24mhz_tbl[] __initconst = {
 	PLL_36XX_RATE(24 * MHZ, 491519897, 20, 1, 0, 31457),
+	PLL_36XX_RATE(24 * MHZ, 196608032, 33, 1, 2, -15204),
 	{},
 };
 
@@ -243,8 +244,14 @@ static const struct samsung_pll_clock topc_pll_clks[] __initconst = {
 		BUS1_DPLL_CON0, NULL),
 	PLL(pll_1452x, 0, "fout_mfc_pll", "fin_pll", MFC_PLL_LOCK,
 		MFC_PLL_CON0, NULL),
-	PLL(pll_1460x, FOUT_AUD_PLL, "fout_aud_pll", "fin_pll", AUD_PLL_LOCK,
-		AUD_PLL_CON0, pll1460x_24mhz_tbl),
+	/*
+	 * MUX_SEL_TOPC1[0] feeds AUD_PLL consumers fin_pll while AUD_PLL is
+	 * gated off and switches back to the PLL output once locked (matching
+	 * vendor composite aud_pll).
+	 */
+	PLL_SEL(pll_1460x_signed, FOUT_AUD_PLL, "fout_aud_pll", "fin_pll",
+		AUD_PLL_LOCK, AUD_PLL_CON0, pll1460x_24mhz_tbl,
+		MUX_SEL_TOPC1, MUX_STAT_TOPC1, 0),
 };
 
 static const struct samsung_cmu_info topc_cmu_info __initconst = {
@@ -2360,9 +2367,9 @@ PNAME(mout_aud_pll_user_p) = { "fin_pll", "fout_aud_pll" };
 PNAME(mout_aud_group_p) = { "dout_aud_cdclk", "ioclk_audiocdclk0" };
 
 static const unsigned long aud_clk_regs[] = {
-	MUX_SEL_AUD,
 	DIV_AUD0,
 	DIV_AUD1,
+	MUX_SEL_AUD,
 	ENABLE_ACLK_AUD,
 	ENABLE_PCLK_AUD,
 	ENABLE_SCLK_AUD,
@@ -2449,15 +2456,23 @@ static void __init exynos7_clk_aud_hw_init(struct device_node *np)
 		u32 val;
 
 		/*
-		 * Reparent mout_aud_pll_user (BIT 20) to fin_pll (24 MHz) and
-		 * zero DIV_AUD0/DIV_AUD1 so BLK_AUD (serial_4, pinctrl_aud,
-		 * i2s0, adma) runs off the 24 MHz oscillator without aud_pll.
+		 * Configure CMU_AUD dividers BEFORE switching mout_aud_pll_user
+		 * (BIT 20) onto fout_aud_pll (196.608 MHz, held on by pd_aud):
+		 *   DIV_AUD0 = 0x310: dout_aud_ca5 = 196.608 MHz (/1),
+		 *                     dout_aclk_aud = 98.304 MHz (/2, PCLK_I2S/ACLK_ADMA),
+		 *                     dout_aud_pclk_dbg = 49.152 MHz (/4)
+		 *   DIV_AUD1 = 0x1003: dout_aud_cdclk = 196.608 MHz (/1),
+		 *                      dout_sclk_uart = 98.304 MHz (/2, +0.82% @ 1.5M BT),
+		 *                      dout_sclk_i2s = 49.152 MHz (/4)
+		 * When pd_aud powers off, exynos-pm-domains switches MUX_SEL_AUD
+		 * back to fin_pll and gates fout_aud_pll off.
 		 */
+		writel_relaxed(0x00000310, reg_base + DIV_AUD0);
+		writel_relaxed(0x00001003, reg_base + DIV_AUD1);
 		val = readl_relaxed(reg_base + MUX_SEL_AUD);
-		val &= ~(BIT(20) | BIT(16) | BIT(12));
+		val &= ~(BIT(16) | BIT(12));
+		val |= BIT(20);
 		writel_relaxed(val, reg_base + MUX_SEL_AUD);
-		writel_relaxed(0x0, reg_base + DIV_AUD0);
-		writel_relaxed(0x0, reg_base + DIV_AUD1);
 
 		val = readl_relaxed(reg_base + ENABLE_ACLK_AUD);
 		val |= BIT(31) | BIT(30) | BIT(28) | BIT(27) | BIT(23);

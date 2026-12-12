@@ -687,6 +687,7 @@
 			compatible = "samsung,exynos7420-pd";
 			reg = <0x105c4000 0x20>;
 			#power-domain-cells = <0>;
+			clocks = <&clock_topc FOUT_AUD_PLL>;
 			label = "AUD";
 		};
 
@@ -826,8 +827,10 @@
 			compatible = "samsung,exynos7-clock-aud";
 			reg = <0x114c0000 0x1000>;
 			#clock-cells = <1>;
-			clocks = <&fin_pll>;
-			clock-names = "fin_pll";
+			clocks = <&fin_pll>, <&clock_topc FOUT_AUD_PLL>;
+			clock-names = "fin_pll", "fout_aud_pll";
+			assigned-clocks = <&clock_topc FOUT_AUD_PLL>;
+			assigned-clock-rates = <196608032>;
 			power-domains = <&pd_aud>;
 		};
 

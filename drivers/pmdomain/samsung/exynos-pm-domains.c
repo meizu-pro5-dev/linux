@@ -731,11 +731,16 @@ static void exynos7420_aud_post_power_on(void __iomem *pmu_base,
 			writel_relaxed(cfg->save_regs[1].val, cmu + 0x0604);
 			writel_relaxed(cfg->save_regs[2].val, cmu + 0x0200);
 		} else {
-			writel_relaxed(readl_relaxed(cmu + 0x0200) &
-				       ~(BIT(20) | BIT(16) | BIT(12)),
+			/*
+			 * Match exynos7_clk_aud_hw_init() AUD_PLL (196.608 MHz)
+			 * divider ratios: ACLK_AUD/PCLK_I2S/ACLK_ADMA/SCLK_UART
+			 * = 98.304 MHz, SCLK_I2S = 49.152 MHz.
+			 */
+			writel_relaxed(0x00000310, cmu + 0x0600);
+			writel_relaxed(0x00001003, cmu + 0x0604);
+			writel_relaxed((readl_relaxed(cmu + 0x0200) &
+					~(BIT(16) | BIT(12))) | BIT(20),
 				       cmu + 0x0200);
-			writel_relaxed(0x0, cmu + 0x0600);
-			writel_relaxed(0x0, cmu + 0x0604);
 		}
 
 		writel_relaxed(readl_relaxed(cmu + 0x0800) |
