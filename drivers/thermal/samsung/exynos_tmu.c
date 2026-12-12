@@ -187,6 +187,8 @@ enum soc_type {
  * @tmu_set_emulation: SoC specific TMU emulation setting method
  * @tmu_clear_irqs: SoC specific TMU interrupts clearing method
  */
+#define EXYNOS_TMU_MAX_TRIPS	8
+
 struct exynos_tmu_data {
 	int id;
 	void __iomem *base;
@@ -206,6 +208,8 @@ struct exynos_tmu_data {
 	struct regulator *regulator;
 	struct thermal_zone_device *tzd;
 	unsigned int ntrip;
+	u8 trip0_temp;
+	u32 trip_mask;
 	bool enabled;
 	u32 saved_control;
 	u32 irq_en;
@@ -305,7 +309,9 @@ static int exynos_tmu_initialize(struct platform_device *pdev)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
 	struct thermal_zone_device *tzd = data->tzd;
+	struct thermal_trip trips[EXYNOS_TMU_MAX_TRIPS];
 	int num_trips = thermal_zone_get_num_trips(tzd);
+	int i, ntrips;
 	unsigned int status;
 	int ret = 0, temp;
 
@@ -324,13 +330,28 @@ static int exynos_tmu_initialize(struct platform_device *pdev)
 			 num_trips - data->ntrip);
 	}
 
+	/*
+	 * Snapshot trip definitions before taking data->lock: thermal core
+	 * callbacks (exynos_get_temp) run under tz->lock -> data->lock, so
+	 * calling thermal_zone_get_trip() while holding data->lock creates an
+	 * AB-BA lock inversion with tz->lock.
+	 */
+	ntrips = clamp_t(int, min_t(int, num_trips, data->ntrip),
+			 0, EXYNOS_TMU_MAX_TRIPS);
+	for (i = 0; i < ntrips; i++) {
+		ret = thermal_zone_get_trip(tzd, i, &trips[i]);
+		if (ret)
+			goto out;
+	}
+
 	mutex_lock(&data->lock);
+	if (ntrips > 0)
+		data->trip0_temp = trips[0].temperature / MCELSIUS;
 	clk_enable(data->clk);
 	if (!IS_ERR(data->clk_sec))
 		clk_enable(data->clk_sec);
 
 	if (data->soc == SOC_ARCH_EXYNOS7) {
-		int i, ntrips = min_t(int, num_trips, data->ntrip);
 		u32 r7, f7, th;
 
 		data->init_failed = false;
@@ -341,15 +362,11 @@ static int exynos_tmu_initialize(struct platform_device *pdev)
 		}
 
 		for (i = 0; i < ntrips; i++) {
-			struct thermal_trip trip;
-
-			ret = thermal_zone_get_trip(tzd, i, &trip);
-			if (ret)
-				goto err;
-
-			data->tmu_set_trip_temp(data, i, trip.temperature / MCELSIUS);
-			data->tmu_set_trip_hyst(data, i, trip.temperature / MCELSIUS,
-						trip.hysteresis / MCELSIUS);
+			data->tmu_set_trip_temp(data, i,
+						trips[i].temperature / MCELSIUS);
+			data->tmu_set_trip_hyst(data, i,
+						trips[i].temperature / MCELSIUS,
+						trips[i].hysteresis / MCELSIUS);
 		}
 
 		/* Preserve firmware level-6 nibble and ensure level-7 emergency shutdown trip. */
@@ -370,23 +387,15 @@ static int exynos_tmu_initialize(struct platform_device *pdev)
 	if (!status) {
 		ret = -EBUSY;
 	} else {
-		int i, ntrips =
-			min_t(int, num_trips, data->ntrip);
-
 		data->tmu_initialize(pdev);
 
 		/* Write temperature code for rising and falling threshold */
 		for (i = 0; i < ntrips; i++) {
-
-			struct thermal_trip trip;
-
-			ret = thermal_zone_get_trip(tzd, i, &trip);
-			if (ret)
-				goto err;
-
-			data->tmu_set_trip_temp(data, i, trip.temperature / MCELSIUS);
-			data->tmu_set_trip_hyst(data, i, trip.temperature / MCELSIUS,
-						trip.hysteresis / MCELSIUS);
+			data->tmu_set_trip_temp(data, i,
+						trips[i].temperature / MCELSIUS);
+			data->tmu_set_trip_hyst(data, i,
+						trips[i].temperature / MCELSIUS,
+						trips[i].hysteresis / MCELSIUS);
 		}
 
 		data->tmu_clear_irqs(data);
@@ -421,8 +430,23 @@ static u32 get_con_reg(struct exynos_tmu_data *data, u32 con)
 static void exynos_tmu_control(struct platform_device *pdev, bool on)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
+	u32 trip_mask = 0;
+
+	if (on && data->tzd) {
+		unsigned int i, ntrips = min_t(unsigned int, data->ntrip,
+					       EXYNOS_TMU_MAX_TRIPS);
+
+		for (i = 0; i < ntrips; i++) {
+			struct thermal_trip trip;
+
+			if (!thermal_zone_get_trip(data->tzd, i, &trip))
+				trip_mask |= BIT(i);
+		}
+	}
 
 	mutex_lock(&data->lock);
+	if (on)
+		data->trip_mask = trip_mask;
 	clk_enable(data->clk);
 	data->tmu_control(pdev, on);
 	data->enabled = on;
@@ -433,13 +457,9 @@ static void exynos_tmu_control(struct platform_device *pdev, bool on)
 static void exynos4210_tmu_set_trip_temp(struct exynos_tmu_data *data,
 					 int trip_id, u8 temp)
 {
-	struct thermal_trip trip;
 	u8 ref, th_code;
 
-	if (thermal_zone_get_trip(data->tzd, 0, &trip))
-		return;
-
-	ref = trip.temperature / MCELSIUS;
+	ref = data->trip0_temp;
 
 	if (trip_id == 0) {
 		th_code = temp_to_code(data, ref);
@@ -690,15 +710,13 @@ static void exynos7_tmu_initialize(struct platform_device *pdev)
 static void exynos4210_tmu_control(struct platform_device *pdev, bool on)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
-	struct thermal_zone_device *tz = data->tzd;
-	struct thermal_trip trip;
 	unsigned int con, interrupt_en = 0, i;
 
 	con = get_con_reg(data, readl(data->base + EXYNOS_TMU_REG_CONTROL));
 
 	if (on) {
 		for (i = 0; i < data->ntrip; i++) {
-			if (thermal_zone_get_trip(tz, i, &trip))
+			if (!(data->trip_mask & BIT(i)))
 				continue;
 
 			interrupt_en |=
@@ -721,15 +739,13 @@ static void exynos4210_tmu_control(struct platform_device *pdev, bool on)
 static void exynos5433_tmu_control(struct platform_device *pdev, bool on)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
-	struct thermal_zone_device *tz = data->tzd;
-	struct thermal_trip trip;
 	unsigned int con, interrupt_en = 0, pd_det_en, i;
 
 	con = get_con_reg(data, readl(data->base + EXYNOS_TMU_REG_CONTROL));
 
 	if (on) {
 		for (i = 0; i < data->ntrip; i++) {
-			if (thermal_zone_get_trip(tz, i, &trip))
+			if (!(data->trip_mask & BIT(i)))
 				continue;
 
 			interrupt_en |=
@@ -766,8 +782,6 @@ static void exynos7_mask_all_irqs(struct exynos_tmu_data *data)
 static void exynos7_tmu_control(struct platform_device *pdev, bool on)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
-	struct thermal_zone_device *tz = data->tzd;
-	struct thermal_trip trip;
 	u32 con, status, interrupt_en = 0;
 	int i, ret;
 
@@ -783,7 +797,7 @@ static void exynos7_tmu_control(struct platform_device *pdev, bool on)
 
 	if (on) {
 		for (i = 0; i < data->ntrip; i++) {
-			if (thermal_zone_get_trip(tz, i, &trip))
+			if (!(data->trip_mask & BIT(i)))
 				continue;
 
 			interrupt_en |=
@@ -1467,11 +1481,11 @@ static int exynos_tmu_suspend(struct device *dev)
 	return 0;
 }
 
-static int exynos7_tmu_resume_gpu_off(struct exynos_tmu_data *data)
+static int exynos7_tmu_resume_gpu_off(struct exynos_tmu_data *data,
+				      const struct thermal_trip *trips,
+				      int ntrips)
 {
-	int num_trips = thermal_zone_get_num_trips(data->tzd);
-	int i, ntrips = min_t(int, num_trips, data->ntrip);
-	int ret = 0;
+	int i;
 
 	clk_enable(data->clk);
 	writel(data->saved_control & ~(BIT(EXYNOS_TMU_THERM_TRIP_EN_SHIFT) |
@@ -1481,18 +1495,14 @@ static int exynos7_tmu_resume_gpu_off(struct exynos_tmu_data *data)
 	       data->base + EXYNOS7_TMU_REG_SAMPLING_INTERVAL);
 
 	for (i = 0; i < ntrips; i++) {
-		struct thermal_trip trip;
-
-		ret = thermal_zone_get_trip(data->tzd, i, &trip);
-		if (ret)
-			break;
-
-		data->tmu_set_trip_temp(data, i, trip.temperature / MCELSIUS);
-		data->tmu_set_trip_hyst(data, i, trip.temperature / MCELSIUS,
-					trip.hysteresis / MCELSIUS);
+		data->tmu_set_trip_temp(data, i,
+					trips[i].temperature / MCELSIUS);
+		data->tmu_set_trip_hyst(data, i,
+					trips[i].temperature / MCELSIUS,
+					trips[i].hysteresis / MCELSIUS);
 	}
 
-	if (!ret && ntrips < 8) {
+	if (ntrips < 8) {
 		u32 r7 = temp_to_code(data, 115);
 		u32 f7 = temp_to_code(data, 110);
 		u32 th = readl(data->base + EXYNOS7_THD_TEMP_RISE7_6) & 0xffff;
@@ -1506,7 +1516,7 @@ static int exynos7_tmu_resume_gpu_off(struct exynos_tmu_data *data)
 	data->enabled = true;
 	clk_disable(data->clk);
 
-	return ret;
+	return 0;
 }
 
 static int exynos_tmu_resume(struct device *dev)
@@ -1515,11 +1525,25 @@ static int exynos_tmu_resume(struct device *dev)
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
 
 	if (data->soc == SOC_ARCH_EXYNOS7 && data->id == 2) {
-		int ret;
+		struct thermal_trip trips[EXYNOS_TMU_MAX_TRIPS];
+		int num_trips = thermal_zone_get_num_trips(data->tzd);
+		int i, ntrips = clamp_t(int, min_t(int, num_trips, data->ntrip),
+					0, EXYNOS_TMU_MAX_TRIPS);
+		int trip_ret = 0;
+
+		for (i = 0; i < ntrips; i++) {
+			trip_ret = thermal_zone_get_trip(data->tzd, i, &trips[i]);
+			if (trip_ret)
+				break;
+		}
 
 		mutex_lock(&data->lock);
 		if (data->gpu_off) {
-			ret = exynos7_tmu_resume_gpu_off(data);
+			int ret = trip_ret;
+
+			if (!ret)
+				ret = exynos7_tmu_resume_gpu_off(data, trips,
+								 ntrips);
 			mutex_unlock(&data->lock);
 			return ret;
 		}

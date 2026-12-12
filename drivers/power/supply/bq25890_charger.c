@@ -1096,7 +1096,7 @@ static int bq25890_m86_set_charge_inhibit(struct bq25890_device *bq,
 
 	mutex_lock(&bq->lock);
 	if (aux)
-		mutex_lock(&aux->lock);
+		mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
 
 	bq->m86_inhibit_charge = inhibit;
 	if (inhibit && !bq->otg_vbus_enabled && !bq->m86_suspended) {
@@ -1183,7 +1183,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 	int ret, bat_ret, src_ret, vbus, optimized, idpm, budget = 500000, charge = 450000, aux_input = 0;
 
 	mutex_lock(&bq->lock);
-	mutex_lock(&aux->lock);
+	mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
 	if (bq->otg_vbus_enabled) {
 		bq25890_m86_sync_watchdog(aux, false);
 		if (bq25890_field_read(bq, F_OTG_CFG) <= 0)

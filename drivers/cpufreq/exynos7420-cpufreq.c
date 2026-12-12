@@ -997,10 +997,23 @@ static int m86_probe(struct platform_device *pdev)
 	/* Attach to Exynos Bus Device PM QoS provider if specified or present */
 	node = of_parse_phandle(pdev->dev.of_node, "samsung,bus", 0);
 	if (node) {
+		struct device *probed_bus;
+
 		supplier = of_find_device_by_node(node);
 		of_node_put(node);
 		if (!supplier)
 			return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "bootstrap bus supplier at source line %u\n", __LINE__);
+		/*
+		 * Defer until exynos-bus has bound to bus-mif; calling
+		 * device_link_add(DL_FLAG_AUTOREMOVE_CONSUMER) on an unbound
+		 * supplier leaves the link DORMANT and trips
+		 * WARN_ON(link->status != DL_STATE_CONSUMER_PROBE) on bind.
+		 */
+		probed_bus = exynos_bus_get_dev("bus-mif");
+		if (probed_bus != &supplier->dev) {
+			put_device(&supplier->dev);
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "bootstrap bus supplier driver not bound at source line %u\n", __LINE__);
+		}
 		if (!device_link_add(&pdev->dev, &supplier->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
 			put_device(&supplier->dev);
 			return dev_err_probe(&pdev->dev, -EINVAL, "bootstrap bus device link at source line %u\n", __LINE__);
