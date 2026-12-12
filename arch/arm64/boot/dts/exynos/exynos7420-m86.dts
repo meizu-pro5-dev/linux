@@ -456,6 +456,43 @@
 		status = "okay";
 	};
 
+	/*
+	 * Per-CPU ARMv8 PMU memory-latency (memlat) bus-mif PM QoS voter.
+	 * Each samsung,mif-floors pair is <busy_cpu_khz mif_khz> in ascending
+	 * order, matching stock PRO 5 exynos7420-{atlas,apollo}-cpufreq bus
+	 * tables with halfway CPU thresholds (since busy-cycles/wall-time
+	 * reads slightly below the nominal OPP).
+	 */
+	exynos7420_memlat: exynos7420-memlat {
+		compatible = "samsung,exynos7420-memlat";
+		samsung,bus = <&bus_mif>;
+		status = "okay";
+
+		memlat-atlas {
+			cpus = <&cpu_atlas0>, <&cpu_atlas1>,
+			       <&cpu_atlas2>, <&cpu_atlas3>;
+			samsung,mif-floors = <750000 416000>,
+					     <850000 543000>,
+					     <1050000 632000>,
+					     <1150000 828000>,
+					     <1750000 1026000>,
+					     <1850000 1264000>,
+					     <1950000 1456000>,
+					     <2050000 1552000>;
+		};
+
+		memlat-apollo {
+			cpus = <&cpu_apollo0>, <&cpu_apollo1>,
+			       <&cpu_apollo2>, <&cpu_apollo3>;
+			samsung,mif-floors = <350000 348000>,
+					     <450000 416000>,
+					     <650000 543000>,
+					     <750000 632000>,
+					     <850000 828000>,
+					     <1450000 1026000>;
+		};
+	};
+
 	bus_int: bus-int {
 		compatible = "samsung,exynos-bus";
 		operating-points-v2 = <&bus_int_opp_table>;

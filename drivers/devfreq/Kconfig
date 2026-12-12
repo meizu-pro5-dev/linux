@@ -90,6 +90,16 @@ config ARM_EXYNOS_BUS_DEVFREQ
 	  and adjusts the operating frequencies and voltages with OPP support.
 	  This does not yet operate with optimal voltages.
 
+config EXYNOS7420_MEMLAT
+	tristate "Exynos 7420 ARMv8 PMU Memory Latency (memlat) MIF Voter"
+	depends on ARM_EXYNOS_BUS_DEVFREQ && PERF_EVENTS && ARM_PMU && OF
+	help
+	  Per-CPU ARMv8 PMU memory-latency (memlat) PM QoS client for Exynos
+	  7420 bus-mif. Samples per-CPU instructions retired, CPU cycles, and
+	  bus accesses on busy cores to raise the bus-mif floor only when
+	  cores are memory-bound, allowing idle and compute-bound workloads
+	  to run at lower DRAM frequencies.
+
 config ARM_IMX_BUS_DEVFREQ
 	tristate "i.MX Generic Bus DEVFREQ Driver"
 	depends on ARCH_MXC || COMPILE_TEST
