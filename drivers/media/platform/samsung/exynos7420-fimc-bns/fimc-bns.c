@@ -24,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos7420-bus-qos.h>
 #include <linux/spinlock.h>
 
 #include <media/media-device.h>
@@ -66,7 +67,8 @@ static inline void exynos_iommu_master_ready(struct device *master) { }
 #define FLITE_REG_CIIMGCPT		0x08
 #define  CIIMGCPT_IMGCPTEN		BIT(31)
 #define FLITE_REG_CIWDOFST		0x10
-#define  CIWDOFST_CLROVFIY		BIT(31)
+#define  CIWDOFST_WINOFSEN		BIT(31)
+#define  CIWDOFST_CLROVFIY		BIT(30)
 #define  CIWDOFST_CLROVFICB		BIT(15)
 #define  CIWDOFST_CLROVFICR		BIT(14)
 #define FLITE_REG_CIWDOFST2		0x14
@@ -77,6 +79,11 @@ static inline void exynos_iommu_master_ready(struct device *master) { }
 #define FLITE_REG_CIOOFF		0x24
 #define FLITE_REG_CIOSA			0x30
 #define FLITE_REG_CISTATUS		0x40
+#define  CISTATUS_OVFIY			BIT(10)
+#define  CISTATUS_OVFICB		BIT(9)
+#define  CISTATUS_OVFICR		BIT(8)
+#define  CISTATUS_OVF_ALL		(CISTATUS_OVFIY | CISTATUS_OVFICB | \
+					 CISTATUS_OVFICR)
 #define  CISTATUS_IRQ_SRC_OVERFLOW	BIT(7)
 #define  CISTATUS_IRQ_SRC_LASTCAPEND	BIT(6)
 #define  CISTATUS_IRQ_SRC_FRMSTART	BIT(5)
@@ -153,8 +160,12 @@ struct fimc_bns {
 	struct fimc_bns_buffer *next;	/* written to CIOSA, latched next */
 	unsigned int sequence;
 	unsigned int overflows;
+	bool frame_overflow;
 	bool stopping;
 	wait_queue_head_t stop_wq;
+
+	struct device *bus_dev;
+	struct dev_pm_qos_request bus_qos_req;
 };
 
 static inline struct fimc_bns_buffer *to_bns_buf(struct vb2_v4l2_buffer *vb)
@@ -309,12 +320,25 @@ static irqreturn_t fimc_bns_irq(int irq, void *priv)
 	status = readl(bns->regs + FLITE_REG_CISTATUS);
 	writel(status, bns->regs + FLITE_REG_CISTATUS);
 
-	if (status & CISTATUS_IRQ_SRC_OVERFLOW) {
-		bns->overflows++;
-		bns_rmw(bns, FLITE_REG_CIWDOFST, 0, CIWDOFST_CLROVFIY |
-			CIWDOFST_CLROVFICB | CIWDOFST_CLROVFICR);
-		bns_rmw(bns, FLITE_REG_CIWDOFST, CIWDOFST_CLROVFIY |
-			CIWDOFST_CLROVFICB | CIWDOFST_CLROVFICR, 0);
+	if (status & (CISTATUS_IRQ_SRC_OVERFLOW | CISTATUS_OVF_ALL)) {
+		u32 clr = CIWDOFST_CLROVFIY | CIWDOFST_CLROVFICB |
+			  CIWDOFST_CLROVFICR;
+
+		bns_rmw(bns, FLITE_REG_CIWDOFST, 0, clr);
+		bns_rmw(bns, FLITE_REG_CIWDOFST, clr, 0);
+		/*
+		 * Mask overflow IRQ for the remainder of this stream so a
+		 * congested FIFO cannot lock CPU0 in a level-IRQ storm
+		 * (starving higher GIC SPIs like MFC/HSI2C). CISTATUS_OVF_ALL
+		 * is still checked and cleared on FRMEND to drop bad frames.
+		 */
+		bns_rmw(bns, FLITE_REG_CIGCTRL, 0, CIGCTRL_IRQ_OVFEN_DISABLE);
+		writel(status, bns->regs + FLITE_REG_CISTATUS);
+		bns->frame_overflow = true;
+		if (!bns->overflows++)
+			dev_warn_ratelimited(bns->dev,
+					     "FIFO overflow (status=%#010x); masking OVF IRQ\n",
+					     status);
 	}
 
 	if (status & CISTATUS_IRQ_SRC_LASTCAPEND) {
@@ -326,14 +350,30 @@ static irqreturn_t fimc_bns_irq(int irq, void *priv)
 	if ((status & CISTATUS_IRQ_SRC_FRMEND) && bns->cur) {
 		/*
 		 * Without a fresh buffer the DMA reuses this one for the next
-		 * frame, so keep it and drop the frame instead.
+		 * frame, so keep it and drop the frame instead. If an overflow
+		 * corrupted a distinct completed buffer, recycle it back to
+		 * pending rather than leaking it from vb2.
 		 */
-		if (bns->cur != bns->next && !(status & CISTATUS_IRQ_SRC_OVERFLOW))
-			done = bns->cur;
+		if (bns->cur != bns->next) {
+			if (bns->frame_overflow ||
+			    (status & (CISTATUS_IRQ_SRC_OVERFLOW |
+				       CISTATUS_OVF_ALL)))
+				list_add_tail(&bns->cur->list, &bns->pending);
+			else
+				done = bns->cur;
+		}
 		bns->cur = NULL;
+		bns->frame_overflow = false;
 	}
 
 	if (status & CISTATUS_IRQ_SRC_FRMSTART) {
+		/*
+		 * If a previous frame aborted without FRMEND (e.g. during
+		 * FIFO overflow), recycle its distinct buffer instead of
+		 * overwriting bns->cur and leaking it from vb2.
+		 */
+		if (bns->cur && bns->cur != bns->next)
+			list_add_tail(&bns->cur->list, &bns->pending);
 		bns->cur = bns->next;
 		if (!list_empty(&bns->pending)) {
 			bns->next = list_first_entry(&bns->pending,
@@ -448,6 +488,38 @@ static int fimc_bns_validate_source(struct fimc_bns *bns)
 	return 0;
 }
 
+static void fimc_bns_bus_qos_acquire(struct fimc_bns *bns)
+{
+	/*
+	 * Keep MIF/INT high enough to sustain continuous raw Bayer DMA even
+	 * when CPU thermal throttling lowers CPU-side MIF votes (543 MHz MIF /
+	 * 200 MHz INT causes FIMC-BNS FIFO overflows under display + MFC load).
+	 * 1026 MHz MIF also pins INT to 500 MHz via DTS required-opps;
+	 * 828 MHz MIF pins INT to 334 MHz.
+	 */
+	u32 mif_khz = bns->pix.sizeimage >= (8U << 20) ? 1026000 : 828000;
+	int ret;
+
+	if (!bns->bus_dev)
+		bns->bus_dev = exynos_bus_get_dev("bus-mif");
+	if (!bns->bus_dev)
+		return;
+
+	if (dev_pm_qos_request_active(&bns->bus_qos_req))
+		ret = exynos_bus_qos_update_request(&bns->bus_qos_req, mif_khz);
+	else
+		ret = exynos_bus_qos_add_request(bns->bus_dev,
+						 &bns->bus_qos_req, mif_khz);
+	if (ret < 0)
+		dev_warn(bns->dev, "bus-mif QoS %u kHz failed: %d\n",
+			 mif_khz, ret);
+}
+
+static void fimc_bns_bus_qos_release(struct fimc_bns *bns)
+{
+	exynos_bus_qos_remove_request(&bns->bus_qos_req);
+}
+
 static int fimc_bns_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct fimc_bns *bns = vb2_get_drv_priv(vq);
@@ -479,11 +551,13 @@ static int fimc_bns_start_streaming(struct vb2_queue *vq, unsigned int count)
 	if (ret)
 		goto err_pm;
 
+	fimc_bns_bus_qos_acquire(bns);
 	fimc_bns_cam0_hw_prepare(bns);
 
 	spin_lock_irqsave(&bns->slock, flags);
 	bns->sequence = 0;
 	bns->overflows = 0;
+	bns->frame_overflow = false;
 	bns->cur = NULL;
 	bns->next = list_first_entry(&bns->pending, struct fimc_bns_buffer, list);
 	list_del(&bns->next->list);
@@ -505,6 +579,7 @@ err_hw:
 	fimc_bns_hw_stop(bns);
 	fimc_bns_hw_disable_irqs(bns);
 	disable_irq(bns->irq);
+	fimc_bns_bus_qos_release(bns);
 	clk_bulk_disable_unprepare(bns->num_clks, bns->clks);
 err_pm:
 	pm_runtime_put(bns->dev);
@@ -535,6 +610,7 @@ static void fimc_bns_stop_streaming(struct vb2_queue *vq)
 
 	fimc_bns_hw_disable_irqs(bns);
 	disable_irq(bns->irq);
+	fimc_bns_bus_qos_release(bns);
 	clk_bulk_disable_unprepare(bns->num_clks, bns->clks);
 	pm_runtime_put(bns->dev);
 
@@ -773,6 +849,7 @@ static int fimc_bns_register_video(struct fimc_bns *bns)
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->min_buffers_needed = 2;
+	q->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
 	q->lock = &bns->lock;
 	q->dev = bns->dev;
 	ret = vb2_queue_init(q);
@@ -900,6 +977,7 @@ err_async:
 	v4l2_async_nf_cleanup(&bns->notifier);
 err_video:
 	video_unregister_device(&bns->vdev);
+	fimc_bns_bus_qos_release(bns);
 	media_entity_cleanup(&bns->vdev.entity);
 err_pm:
 	pm_runtime_disable(dev);
@@ -919,6 +997,7 @@ static void fimc_bns_remove(struct platform_device *pdev)
 	v4l2_async_nf_unregister(&bns->notifier);
 	v4l2_async_nf_cleanup(&bns->notifier);
 	video_unregister_device(&bns->vdev);
+	fimc_bns_bus_qos_release(bns);
 	media_entity_cleanup(&bns->vdev.entity);
 	pm_runtime_disable(&pdev->dev);
 	v4l2_ctrl_handler_free(&bns->ctrls);
