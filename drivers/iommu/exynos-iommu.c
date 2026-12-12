@@ -701,8 +701,10 @@ static void __sysmmu_init_config(struct sysmmu_drvdata *data)
 		cfg = CFG_LRU | CFG_QOS(15);
 	else if (data->version <= MAKE_MMU_VER(3, 2))
 		cfg = CFG_LRU | CFG_QOS(15) | CFG_FLPDCACHE | CFG_SYSSEL;
-	else
+	else if (MMU_MAJ_VER(data->version) < 5)
 		cfg = CFG_QOS(15) | CFG_FLPDCACHE | CFG_ACGEN;
+	else
+		cfg = CFG_QOS(15) | CFG_FLPDCACHE;
 
 	cfg |= CFG_EAP; /* enable access protection bits check */
 
@@ -762,7 +764,17 @@ static void sysmmu_tlb_invalidate_flpdcache(struct sysmmu_drvdata *data,
 	spin_lock_irqsave(&data->lock, flags);
 	if (data->active && data->version >= MAKE_MMU_VER(3, 3)) {
 		clk_enable(data->clk_master);
-		if (sysmmu_block(data)) {
+		if (data->version >= MAKE_MMU_VER(5, 1)) {
+			/*
+			 * SysMMU v5.1+/v6 (Exynos 7420) performs non-blocking
+			 * entry invalidation in hardware; using CTRL_BLOCK
+			 * while a master (MFC/CAM0/DISP) is streaming drops
+			 * in-flight AXI bursts.
+			 */
+			writel((iova & SECT_MASK) | 0x1,
+			       SYSMMU_REG(data, flush_entry));
+			readl(data->sfrbase + REG_MMU_STATUS);
+		} else if (sysmmu_block(data)) {
 			if (data->version >= MAKE_MMU_VER(5, 0))
 				__sysmmu_tlb_invalidate(data);
 			else
@@ -779,28 +791,47 @@ static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
 {
 	unsigned long flags;
 
+	if (!size)
+		return;
+
 	spin_lock_irqsave(&data->lock, flags);
 	if (data->active) {
 		unsigned int num_inv = 1;
 
 		clk_enable(data->clk_master);
 
-		/*
-		 * L2TLB invalidation required
-		 * 4KB page: 1 invalidation
-		 * 64KB page: 16 invalidations
-		 * 1MB page: 64 invalidations
-		 * because it is set-associative TLB
-		 * with 8-way and 64 sets.
-		 * 1MB page can be cached in one of all sets.
-		 * 64KB page can be one of 16 consecutive sets.
-		 */
-		if (MMU_MAJ_VER(data->version) == 2)
-			num_inv = min_t(unsigned int, size / SPAGE_SIZE, 64);
+		if (data->version >= MAKE_MMU_VER(5, 1)) {
+			/*
+			 * SysMMU v5.1+/v6 (Exynos 7420) range invalidation is
+			 * non-blocking and atomically covers 4K/64K/1M/batched
+			 * ranges without stalling active master AXI bursts.
+			 */
+			writel(iova & SPAGE_MASK, SYSMMU_REG(data, flush_start));
+			writel((iova & SPAGE_MASK) + size - 1,
+			       SYSMMU_REG(data, flush_end));
+			writel(0x1, SYSMMU_REG(data, flush_range));
+			readl(data->sfrbase + REG_MMU_STATUS);
+		} else {
+			/*
+			 * L2TLB invalidation required
+			 * 4KB page: 1 invalidation
+			 * 64KB page: 16 invalidations
+			 * 1MB page: 64 invalidations
+			 * because it is set-associative TLB
+			 * with 8-way and 64 sets.
+			 * 1MB page can be cached in one of all sets.
+			 * 64KB page can be one of 16 consecutive sets.
+			 */
+			if (MMU_MAJ_VER(data->version) == 2)
+				num_inv = min_t(unsigned int, size / SPAGE_SIZE, 64);
 
-		if (sysmmu_block(data)) {
-			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
-			sysmmu_unblock(data);
+			if (sysmmu_block(data)) {
+				if (size > 64 * SPAGE_SIZE)
+					__sysmmu_tlb_invalidate(data);
+				else
+					__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
+				sysmmu_unblock(data);
+			}
 		}
 		clk_disable(data->clk_master);
 	}
@@ -1480,6 +1511,45 @@ static void exynos_iommu_tlb_invalidate_entry(struct exynos_iommu_domain *domain
 	spin_unlock_irqrestore(&domain->lock, flags);
 }
 
+static void exynos_iommu_flush_iotlb_all(struct iommu_domain *iommu_domain)
+{
+	struct exynos_iommu_domain *domain = to_exynos_domain(iommu_domain);
+	struct sysmmu_drvdata *data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&domain->lock, flags);
+	list_for_each_entry(data, &domain->clients, domain_node) {
+		unsigned long dflags;
+
+		spin_lock_irqsave(&data->lock, dflags);
+		if (data->active) {
+			clk_enable(data->clk_master);
+			if (data->version >= MAKE_MMU_VER(5, 1)) {
+				__sysmmu_tlb_invalidate(data);
+				readl(data->sfrbase + REG_MMU_STATUS);
+			} else if (sysmmu_block(data)) {
+				__sysmmu_tlb_invalidate(data);
+				sysmmu_unblock(data);
+			}
+			clk_disable(data->clk_master);
+		}
+		spin_unlock_irqrestore(&data->lock, dflags);
+	}
+	spin_unlock_irqrestore(&domain->lock, flags);
+}
+
+static void exynos_iommu_iotlb_sync(struct iommu_domain *iommu_domain,
+				    struct iommu_iotlb_gather *gather)
+{
+	struct exynos_iommu_domain *domain = to_exynos_domain(iommu_domain);
+
+	if (gather->start > gather->end)
+		return;
+
+	exynos_iommu_tlb_invalidate_entry(domain, gather->start,
+					  gather->end - gather->start + 1);
+}
+
 static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
 				 unsigned long l_iova, size_t size,
 				 struct iommu_iotlb_gather *gather)
@@ -1548,7 +1618,10 @@ static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
 done:
 	spin_unlock_irqrestore(&domain->pgtablelock, flags);
 
-	exynos_iommu_tlb_invalidate_entry(domain, iova, size);
+	if (gather)
+		iommu_iotlb_gather_add_range(gather, iova, size);
+	else
+		exynos_iommu_tlb_invalidate_entry(domain, iova, size);
 
 	return size;
 err:
@@ -1764,6 +1837,8 @@ static const struct iommu_ops exynos_iommu_ops = {
 		.attach_dev	= exynos_iommu_attach_device,
 		.map		= exynos_iommu_map,
 		.unmap		= exynos_iommu_unmap,
+		.flush_iotlb_all = exynos_iommu_flush_iotlb_all,
+		.iotlb_sync	= exynos_iommu_iotlb_sync,
 		.iova_to_phys	= exynos_iommu_iova_to_phys,
 		.free		= exynos_iommu_domain_free,
 	}
