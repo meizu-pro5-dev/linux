@@ -424,7 +424,7 @@ static int imx230_vcm_move_locked(struct imx230 *imx230, u16 pos_10bit)
 		usleep_range(1000, 1500);
 	}
 
-	imx230->cur_focus_pos = pos_10bit;
+	WRITE_ONCE(imx230->cur_focus_pos, pos_10bit);
 	return 0;
 }
 
@@ -553,6 +553,19 @@ static void imx230_update_pad_format(const struct imx230_mode *mode,
 	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
 }
 
+static int imx230_get_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct imx230 *imx230 = container_of(ctrl->handler, struct imx230, ctrls);
+
+	switch (ctrl->id) {
+	case V4L2_CID_FOCUS_ABSOLUTE:
+		ctrl->val = READ_ONCE(imx230->cur_focus_pos);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int imx230_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx230 *imx230 = container_of(ctrl->handler, struct imx230, ctrls);
@@ -567,8 +580,9 @@ static int imx230_set_ctrl(struct v4l2_ctrl *ctrl)
 					 min(imx230->exposure->default_value, max));
 	}
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		imx230->cur_focus_pos = ctrl->val;
+	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE &&
+	    (!imx230->focus_auto || !imx230->focus_auto->val))
+		WRITE_ONCE(imx230->cur_focus_pos, ctrl->val);
 
 	if (!pm_runtime_get_if_in_use(imx230->dev))
 		return 0;
@@ -603,6 +617,8 @@ static int imx230_set_ctrl(struct v4l2_ctrl *ctrl)
 			if (ctrl->val)
 				schedule_delayed_work(&imx230->af_work,
 						      msecs_to_jiffies(100));
+			else
+				cancel_delayed_work(&imx230->af_work);
 		}
 		break;
 	default:
@@ -616,6 +632,7 @@ static int imx230_set_ctrl(struct v4l2_ctrl *ctrl)
 }
 
 static const struct v4l2_ctrl_ops imx230_ctrl_ops = {
+	.g_volatile_ctrl = imx230_get_ctrl,
 	.s_ctrl = imx230_set_ctrl,
 };
 
@@ -688,6 +705,9 @@ static int imx230_init_controls(struct imx230 *imx230)
 					      IMX230_FOCUS_MIN,
 					      IMX230_FOCUS_MAX, 1,
 					      imx230->af_mid_pos);
+	if (imx230->focus_abs)
+		imx230->focus_abs->flags |= V4L2_CTRL_FLAG_VOLATILE |
+					    V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 	imx230->focus_auto = v4l2_ctrl_new_std(hdl, &imx230_ctrl_ops,
 					       V4L2_CID_FOCUS_AUTO,
 					       0, 1, 1, 1);
@@ -760,7 +780,10 @@ static void imx230_stop_streaming(struct imx230 *imx230)
 {
 	mutex_lock(&imx230->vcm_lock);
 	if (imx230->vcm_ready) {
+		u16 saved_pos = READ_ONCE(imx230->cur_focus_pos);
+
 		imx230_vcm_move_locked(imx230, imx230->af_mid_pos);
+		WRITE_ONCE(imx230->cur_focus_pos, saved_pos);
 		imx230->vcm_ready = false;
 	}
 	mutex_unlock(&imx230->vcm_lock);
