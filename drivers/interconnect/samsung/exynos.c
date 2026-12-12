@@ -7,15 +7,20 @@
  * Authors: Artur Świgoń <a.swigon@samsung.com>
  *          Sylwester Nawrocki <s.nawrocki@samsung.com>
  */
+#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/interconnect-provider.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #define EXYNOS_ICC_DEFAULT_BUS_CLK_RATIO	8
+
+static struct workqueue_struct *exynos_icc_wq;
 
 struct exynos_icc_priv {
 	struct device *dev;
@@ -25,6 +30,8 @@ struct exynos_icc_priv {
 	struct icc_node *node;
 
 	struct dev_pm_qos_request qos_req;
+	struct work_struct qos_work;
+	atomic_t target_freq;
 	u32 bus_clk_ratio;
 };
 
@@ -58,28 +65,66 @@ static struct icc_node *exynos_icc_get_parent(struct device_node *np)
 	return icc_node;
 }
 
+static s32 exynos_icc_calc_freq(struct icc_node *node,
+				struct exynos_icc_priv *priv)
+{
+	u32 bw = max(node->avg_bw, node->peak_bw);
+	u32 freq = bw / priv->bus_clk_ratio;
+
+	return min_t(u32, freq, S32_MAX);
+}
+
+static void exynos_icc_qos_work(struct work_struct *work)
+{
+	struct exynos_icc_priv *priv =
+		container_of(work, struct exynos_icc_priv, qos_work);
+	s32 freq = atomic_read(&priv->target_freq);
+	int ret;
+
+	ret = dev_pm_qos_update_request(&priv->qos_req, freq);
+	if (ret < 0)
+		dev_err(priv->dev, "failed to update PM QoS of %s to %d kHz (%d)\n",
+			priv->node->name, freq, ret);
+}
+
+static void exynos_icc_queue_qos(struct exynos_icc_priv *priv, s32 freq)
+{
+	atomic_set(&priv->target_freq, freq);
+	queue_work(exynos_icc_wq, &priv->qos_work);
+}
+
+/*
+ * Apply PM QoS updates asynchronously on an ordered high-priority workqueue
+ * rather than synchronously under icc_bw_lock. A devfreq consumer such as
+ * Panfrost calls icc_set_bw() from its ->target() while holding its own
+ * devfreq->lock (and, when triggered by thermal/sysfs QoS, its frequency QoS
+ * notifier rwsem). Invoking dev_pm_qos_update_request() on the bus provider
+ * synchronously here creates three lockdep violations:
+ *   1. AB-BA between dev_pm_qos_mtx (taken under add/remove_notifier before
+ *      freq_notifiers.rwsem) and freq_notifiers.rwsem -> devfreq->lock ->
+ *      icc_bw_lock -> dev_pm_qos_mtx.
+ *   2. Recursive down_read() on the shared min_freq_notifiers.rwsem class.
+ *   3. Recursive acquisition of the shared &devfreq->lock class (depth 0 -> 0).
+ * Deferring to exynos_icc_wq breaks all three chains while keeping bus-mif
+ * ordered before bus-int on ramp-up and after bus-int on ramp-down.
+ */
 static int exynos_generic_icc_set(struct icc_node *src, struct icc_node *dst)
 {
 	struct exynos_icc_priv *src_priv = src->data, *dst_priv = dst->data;
-	s32 src_freq = max(src->avg_bw, src->peak_bw) / src_priv->bus_clk_ratio;
-	s32 dst_freq = max(dst->avg_bw, dst->peak_bw) / dst_priv->bus_clk_ratio;
-	int ret;
+	s32 src_freq = exynos_icc_calc_freq(src, src_priv);
+	s32 dst_freq = exynos_icc_calc_freq(dst, dst_priv);
 
-	ret = dev_pm_qos_update_request(&src_priv->qos_req, src_freq);
-	if (ret < 0) {
-		dev_err(src_priv->dev, "failed to update PM QoS of %s (src)\n",
-			src->name);
-		return ret;
+	if (dst_priv == src_priv) {
+		exynos_icc_queue_qos(src_priv, src_freq);
+		return 0;
 	}
 
-	if (dst_priv == src_priv)
-		return 0;
-
-	ret = dev_pm_qos_update_request(&dst_priv->qos_req, dst_freq);
-	if (ret < 0) {
-		dev_err(dst_priv->dev, "failed to update PM QoS of %s (dst)\n",
-			dst->name);
-		return ret;
+	if (dst_freq > atomic_read(&dst_priv->target_freq)) {
+		exynos_icc_queue_qos(dst_priv, dst_freq);
+		exynos_icc_queue_qos(src_priv, src_freq);
+	} else {
+		exynos_icc_queue_qos(src_priv, src_freq);
+		exynos_icc_queue_qos(dst_priv, dst_freq);
 	}
 
 	return 0;
@@ -102,6 +147,8 @@ static int exynos_generic_icc_remove(struct platform_device *pdev)
 
 	icc_provider_deregister(&priv->provider);
 	icc_nodes_remove(&priv->provider);
+	cancel_work_sync(&priv->qos_work);
+	dev_pm_qos_remove_request(&priv->qos_req);
 
 	return 0;
 }
@@ -119,6 +166,8 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->dev = &pdev->dev;
+	INIT_WORK(&priv->qos_work, exynos_icc_qos_work);
+	atomic_set(&priv->target_freq, 0);
 	platform_set_drvdata(pdev, priv);
 
 	provider = &priv->provider;
@@ -140,7 +189,7 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
 	icc_node->name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "%pOFn",
 					bus_dev->of_node);
 	if (of_property_read_u32(bus_dev->of_node, "samsung,data-clock-ratio",
-				 &priv->bus_clk_ratio))
+				 &priv->bus_clk_ratio) || !priv->bus_clk_ratio)
 		priv->bus_clk_ratio = EXYNOS_ICC_DEFAULT_BUS_CLK_RATIO;
 
 	icc_node->data = priv;
@@ -178,8 +227,9 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
 	return 0;
 
 err_pmqos_del:
-	dev_pm_qos_remove_request(&priv->qos_req);
 	icc_nodes_remove(provider);
+	cancel_work_sync(&priv->qos_work);
+	dev_pm_qos_remove_request(&priv->qos_req);
 
 	return ret;
 }
@@ -192,7 +242,34 @@ static struct platform_driver exynos_generic_icc_driver = {
 	.probe = exynos_generic_icc_probe,
 	.remove = exynos_generic_icc_remove,
 };
-module_platform_driver(exynos_generic_icc_driver);
+
+static int __init exynos_generic_icc_init(void)
+{
+	int ret;
+
+	exynos_icc_wq = alloc_ordered_workqueue("exynos-icc",
+						WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!exynos_icc_wq)
+		return -ENOMEM;
+
+	ret = platform_driver_register(&exynos_generic_icc_driver);
+	if (ret) {
+		destroy_workqueue(exynos_icc_wq);
+		exynos_icc_wq = NULL;
+	}
+
+	return ret;
+}
+
+static void __exit exynos_generic_icc_exit(void)
+{
+	platform_driver_unregister(&exynos_generic_icc_driver);
+	destroy_workqueue(exynos_icc_wq);
+	exynos_icc_wq = NULL;
+}
+
+module_init(exynos_generic_icc_init);
+module_exit(exynos_generic_icc_exit);
 
 MODULE_DESCRIPTION("Exynos generic interconnect driver");
 MODULE_AUTHOR("Artur Świgoń <a.swigon@samsung.com>");
