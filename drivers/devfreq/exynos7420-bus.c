@@ -54,6 +54,7 @@
 
 #define EXYNOS7420_NUM_MIF_CH		4
 #define EXYNOS7420_MIF_LV_COUNT		13
+#define EXYNOS7420_MIF_MIN_SAFE_LV	MIF_LV9 /* 276 MHz, PRO 5 stock default_qos */
 #define EXYNOS7420_INT_LV_COUNT		12
 
 /* Vendor DMC_DQS_MODE2 CMOS_SE_OFFSET (exynos7420_bus.c line 4643) */
@@ -681,7 +682,7 @@ int exynos7420_hw_bus_init_once(struct device *dev)
 		dev_info(dev, "MIF/INT ASV CAL: ver=%u mif_grp=0x%03x (%u..%u uV) int_grp=0x%03x (%u..%u uV) int_ema=0x%02x\n",
 			 cal.effective_ver,
 			 m86_asv_domain_group_raw(&cal, M86_ASV_MIF),
-			 exynos7420_mif_opp_table[EXYNOS7420_MIF_LV_COUNT - 1].volt_uv,
+			 exynos7420_mif_opp_table[EXYNOS7420_MIF_MIN_SAFE_LV].volt_uv,
 			 exynos7420_mif_opp_table[0].volt_uv,
 			 m86_asv_domain_group_raw(&cal, M86_ASV_INT),
 			 exynos7420_int_table[EXYNOS7420_INT_LV_COUNT - 1].volt_uv,
@@ -995,7 +996,7 @@ static int exynos7420_int_required_mif_idx(int int_idx)
 		return MIF_LV5; /* 632 MHz for INT 560..550 MHz */
 	if (int_idx <= 7)
 		return MIF_LV6; /* 543 MHz for INT 540..400 MHz */
-	return EXYNOS7420_MIF_LV_COUNT - 1; /* Lowest MIF level for INT <= 334 MHz */
+	return EXYNOS7420_MIF_MIN_SAFE_LV; /* 276 MHz safe MIF floor for INT <= 334 MHz */
 }
 
 static int exynos7420_int_target_locked(struct exynos_bus *bus,
@@ -1492,6 +1493,14 @@ static int exynos7420_mif_target_locked(struct exynos_bus *bus,
 		return -EIO;
 	if (target_idx < 0)
 		return target_idx;
+	if (target_idx > EXYNOS7420_MIF_MIN_SAFE_LV) {
+		dev_warn_ratelimited(bus->dev,
+				     "refusing unsafe MIF LV%d (%lu Hz); safe floor is LV%d (%u kHz)\n",
+				     target_idx, target_freq,
+				     EXYNOS7420_MIF_MIN_SAFE_LV,
+				     exynos7420_mif_opp_table[EXYNOS7420_MIF_MIN_SAFE_LV].freq_khz);
+		return -EINVAL;
+	}
 	if (target_idx == old_idx) {
 		bus->curr_freq = target_freq;
 		return 0;
@@ -1851,7 +1860,7 @@ void exynos7420_adjust_opp_voltages(struct device *dev, bool is_mif)
 	int i;
 
 	if (is_mif) {
-		for (i = 0; i < EXYNOS7420_MIF_LV_COUNT; i++) {
+		for (i = 0; i <= EXYNOS7420_MIF_MIN_SAFE_LV; i++) {
 			unsigned long f = (unsigned long)exynos7420_mif_opp_table[i].freq_khz * 1000UL;
 			unsigned long u = exynos7420_mif_opp_table[i].volt_uv;
 

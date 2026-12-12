@@ -320,21 +320,11 @@
 	bus_mif_opp_table: opp-table-mif {
 		compatible = "operating-points-v2";
 
-		opp-100000000 {
-			opp-hz = /bits/ 64 <100000000>;
-			opp-microvolt = <600000>;
-			required-opps = <&int_opp_100>;
-		};
-		opp-133000000 {
-			opp-hz = /bits/ 64 <133000000>;
-			opp-microvolt = <600000>;
-			required-opps = <&int_opp_200>;
-		};
-		opp-167000000 {
-			opp-hz = /bits/ 64 <167000000>;
-			opp-microvolt = <600000>;
-			required-opps = <&int_opp_200>;
-		};
+		/*
+		 * PRO 5 stock default MIF QoS is 276 MHz (LV9, 552000/2 in
+		 * vendor exynos7_bus_mif.c). LV10..LV12 (167/133/100 MHz) were
+		 * never used in production and hang Exynos 7420, so omit them.
+		 */
 		opp-276000000 {
 			opp-hz = /bits/ 64 <276000000>;
 			opp-microvolt = <600000>;

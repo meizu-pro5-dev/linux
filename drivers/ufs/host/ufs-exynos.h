@@ -9,9 +9,6 @@
 #ifndef _UFS_EXYNOS_H_
 #define _UFS_EXYNOS_H_
 
-#include <linux/pm_qos.h>
-#include <linux/soc/samsung/exynos7420-bus-qos.h>
-
 /*
  * UNIPRO registers
  */
@@ -216,10 +213,6 @@ struct exynos_ufs {
 	const struct exynos_ufs_drv_data *drv_data;
 	struct regmap *sysreg;
 	u32 shareability_reg_offset;
-	struct device *bus_dev;
-	struct dev_pm_qos_request bus_qos_req;
-	bool bus_qos_active;
-	u32 bus_qos_khz;
 	struct icc_path *icc;
 
 	u32 opts;

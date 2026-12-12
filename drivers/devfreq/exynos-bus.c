@@ -26,6 +26,12 @@
 #include <linux/workqueue.h>
 
 #define DEFAULT_SATURATION_RATIO	40
+/*
+ * PRO 5 stock default MIF QoS floor (vendor exynos7_bus_mif.c:54:
+ * default_qos = 552000/2 = 276 MHz, MIF_LV9). Never go below 276 MHz
+ * (LV10..LV12 hang Exynos 7420).
+ */
+#define EXYNOS7420_MIF_FLOOR_KHZ	276000U
 
 #include "exynos7420-int-mif.h"
 
@@ -181,9 +187,12 @@ static void exynos_bus_boot_handoff_fn(struct work_struct *work)
 
 	if (dev_pm_qos_request_active(&bus->baseline_qos_req) &&
 	    bus->baseline_floor_khz == 1552000) {
-		bus->baseline_floor_khz = 416000;
-		dev_pm_qos_update_request(&bus->baseline_qos_req, 416000);
-		dev_info(bus->dev, "boot handoff complete: baseline floor -> 416000 kHz\n");
+		bus->baseline_floor_khz = EXYNOS7420_MIF_FLOOR_KHZ;
+		dev_pm_qos_update_request(&bus->baseline_qos_req,
+					  EXYNOS7420_MIF_FLOOR_KHZ);
+		dev_info(bus->dev,
+			 "boot handoff complete: baseline floor -> %u kHz\n",
+			 EXYNOS7420_MIF_FLOOR_KHZ);
 	}
 }
 
@@ -206,6 +215,12 @@ static ssize_t baseline_floor_khz_store(struct device *dev,
 	ret = kstrtou32(buf, 0, &val);
 	if (ret)
 		return ret;
+
+	if (bus->is_exynos7420_mif && val < EXYNOS7420_MIF_FLOOR_KHZ) {
+		dev_warn(dev, "refusing MIF baseline floor %u kHz < safe floor %u kHz\n",
+			 val, EXYNOS7420_MIF_FLOOR_KHZ);
+		return -EINVAL;
+	}
 
 	cancel_delayed_work_sync(&bus->boot_handoff_work);
 	bus->baseline_floor_khz = val;
