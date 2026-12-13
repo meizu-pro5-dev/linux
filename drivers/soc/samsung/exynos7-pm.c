@@ -424,11 +424,13 @@ static void exynos7_pm_wake(void)
 }
 
 /*
- * Bring-up: arm the watchdog with reset for the length of the sleep call.
+ * Debug option: arm the watchdog with reset for the length of the sleep call.
  * If the SoC never powers down, it resets by itself (RST_STAT bit 23); if
  * the power-down completes, the watchdog stops with the TOP domain.
+ * Disabled by default once deep sleep is proven; arm via module parameter
+ * when debugging sleep hangs.
  */
-static bool sleep_watchdog = true;
+static bool sleep_watchdog;
 module_param(sleep_watchdog, bool, 0644);
 
 /* Bring-up: run the whole sleep path but skip the firmware call. */
@@ -1117,13 +1119,7 @@ void exynos7_pm_init(void)
 	exynos7_pm_clear_stopctrl();
 	writel(0, exynos7_apollo_sram);
 
-	/*
-	 * Stage B1 bring-up safety: keep s2idle as the default mem_sleep mode
-	 * unless explicitly overridden via mem_sleep_default=deep on cmdline.
-	 * Userspace can opt into deep sleep via /sys/power/mem_sleep.
-	 */
-	if (mem_sleep_default == PM_SUSPEND_MAX)
-		mem_sleep_default = PM_SUSPEND_TO_IDLE;
+	/* Deep sleep is the default unless mem_sleep_default= says otherwise. */
 	register_syscore_ops(&exynos7_pm_syscore_ops);
 	suspend_set_ops(&exynos7_pm_ops);
 }
