@@ -17,9 +17,56 @@
 #include <linux/regmap.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pci.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include "pcie-designware.h"
+
+/* ELBI registers */
+#define PCIE_IRQ_PULSE			0x000
+#define PCIE_IRQ_RADM_PM_TO_ACK		BIT(18)
+#define PCIE_IRQ_LEVEL			0x004
+#define PCIE_IRQ_SPECIAL		0x008
+#define PCIE_IRQ_EN_PULSE		0x00c
+#define PCIE_IRQ_EN_LEVEL		0x010
+#define IRQ_MSI_ENABLE			BIT(1)
+#define PCIE_IRQ_EN_SPECIAL		0x014
+#define PCIE_SW_WAKE			0x018
+#define PCIE_BUS_EN			BIT(1)
+#define PCIE_APP_LTSSM_ENABLE		0x02c
+#define PCIE_L1_BUG_FIX_ENABLE		0x038
+#define PCIE_APP_REQ_EXIT_L1		0x040
+#define PCIE_ELBI_RDLH_LINKUP		0x074
+#define PCIE_LTSSM_STATE_MASK		0x1f
+#define PCIE_LTSSM_L0			0x0d
+#define PCIE_LTSSM_L2_IDLE		0x15
+#define PCIE_PM_DSTATE			0x088
+#define PCIE_PM_DSTATE_MASK		0x7
+#define PCIE_D0_UNINIT			0x4
+#define PCIE_CORE_RESETN_DISABLE	0x0f0
+#define PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
+#define PCIE_PCS_GLOBAL_RESET		0x130
+#define PCIE_PMA_INIT_RESET		0x134
+
+/* PMU channel-1 PHY isolation */
+#define PCIE_PMU_WIFI1_PHY_CONTROL	0x71c
+
+#define PCIE_PME_TIMEOUT_US		10000
+#define PCIE_PERST_RETRY_DELAY_MS	15
+#define PCIE_LINK_RESET_PULSE_US	20
+#define PCIE_RETRAIN_WAIT_US		20000
+
+static bool link_reset_pulse = true;
+module_param(link_reset_pulse, bool, 0644);
+MODULE_PARM_DESC(link_reset_pulse,
+		 "pulse the WAKE pin before each link training after sleep");
+
+static unsigned int retrain_tries = 10;
+module_param(retrain_tries, uint, 0644);
+MODULE_PARM_DESC(retrain_tries, "link training attempts after sleep");
 
 struct pro5_pcie {
 	struct dw_pcie pci;
@@ -28,6 +75,12 @@ struct pro5_pcie {
 	u32 sysreg_offset;
 	struct clk_bulk_data clks[12];
 	struct gpio_desc *perst, *reg_on;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_default, *pins_reset;
+	raw_spinlock_t l1_lock;
+	unsigned int l1_depth;
+	bool powered;
+	bool asleep;
 	bool msi_installed;
 };
 
@@ -126,17 +179,49 @@ static int pro5_phy_init(struct pro5_pcie *p)
 }
 
 /* 7420 uses exit-L1 guards, not the 5433 DBI sideband bit. */
+static void pro5_l1_exit_get(struct pro5_pcie *p)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&p->l1_lock, flags);
+	if (!p->l1_depth++) {
+		writel(1, p->elbi + PCIE_APP_REQ_EXIT_L1);
+		writel(0, p->elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+	}
+	raw_spin_unlock_irqrestore(&p->l1_lock, flags);
+}
+
+static void pro5_l1_exit_put(struct pro5_pcie *p)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&p->l1_lock, flags);
+	if (!--p->l1_depth) {
+		writel(1, p->elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+		writel(0, p->elbi + PCIE_APP_REQ_EXIT_L1);
+	}
+	raw_spin_unlock_irqrestore(&p->l1_lock, flags);
+}
+
+static void pro5_irq_mask_all(struct pro5_pcie *p)
+{
+	writel(0, p->elbi + PCIE_IRQ_EN_PULSE);
+	writel(0, p->elbi + PCIE_IRQ_EN_LEVEL);
+	writel(0, p->elbi + PCIE_IRQ_EN_SPECIAL);
+}
+
 static u32 pro5_read_dbi(struct dw_pcie *pci, void __iomem *base,
 			 u32 reg, size_t size)
 {
 	struct pro5_pcie *p = to_pro5(pci);
 	u32 val = ~0U;
 
-	writel(1, p->elbi + 0x40);
-	writel(0, p->elbi + 0xf4);
+	if (!p->powered)
+		return ~0U;
+
+	pro5_l1_exit_get(p);
 	dw_pcie_read(base + reg, size, &val);
-	writel(1, p->elbi + 0xf4);
-	writel(0, p->elbi + 0x40);
+	pro5_l1_exit_put(p);
 	return val;
 }
 
@@ -145,18 +230,25 @@ static void pro5_write_dbi(struct dw_pcie *pci, void __iomem *base,
 {
 	struct pro5_pcie *p = to_pro5(pci);
 
-	writel(1, p->elbi + 0x40);
-	writel(0, p->elbi + 0xf4);
+	if (!p->powered)
+		return;
+
+	pro5_l1_exit_get(p);
 	dw_pcie_write(base + reg, size, val);
-	writel(1, p->elbi + 0xf4);
-	writel(0, p->elbi + 0x40);
+	pro5_l1_exit_put(p);
 }
 
 static int pro5_link_up(struct dw_pcie *pci)
 {
-	u32 state = readl(to_pro5(pci)->elbi + 0x74) & 0x1f;
+	struct pro5_pcie *p = to_pro5(pci);
+	u32 state;
 
-	return state >= 0x0d && state <= 0x15;
+	if (!p->powered)
+		return 0;
+
+	state = readl(p->elbi + PCIE_ELBI_RDLH_LINKUP) & PCIE_LTSSM_STATE_MASK;
+
+	return state >= PCIE_LTSSM_L0 && state <= PCIE_LTSSM_L2_IDLE;
 }
 
 static int pro5_validate_inbound(struct dw_pcie *pci)
@@ -280,8 +372,9 @@ static int pro5_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
 			 int where, int size, u32 *val)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct pro5_pcie *p = to_pro5(pci);
 
-	if (PCI_SLOT(devfn)) {
+	if (PCI_SLOT(devfn) || !p->powered) {
 		*val = ~0U;
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
@@ -293,8 +386,9 @@ static int pro5_wr_own_conf(struct pci_bus *bus, unsigned int devfn,
 			 int where, int size, u32 val)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct pro5_pcie *p = to_pro5(pci);
 
-	if (PCI_SLOT(devfn))
+	if (PCI_SLOT(devfn) || !p->powered)
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	dw_pcie_write_dbi(pci, where, size, val);
 	return PCIBIOS_SUCCESSFUL;
@@ -326,12 +420,13 @@ static void pro5_power_off(void *data)
 {
 	struct pro5_pcie *p = data;
 
-	writel(0, p->elbi + 0x010);
+	pro5_irq_mask_all(p);
 	pro5_stop_link(&p->pci);
+	p->powered = false;
 	gpiod_set_value_cansleep(p->perst, 1);
 	gpiod_set_value_cansleep(p->reg_on, 0);
 	clk_bulk_disable_unprepare(2, p->clks + 10);
-	regmap_update_bits(p->pmu, 0x71c, BIT(0), 0);
+	regmap_update_bits(p->pmu, PCIE_PMU_WIFI1_PHY_CONTROL, BIT(0), 0);
 	clk_bulk_disable_unprepare(10, p->clks);
 }
 
@@ -354,6 +449,7 @@ static int pro5_probe(struct platform_device *pdev)
 	p->pci.dev = dev;
 	p->pci.ops = &pro5_ops;
 	p->pci.pp.ops = &pro5_host_ops;
+	raw_spin_lock_init(&p->l1_lock);
 	platform_set_drvdata(pdev, p);
 	if (!IS_ENABLED(CONFIG_PCI_MSI))
 		return dev_err_probe(dev, -EOPNOTSUPP, "MSI kernel support required\n");
@@ -394,6 +490,21 @@ static int pro5_probe(struct platform_device *pdev)
 	p->reg_on = devm_gpiod_get(dev, "reg-on", GPIOD_OUT_LOW);
 	if (IS_ERR(p->reg_on))
 		return dev_err_probe(dev, PTR_ERR(p->reg_on), "REG_ON missing\n");
+
+	/* Optional WAKE# pull states for the post-sleep link reset pulse. */
+	p->pinctrl = devm_pinctrl_get(dev);
+	if (!IS_ERR(p->pinctrl)) {
+		p->pins_default = pinctrl_lookup_state(p->pinctrl,
+						       PINCTRL_STATE_DEFAULT);
+		p->pins_reset = pinctrl_lookup_state(p->pinctrl, "pcie_reset");
+		if (IS_ERR(p->pins_default) || IS_ERR(p->pins_reset)) {
+			dev_info(dev, "no pcie_reset pin state, not pulsing WAKE\n");
+			p->pins_default = NULL;
+			p->pins_reset = NULL;
+		}
+	} else {
+		p->pinctrl = NULL;
+	}
 	ret = pro5_select_clock_parents(dev);
 	if (ret)
 		return ret;
@@ -439,12 +550,12 @@ static int pro5_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, pro5_power_off, p);
 	if (ret)
 		return ret;
-	writel(readl(p->elbi + 0x18) & ~BIT(1), p->elbi + 0x18);
-	writel(1, p->elbi + 0x38);
+	p->powered = true;
+	writel(readl(p->elbi + PCIE_SW_WAKE) & ~PCIE_BUS_EN,
+	       p->elbi + PCIE_SW_WAKE);
+	writel(1, p->elbi + PCIE_L1_BUG_FIX_ENABLE);
 	/* Keep interrupts masked while reading endpoint configuration space. */
-	writel(0, p->elbi + 0x0c);
-	writel(0, p->elbi + 0x10);
-	writel(0, p->elbi + 0x14);
+	pro5_irq_mask_all(p);
 	dev_info(dev, "stage 6: all endpoint IRQs masked; initialize DesignWare bridge\n");
 	/* Vendor7420 uses viewport iATU@0x900, within the4KiB DBI map.
 	 * An all-ones read makes generic DW detection select unrolled iATU
@@ -472,16 +583,220 @@ static int pro5_remove(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * Send PME_Turn_Off and wait for L23_READY following Samsung's stock
+ * exynos_pcie_send_pme_turn_off() sequence: temporarily adjust PHY settings
+ * while the PME_Turn_Off message goes out, then restore them.
+ */
+static void pro5_pme_turn_off(struct pro5_pcie *p)
+{
+	static const u16 phy_reg[] = { 0x5c, 0x4a, 0x3f, 0x15, 0x4e, 0x4f };
+	struct device *dev = p->pci.dev;
+	void __iomem *elbi = p->elbi;
+	u32 saved[ARRAY_SIZE(phy_reg)], val;
+	int i, ret;
+
+	writel(0, elbi + 0xa8);
+	writel(0, elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+	for (i = 0; i < ARRAY_SIZE(phy_reg); i++)
+		saved[i] = readl(p->phy + phy_reg[i] * 4);
+
+	writel(0x41, p->phy + phy_reg[3] * 4);
+	writel(0xe0, p->phy + phy_reg[4] * 4);
+	writel(0x28, p->phy + phy_reg[5] * 4);
+	writel(0xcd, p->phy + phy_reg[2] * 4);
+	writel(0xdf, p->phy + phy_reg[1] * 4);
+	writel(0x54, p->phy + phy_reg[0] * 4);
+
+	writel(1, elbi + PCIE_APP_REQ_EXIT_L1);
+	writel(1, elbi + 0xac);
+	writel(0x13, elbi + 0xb0);
+	writel(0x19, elbi + 0xd0);
+	writel(1, elbi + 0xa8);
+
+	ret = readl_poll_timeout_atomic(elbi + PCIE_IRQ_PULSE, val,
+					val & PCIE_IRQ_RADM_PM_TO_ACK,
+					10, PCIE_PME_TIMEOUT_US);
+	if (ret)
+		dev_warn(dev, "no PME_TO_Ack from BCM43455\n");
+	writel(0, elbi + PCIE_APP_REQ_EXIT_L1);
+
+	ret = readl_poll_timeout_atomic(elbi + PCIE_ELBI_RDLH_LINKUP, val,
+					(val & PCIE_LTSSM_STATE_MASK) ==
+					PCIE_LTSSM_L2_IDLE,
+					10, PCIE_PME_TIMEOUT_US);
+	if (ret)
+		dev_warn(dev, "link did not reach L23_READY: %#x\n", val);
+
+	for (i = 0; i < ARRAY_SIZE(phy_reg); i++)
+		writel(saved[i], p->phy + phy_reg[i] * 4);
+}
+
+static void pro5_phy_power_on(struct pro5_pcie *p)
+{
+	regmap_update_bits(p->pmu, PCIE_PMU_WIFI1_PHY_CONTROL, BIT(0), BIT(0));
+	writel(readl(p->phy + 0x15 * 4) & ~(0xf << 3), p->phy + 0x15 * 4);
+	writel(0, p->phy + 0x4e * 4);
+	writel(0, p->phy + 0x4f * 4);
+}
+
+/*
+ * Stock Exynos 7420 "link reset by using wake pin": pull WAKE# (gpg2-2) down
+ * for 20 us and release it before training the link after deep sleep.
+ */
+static void pro5_link_reset_pulse(struct pro5_pcie *p)
+{
+	if (!link_reset_pulse || !p->pinctrl || !p->pins_reset)
+		return;
+
+	pinctrl_select_state(p->pinctrl, p->pins_reset);
+	udelay(PCIE_LINK_RESET_PULSE_US);
+	pinctrl_select_state(p->pinctrl, p->pins_default);
+}
+
+static int pro5_pcie_retrain(struct pro5_pcie *p)
+{
+	struct dw_pcie *pci = &p->pci;
+	struct device *dev = pci->dev;
+	void __iomem *elbi = p->elbi;
+	unsigned int tries = max(retrain_tries, 1U);
+	unsigned int i;
+	u32 val, dstate;
+	u16 link_ctl;
+	u8 cap;
+	int ret;
+
+	for (i = 0; i < tries; i++) {
+		if (i) {
+			gpiod_set_value_cansleep(p->perst, 1);
+			writel(0, elbi + PCIE_APP_LTSSM_ENABLE);
+			msleep(PCIE_PERST_RETRY_DELAY_MS);
+		}
+
+		pro5_link_reset_pulse(p);
+		gpiod_set_value_cansleep(p->perst, 0);
+		usleep_range(18000, 20000);
+
+		writel(1, elbi + PCIE_APP_REQ_EXIT_L1_MODE);
+		writel(1, elbi + PCIE_CORE_RESETN_DISABLE);
+		ret = regmap_update_bits(p->cmu, 0, BIT(0), BIT(0));
+		if (!ret)
+			ret = pro5_phy_init(p);
+		if (ret) {
+			dev_warn(dev, "attempt %u: PHY init failed: %d\n",
+				 i + 1, ret);
+			continue;
+		}
+
+		writel(readl(elbi + PCIE_SW_WAKE) & ~PCIE_BUS_EN,
+		       elbi + PCIE_SW_WAKE);
+		writel(1, elbi + PCIE_L1_BUG_FIX_ENABLE);
+		pro5_irq_mask_all(p);
+
+		/*
+		 * Restores root port DBI, bus numbers, MSI target/masks, and
+		 * inbound/outbound iATU (3 GiB DRAM identity aperture).
+		 */
+		ret = dw_pcie_setup_rc(&pci->pp);
+		if (ret) {
+			dev_warn(dev, "attempt %u: dw_pcie_setup_rc failed: %d\n",
+				 i + 1, ret);
+			continue;
+		}
+
+		cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+		if (cap) {
+			link_ctl = dw_pcie_readw_dbi(pci, cap + PCI_EXP_LNKCTL);
+			dw_pcie_writew_dbi(pci, cap + PCI_EXP_LNKCTL,
+					   link_ctl & ~PCI_EXP_LNKCTL_ASPMC);
+		}
+
+		writel(1, elbi + PCIE_APP_LTSSM_ENABLE);
+		ret = readl_poll_timeout(elbi + PCIE_ELBI_RDLH_LINKUP, val,
+					 (val & PCIE_LTSSM_STATE_MASK) >= PCIE_LTSSM_L0 &&
+					 (val & PCIE_LTSSM_STATE_MASK) <= PCIE_LTSSM_L2_IDLE,
+					 100, PCIE_RETRAIN_WAIT_US);
+		/* A link that immediately drops into D0_UNINIT is not up. */
+		usleep_range(1000, 1100);
+		dstate = readl(elbi + PCIE_PM_DSTATE) & PCIE_PM_DSTATE_MASK;
+		if (!ret && dstate != PCIE_D0_UNINIT) {
+			writel(readl(elbi + PCIE_IRQ_SPECIAL),
+			       elbi + PCIE_IRQ_SPECIAL);
+			writel(readl(elbi + PCIE_IRQ_LEVEL),
+			       elbi + PCIE_IRQ_LEVEL);
+			writel(readl(elbi + PCIE_IRQ_PULSE),
+			       elbi + PCIE_IRQ_PULSE);
+			writel(IRQ_MSI_ENABLE, elbi + PCIE_IRQ_EN_LEVEL);
+			dev_info(dev, "link trained on attempt %u, LTSSM %#x D%u\n",
+				 i + 1, val & PCIE_LTSSM_STATE_MASK, dstate);
+			return 0;
+		}
+		dev_warn(dev,
+			 "attempt %u: link not up, LINKUP %#x DSTATE %#x IRQ %#x/%#x/%#x\n",
+			 i + 1, readl(elbi + PCIE_ELBI_RDLH_LINKUP),
+			 readl(elbi + PCIE_PM_DSTATE),
+			 readl(elbi + PCIE_IRQ_PULSE),
+			 readl(elbi + PCIE_IRQ_LEVEL),
+			 readl(elbi + PCIE_IRQ_SPECIAL));
+	}
+
+	return -ETIMEDOUT;
+}
+
+/*
+ * System sleep follows stock Exynos 7420: send PME_Turn_Off, hold PERST#
+ * asserted through sleep, and leave REG_ON (gpf5-6, CON_PDN=PREV) and clocks
+ * untouched so BCM43455C0 retains its firmware and Wi-Fi association for
+ * WoWLAN (gpa2-3). True SYS_SLEEP cuts FSYS1 itself; s2idle keeps L0 intact.
+ */
 static int pro5_pcie_suspend_noirq(struct device *dev)
 {
-	/* Retain PCIe root complex, clocks, and L0 link state during s2idle to
-	 * prevent AXI bus hang or lost link on BCM4356 endpoint.
-	 */
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	if (pro5_link_up(&p->pci))
+		pro5_pme_turn_off(p);
+
+	gpiod_set_value_cansleep(p->perst, 1);
+	writel(0, p->elbi + PCIE_APP_LTSSM_ENABLE);
+	pro5_irq_mask_all(p);
+	p->asleep = true;
+	dev_info(dev, "link held in reset for sleep\n");
 	return 0;
 }
 
 static int pro5_pcie_resume_noirq(struct device *dev)
 {
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+	int ret;
+
+	if (!p->asleep)
+		return 0;
+	p->asleep = false;
+
+	/* Clear the PME_Turn_Off request left set by suspend_noirq. */
+	writel(0, p->elbi + 0xa8);
+	pro5_phy_power_on(p);
+	pro5_irq_mask_all(p);
+
+	ret = pro5_pcie_retrain(p);
+	if (ret) {
+		/*
+		 * Keep controller powered with PERST# asserted and LTSSM off:
+		 * root port config accesses stay safe (no SError) and the
+		 * endpoint is reported absent through pro5_link_up().
+		 */
+		dev_err(dev, "link did not come back after sleep: %d\n", ret);
+		gpiod_set_value_cansleep(p->perst, 1);
+		writel(0, p->elbi + PCIE_APP_LTSSM_ENABLE);
+		pro5_irq_mask_all(p);
+		return 0;
+	}
+
+	dw_pcie_wait_for_link(&p->pci);
+	dev_info(dev, "link up again after sleep\n");
 	return 0;
 }
 
@@ -504,12 +819,12 @@ static struct platform_driver pro5_driver = {
 		.pm = &pro5_pcie_pm_ops,
 	},
 };
-static void quirk_pro5_bcm4356_skip_bus_pm(struct pci_dev *pdev)
+static void quirk_pro5_bcm43455_skip_bus_pm(struct pci_dev *pdev)
 {
 	pdev->skip_bus_pm = true;
 }
-DECLARE_PCI_FIXUP_SUSPEND(PCI_VENDOR_ID_BROADCOM, 0x43ab, quirk_pro5_bcm4356_skip_bus_pm);
-DECLARE_PCI_FIXUP_SUSPEND(PCI_VENDOR_ID_BROADCOM, 0x4356, quirk_pro5_bcm4356_skip_bus_pm);
+DECLARE_PCI_FIXUP_SUSPEND(PCI_VENDOR_ID_BROADCOM, 0x43ab, quirk_pro5_bcm43455_skip_bus_pm);
+DECLARE_PCI_FIXUP_SUSPEND(PCI_VENDOR_ID_BROADCOM, 0x4356, quirk_pro5_bcm43455_skip_bus_pm);
 
 module_platform_driver(pro5_driver);
 MODULE_LICENSE("GPL");
