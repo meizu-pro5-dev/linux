@@ -3,7 +3,7 @@
  * Samsung Exynos7420 Meizu PRO 5 (m86) ASoC machine driver
  *
  * Copyright (C) 2026 Antigravity Project
- * Author: Pair Programmer <kophapro@gmail.com>
+ * Author: 404698-FDU <404698-FDU@users.noreply.github.com>
  *
  * Audio topology:
  *   - Primary PCM (hw:x,0): AP I2S1 <-> ES705 DSP (DHWPT) <-> WM8998 AIF1
@@ -810,6 +810,6 @@ static struct platform_driver m86_audio_driver = {
 };
 module_platform_driver(m86_audio_driver);
 
-MODULE_AUTHOR("Pair Programmer <kophapro@gmail.com>");
+MODULE_AUTHOR("404698-FDU <404698-FDU@users.noreply.github.com>");
 MODULE_DESCRIPTION("ALSA SoC Meizu PRO 5 Audio Support");
 MODULE_LICENSE("GPL");
