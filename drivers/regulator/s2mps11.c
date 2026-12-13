@@ -1731,6 +1731,65 @@ out:
 	return ret;
 }
 
+static void s2mps11_pmic_shutdown(struct platform_device *pdev)
+{
+	struct sec_pmic_dev *iodev = dev_get_drvdata(pdev->dev.parent);
+	struct s2mps11_info *s2mps11 = platform_get_drvdata(pdev);
+	unsigned int i, val, restored = 0;
+	int ret;
+
+	if (!s2mps11 || !iodev || s2mps11->dev_type != S2MPS15X)
+		return;
+
+	/*
+	 * S2MPS15 regulator OPMODE bits survive warm reset. Restore every
+	 * active OPMODE_STANDBY (0x40) rail back to OPMODE_ON (0xC0) before
+	 * reboot/shutdown so older recovery kernels (e.g. TWRP with strict
+	 * BUCK6/LDO10 0xf8/0xd4 handoff checks) probe cleanly across warm
+	 * reboots.
+	 */
+	for (i = 0; i < ARRAY_SIZE(s2mps15_regulators); i++) {
+		const struct regulator_desc *desc = &s2mps15_regulators[i];
+		bool is_cpu = (desc->id == S2MPS15_BUCK2 ||
+			       desc->id == S2MPS15_BUCK3);
+
+		if (!test_and_clear_bit(desc->id, s2mps11->suspend_state))
+			continue;
+
+		if (is_cpu)
+			mutex_lock(&s2mps11->m86_cpu_lock);
+
+		ret = regmap_read(iodev->regmap_pmic, desc->enable_reg, &val);
+		if (!ret && (val & desc->enable_mask) == S2MPS15_ENABLE_SUSPEND) {
+			ret = regmap_update_bits(iodev->regmap_pmic,
+						 desc->enable_reg,
+						 desc->enable_mask,
+						 desc->enable_mask);
+			if (!ret) {
+				restored++;
+				if (is_cpu) {
+					unsigned int idx =
+						desc->id == S2MPS15_BUCK2 ? 0 : 1;
+
+					s2mps11->m86_cpu_ctrl[idx] =
+						(val & ~desc->enable_mask) |
+						desc->enable_mask;
+				}
+			}
+			if (desc->id == S2MPS15_LDO8)
+				WRITE_ONCE(s2mps11->ldo8_ctrl_cache, -1);
+		}
+
+		if (is_cpu)
+			mutex_unlock(&s2mps11->m86_cpu_lock);
+	}
+
+	if (restored)
+		dev_info(&pdev->dev,
+			 "restored %u S2MPS15 standby rails to OPMODE_ON for reboot/shutdown\n",
+			 restored);
+}
+
 static const struct platform_device_id s2mps11_pmic_id[] = {
 	{ "s2mps11-regulator", S2MPS11X},
 	{ "s2mps13-regulator", S2MPS13X},
@@ -1747,6 +1806,7 @@ static struct platform_driver s2mps11_pmic_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s2mps11_pmic_probe,
+	.shutdown = s2mps11_pmic_shutdown,
 	.id_table = s2mps11_pmic_id,
 };
 
