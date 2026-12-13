@@ -450,7 +450,7 @@ static int panfrost_device_suspend(struct device *dev)
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 
-	if (!panfrost_job_is_idle(pfdev))
+	if (!panfrost_job_is_idle(pfdev) || atomic_read(&pfdev->reset.pending))
 		return -EBUSY;
 
 	panfrost_devfreq_suspend(pfdev);
@@ -477,5 +477,13 @@ static int panfrost_device_suspend(struct device *dev)
 	return 0;
 }
 
-EXPORT_GPL_RUNTIME_DEV_PM_OPS(panfrost_pm_ops, panfrost_device_suspend,
-			      panfrost_device_resume, NULL);
+/*
+ * EXPORT_GPL_RUNTIME_DEV_PM_OPS() omits SYSTEM_SLEEP_PM_OPS() in Linux 6.6
+ * (unlike DEFINE_RUNTIME_DEV_PM_OPS()), leaving .suspend/.resume NULL so
+ * genpd_suspend_noirq() powers off pd-g3d while Panfrost stays RPM_ACTIVE.
+ * Wire pm_runtime_force_{suspend,resume} explicitly as in upstream 6.8+.
+ */
+EXPORT_GPL_DEV_PM_OPS(panfrost_pm_ops) = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	RUNTIME_PM_OPS(panfrost_device_suspend, panfrost_device_resume, NULL)
+};
