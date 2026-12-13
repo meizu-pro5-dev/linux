@@ -21,12 +21,15 @@
 #include <linux/rcupdate.h>
 #include <linux/reboot.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
 #include <linux/smp.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 #include <linux/soc/samsung/exynos7420-bus-qos.h>
 #include <linux/soc/samsung/exynos7420-asv-cal.h>
 #include <linux/soc/samsung/exynos7420-asv.h>
+#include <linux/soc/samsung/exynos7420-cpu-clk.h>
 #include <linux/soc/samsung/exynos7420-cpuidle.h>
 #include <linux/soc/samsung/exynos7420-tmu.h>
 
@@ -43,6 +46,7 @@ struct m86_cluster {
 	struct freq_qos_request qos;
 	bool qos_live, cooling_ready;
 	struct mutex lock;
+	unsigned int boot_idx;
 	unsigned int cur_khz;
 	unsigned int cur_uv;
 	unsigned int cur_bus_qos;
@@ -55,8 +59,9 @@ struct m86_coord {
 	struct regmap *ema; /* Existing shared SYSREG regmap. */
 	struct clk *fin, *mif;
 	struct notifier_block tmu_nb;
+	struct notifier_block pm_nb;
 	struct delayed_work thermal_work;
-	bool faulted, registered;
+	bool faulted, registered, suspending;
 	struct mutex bus_lock;
 	unsigned int required_bus_qos;
 	struct device *bus_dev;
@@ -195,17 +200,33 @@ struct m86_rate_on_cpu_arg {
 	unsigned int khz;
 };
 
-static int set_rate_on_atlas_cb(void *data)
+static int set_rate_on_cluster_cb(void *data)
 {
 	struct m86_rate_on_cpu_arg *arg = data;
+	bool is_atlas = arg->c == &coordinator->cluster[0];
 	int ret;
 
-	exynos7420_atlas_cpd_inhibit();
+	if (is_atlas)
+		exynos7420_atlas_cpd_inhibit();
 	mutex_lock(&arg->c->lock);
 	ret = set_rate_checked(arg->c, arg->khz);
 	mutex_unlock(&arg->c->lock);
-	exynos7420_atlas_cpd_allow();
+	if (is_atlas)
+		exynos7420_atlas_cpd_allow();
 	return ret;
+}
+
+/*
+ * True only when the current task is scheduler-pinned inside @cpus and cannot
+ * migrate to the other cluster across mutex_lock / usleep_range / I2C sleeps
+ * (e.g. sugov kthreads bound via kthread_bind_mask, or per-CPU kworkers from
+ * smp_call_on_cpu). Unpinned callers must dispatch via smp_call_on_cpu so the
+ * target cluster cannot enter C2/USE_L2QACTIVE mid-transition.
+ */
+static bool current_pinned_to_cluster(const struct cpumask *cpus)
+{
+	return (current->flags & PF_NO_SETAFFINITY) &&
+	       cpumask_subset(current->cpus_ptr, cpus);
 }
 
 static int throttle_cluster_safe(struct m86_cluster *c, unsigned int ci,
@@ -213,13 +234,13 @@ static int throttle_cluster_safe(struct m86_cluster *c, unsigned int ci,
 {
 	int r;
 
-	if (!ci && !cpumask_test_cpu(raw_smp_processor_id(), &c->cpus)) {
+	if (!current_pinned_to_cluster(&c->cpus)) {
 		struct m86_rate_on_cpu_arg arg = { .c = c, .khz = khz };
 		unsigned int cpu;
 
 		r = -EHOSTDOWN;
 		for_each_cpu_and(cpu, &c->cpus, cpu_online_mask) {
-			r = smp_call_on_cpu(cpu, set_rate_on_atlas_cb,
+			r = smp_call_on_cpu(cpu, set_rate_on_cluster_cb,
 					    &arg, false);
 			if (r != -ENXIO)
 				break;
@@ -381,6 +402,10 @@ static int m86_target_local(struct cpufreq_policy *policy, unsigned int index)
 		return -EINVAL;
 	target = c->opp[index].khz;
 	mutex_lock(&c->lock);
+	if (READ_ONCE(d->suspending)) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
 	if (c->cur_khz == target) {
 		mutex_unlock(&c->lock);
 		return 0;
@@ -551,11 +576,10 @@ static int m86_target(struct cpufreq_policy *policy, unsigned int index)
 {
 	struct m86_coord *d = coordinator;
 	struct m86_cluster *c = policy->driver_data;
-	unsigned int ci = c == &d->cluster[1];
 
 	if (index >= c->nr)
 		return -EINVAL;
-	if (!ci && !cpumask_test_cpu(raw_smp_processor_id(), &c->cpus)) {
+	if (!current_pinned_to_cluster(&c->cpus)) {
 		struct m86_target_on_cpu_arg arg = {
 			.policy = policy,
 			.index = index,
@@ -564,6 +588,10 @@ static int m86_target(struct cpufreq_policy *policy, unsigned int index)
 		int ret = -EAGAIN;
 
 		mutex_lock(&c->lock);
+		if (READ_ONCE(d->suspending)) {
+			mutex_unlock(&c->lock);
+			return 0;
+		}
 		if (c->cur_khz == target) {
 			mutex_unlock(&c->lock);
 			return 0;
@@ -571,10 +599,10 @@ static int m86_target(struct cpufreq_policy *policy, unsigned int index)
 		mutex_unlock(&c->lock);
 
 		/*
-		 * Dispatch cross-cluster Atlas DVFS transitions (sysfs limits,
-		 * thermal QoS, cross-cluster sugov) onto an online Atlas core
-		 * via normal scheduler wakeup so CMU_ATLAS and ATLAS_PLL are
-		 * never accessed from Apollo while Atlas is in CPD.
+		 * Dispatch cross-cluster DVFS transitions onto an online core
+		 * in the target cluster so neither CMU_ATLAS (during CPD) nor
+		 * CMU_APOLLO (during all-Apollo C2/USE_L2QACTIVE) is accessed
+		 * remotely while its cluster clock is gated.
 		 */
 		for_each_cpu_and(cpu, policy->cpus, cpu_online_mask) {
 			ret = smp_call_on_cpu(cpu, m86_target_on_cpu_cb,
@@ -816,10 +844,300 @@ static int m86_tmu_notify(struct notifier_block *nb, unsigned long event,
 {
 	struct m86_coord *d = container_of(nb, struct m86_coord, tmu_nb);
 
-	if (!READ_ONCE(d->faulted))
+	if (!READ_ONCE(d->faulted) && !READ_ONCE(d->suspending))
 		mod_delayed_work(system_wq, &d->thermal_work, 0);
 
 	return NOTIFY_OK;
+}
+
+struct m86_pm_cluster_arg {
+	struct m86_coord *d;
+	unsigned int ci;
+	bool resume;
+};
+
+static int m86_park_cluster_local(struct m86_coord *d, unsigned int ci)
+{
+	struct m86_cluster *c = &d->cluster[ci];
+	unsigned int idx = c->boot_idx;
+	unsigned int target_khz = c->opp[idx].khz;
+	unsigned int target_uv = c->opp[idx].uv;
+	unsigned int target_bus = c->opp[idx].bus_qos;
+	unsigned long old_hz;
+	int old_uv, ret = 0;
+
+	if (!ci)
+		exynos7420_atlas_cpd_inhibit();
+	mutex_lock(&c->lock);
+
+	old_hz = c->cur_khz ? (unsigned long)c->cur_khz * 1000UL : clk_get_rate(c->clk);
+	old_uv = c->cur_uv ? (int)c->cur_uv : regulator_get_voltage(c->supply);
+	if (!old_hz || old_uv <= 0) {
+		ret = old_uv < 0 ? old_uv : -EIO;
+		goto out;
+	}
+
+	if (target_khz * 1000UL < old_hz) {
+		ret = set_rate_checked(c, target_khz);
+		if (ret)
+			goto out;
+		ret = set_voltage_ema(d, ci, target_uv);
+		if (ret)
+			goto out;
+		mutex_lock(&d->bus_lock);
+		c->cur_bus_qos = target_bus;
+		{
+			unsigned int max_bus = max(target_bus,
+						   d->cluster[1 - ci].cur_bus_qos);
+
+			if (max_bus < d->cur_bus_qos) {
+				d->cur_bus_qos = max_bus;
+				WRITE_ONCE(d->required_bus_qos, max_bus);
+				if (d->bus_qos_active)
+					dev_pm_qos_update_request(&d->bus_qos_req, max_bus);
+			}
+		}
+		mutex_unlock(&d->bus_lock);
+	} else if (target_khz * 1000UL > old_hz) {
+		unsigned int old_c_bus = c->cur_bus_qos;
+		unsigned int old_d_bus = d->cur_bus_qos;
+
+		mutex_lock(&d->bus_lock);
+		c->cur_bus_qos = target_bus;
+		{
+			unsigned int max_bus = max(target_bus,
+						   d->cluster[1 - ci].cur_bus_qos);
+
+			if (max_bus > d->cur_bus_qos) {
+				if (d->bus_qos_active)
+					dev_pm_qos_update_request(&d->bus_qos_req, max_bus);
+				d->cur_bus_qos = max_bus;
+				WRITE_ONCE(d->required_bus_qos, max_bus);
+			}
+		}
+		mutex_unlock(&d->bus_lock);
+
+		ret = fixed_bus_floor(d);
+		if (ret) {
+			mutex_lock(&d->bus_lock);
+			c->cur_bus_qos = old_c_bus;
+			if (d->cur_bus_qos != old_d_bus) {
+				d->cur_bus_qos = old_d_bus;
+				WRITE_ONCE(d->required_bus_qos, old_d_bus);
+				if (d->bus_qos_active)
+					dev_pm_qos_update_request(&d->bus_qos_req, old_d_bus);
+			}
+			mutex_unlock(&d->bus_lock);
+			goto out;
+		}
+
+		ret = set_voltage_ema(d, ci, target_uv);
+		if (ret)
+			goto out;
+		ret = set_rate_checked(c, target_khz);
+		if (ret)
+			goto out;
+	} else {
+		if ((unsigned int)old_uv != target_uv)
+			ret = set_voltage_ema(d, ci, target_uv);
+		else
+			ret = set_ema(d, ci, target_uv);
+		if (ret)
+			goto out;
+		mutex_lock(&d->bus_lock);
+		c->cur_bus_qos = target_bus;
+		mutex_unlock(&d->bus_lock);
+	}
+
+	c->cur_khz = target_khz;
+	c->cur_uv = target_uv;
+out:
+	mutex_unlock(&c->lock);
+	if (!ci)
+		exynos7420_atlas_cpd_allow();
+	return ret;
+}
+
+static int m86_resync_cluster_local(struct m86_coord *d, unsigned int ci)
+{
+	struct m86_cluster *c = &d->cluster[ci];
+	unsigned long hw_hz;
+	int hw_uv, ret = 0;
+	unsigned int j, target_idx = c->boot_idx;
+	bool matched = false;
+
+	if (!ci)
+		exynos7420_atlas_cpd_inhibit();
+	mutex_lock(&c->lock);
+
+	hw_hz = clk_get_rate(c->clk);
+	hw_uv = regulator_get_voltage(c->supply);
+	dev_info(d->dev, "S2R resume cluster=%s hw_hz=%lu hw_uv=%d boot_khz=%u boot_uv=%u\n",
+		 ci ? "apollo" : "atlas", hw_hz, hw_uv,
+		 c->opp[c->boot_idx].khz, c->opp[c->boot_idx].uv);
+
+	if (hw_uv <= 0) {
+		ret = hw_uv ?: -EIO;
+		goto out;
+	}
+
+	for (j = 0; j < c->nr; j++) {
+		if (hw_hz == (unsigned long)c->opp[j].khz * 1000UL) {
+			target_idx = j;
+			matched = true;
+			break;
+		}
+	}
+
+	if (matched) {
+		unsigned int target_uv = c->opp[target_idx].uv;
+		unsigned int target_bus = c->opp[target_idx].bus_qos;
+
+		mutex_lock(&d->bus_lock);
+		c->cur_bus_qos = target_bus;
+		{
+			unsigned int max_bus = max(target_bus,
+						   d->cluster[1 - ci].cur_bus_qos);
+
+			if (max_bus != d->cur_bus_qos) {
+				d->cur_bus_qos = max_bus;
+				WRITE_ONCE(d->required_bus_qos, max_bus);
+				if (d->bus_qos_active)
+					dev_pm_qos_update_request(&d->bus_qos_req, max_bus);
+			}
+		}
+		mutex_unlock(&d->bus_lock);
+
+		if ((unsigned int)hw_uv != target_uv)
+			ret = set_voltage_ema(d, ci, target_uv);
+		else
+			ret = set_ema(d, ci, target_uv);
+		if (!ret) {
+			c->cur_khz = c->opp[target_idx].khz;
+			c->cur_uv = target_uv;
+		}
+	} else {
+		unsigned int boot_khz = c->opp[c->boot_idx].khz;
+		unsigned int boot_uv = c->opp[c->boot_idx].uv;
+		unsigned int boot_bus = c->opp[c->boot_idx].bus_qos;
+		unsigned int safe_uv = max_t(unsigned int, hw_uv, boot_uv);
+
+		dev_warn(d->dev, "S2R resume cluster=%s unknown hw_hz=%lu, re-parking to %u kHz (%u uV)\n",
+			 ci ? "apollo" : "atlas", hw_hz, boot_khz, boot_uv);
+
+		mutex_lock(&d->bus_lock);
+		c->cur_bus_qos = boot_bus;
+		{
+			unsigned int max_bus = max(boot_bus,
+						   d->cluster[1 - ci].cur_bus_qos);
+
+			if (max_bus > d->cur_bus_qos) {
+				if (d->bus_qos_active)
+					dev_pm_qos_update_request(&d->bus_qos_req, max_bus);
+				d->cur_bus_qos = max_bus;
+				WRITE_ONCE(d->required_bus_qos, max_bus);
+			}
+		}
+		mutex_unlock(&d->bus_lock);
+
+		ret = set_voltage_ema(d, ci, safe_uv);
+		if (!ret)
+			ret = set_rate_checked(c, boot_khz);
+		if (!ret && safe_uv != boot_uv)
+			ret = set_voltage_ema(d, ci, boot_uv);
+		if (!ret) {
+			c->cur_khz = boot_khz;
+			c->cur_uv = boot_uv;
+		}
+	}
+
+out:
+	mutex_unlock(&c->lock);
+	if (!ci)
+		exynos7420_atlas_cpd_allow();
+	return ret;
+}
+
+static int m86_pm_cluster_cb(void *data)
+{
+	struct m86_pm_cluster_arg *arg = data;
+
+	return arg->resume ? m86_resync_cluster_local(arg->d, arg->ci)
+			   : m86_park_cluster_local(arg->d, arg->ci);
+}
+
+static int m86_pm_call_cluster(struct m86_coord *d, unsigned int ci, bool resume)
+{
+	struct m86_cluster *c = &d->cluster[ci];
+	struct m86_pm_cluster_arg arg = { .d = d, .ci = ci, .resume = resume };
+	unsigned int cpu;
+	int ret = -EHOSTDOWN;
+
+	if (!current_pinned_to_cluster(&c->cpus)) {
+		for_each_cpu_and(cpu, &c->cpus, cpu_online_mask) {
+			ret = smp_call_on_cpu(cpu, m86_pm_cluster_cb, &arg, false);
+			if (ret != -ENXIO)
+				return ret;
+			ret = -EHOSTDOWN;
+		}
+		return ret;
+	}
+
+	return m86_pm_cluster_cb(&arg);
+}
+
+static int m86_pm_notify(struct notifier_block *nb, unsigned long event,
+			 void *data)
+{
+	struct m86_coord *d = container_of(nb, struct m86_coord, pm_nb);
+	unsigned int ci;
+	int ret;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (READ_ONCE(d->faulted))
+			return NOTIFY_DONE;
+		WRITE_ONCE(d->suspending, true);
+		cancel_delayed_work_sync(&d->thermal_work);
+		for (ci = 0; ci < 2; ci++) {
+			ret = m86_pm_call_cluster(d, ci, false);
+			if (ret && ret != -EHOSTDOWN) {
+				dev_err(d->dev, "S2R suspend park failed cluster=%s ret=%d\n",
+					ci ? "apollo" : "atlas", ret);
+				WRITE_ONCE(d->suspending, false);
+				mod_delayed_work(system_wq, &d->thermal_work, 0);
+				return notifier_from_errno(ret);
+			}
+		}
+		return NOTIFY_OK;
+
+	case PM_POST_SUSPEND:
+		exynos7420_cpu_clk_invalidate();
+		if (!READ_ONCE(d->faulted)) {
+			for (ci = 0; ci < 2; ci++) {
+				ret = m86_pm_call_cluster(d, ci, true);
+				if (ret && ret != -EHOSTDOWN)
+					dev_err(d->dev, "S2R resume resync failed cluster=%s ret=%d\n",
+						ci ? "apollo" : "atlas", ret);
+			}
+		}
+		WRITE_ONCE(d->suspending, false);
+		cpus_read_lock();
+		for (ci = 0; ci < 2; ci++) {
+			unsigned int cpu = cpumask_any_and(&d->cluster[ci].cpus,
+							   cpu_online_mask);
+
+			if (cpu < nr_cpu_ids)
+				cpufreq_update_policy(cpu);
+		}
+		cpus_read_unlock();
+		if (!READ_ONCE(d->faulted))
+			mod_delayed_work(system_wq, &d->thermal_work, 0);
+		return NOTIFY_OK;
+
+	default:
+		return NOTIFY_DONE;
+	}
 }
 
 static void monitor(struct work_struct *work)
@@ -829,6 +1147,10 @@ static void monitor(struct work_struct *work)
 	int temp, ret;
 
 	mutex_lock(&d->lock);
+	if (READ_ONCE(d->suspending)) {
+		mutex_unlock(&d->lock);
+		return;
+	}
 	ret = temperature(d, &temp, true);
 	if (ret) {
 		dev_warn_ratelimited(d->dev, "thermal monitor: temperature read jitter ret=%d, retrying\n", ret);
@@ -903,7 +1225,7 @@ static void monitor(struct work_struct *work)
 	 * be lifted: the TMU has no trip below 60 C to wake this work again.
 	 * The 65 C rise trip restarts polling through the notifier.
 	 */
-	if (!d->faulted &&
+	if (!d->faulted && !READ_ONCE(d->suspending) &&
 	    (temp >= 57000 ||
 	     caps[0] < d->cluster[0].max_khz || caps[1] < d->cluster[1].max_khz))
 		schedule_delayed_work(&d->thermal_work, msecs_to_jiffies(250));
@@ -1169,6 +1491,7 @@ static int m86_probe(struct platform_device *pdev)
 		for (j = 0; j < c->nr; j++)
 			if (clk_get_rate(c->clk) == c->opp[j].khz * 1000UL && uv == c->opp[j].uv) {
 				known = true;
+				c->boot_idx = j;
 				c->cur_bus_qos = c->opp[j].bus_qos;
 			}
 		if (!known)
@@ -1237,6 +1560,12 @@ static int m86_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "bootstrap cpufreq registration at source line %u\n", __LINE__);
 	}
 	d->registered = true;
+	d->pm_nb.notifier_call = m86_pm_notify;
+	ret = register_pm_notifier(&d->pm_nb);
+	if (ret) {
+		dev_warn(d->dev, "PM notifier registration failed (%d)\n", ret);
+		d->pm_nb.notifier_call = NULL;
+	}
 	schedule_delayed_work(&d->thermal_work, 0);
 	return 0;
 }
@@ -1246,6 +1575,8 @@ static int m86_remove(struct platform_device *pdev)
 	struct m86_coord *d = platform_get_drvdata(pdev);
 	int atlas_ret, apollo_ret;
 
+	if (d->pm_nb.notifier_call)
+		unregister_pm_notifier(&d->pm_nb);
 	m86_tmu_notifier_release(d);
 	mutex_lock(&d->lock);
 	d->faulted = true;

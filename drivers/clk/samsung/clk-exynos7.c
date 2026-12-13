@@ -103,16 +103,16 @@ PNAME(mout_aclk_bus0_532_p) = { "mout_topc_bus0_pll_half",
 	"ffac_topc_bus0_half_div4", "ffac_topc_bus1_pll_div4",
 	"ffac_topc_cc_pll_div4", "ffac_topc_mfc_pll_div4" };
 
+/*
+ * Do not save/restore CC_PLL, BUS0_PLL, BUS1_DPLL, or MFC_PLL in
+ * topc_clk_regs[]: the boot firmware has already locked those live system
+ * PLLs before resuming Linux, and rewriting their CON0 registers in
+ * syscore_resume() while TOPC muxes are still routed to them unlocks the
+ * PLLs and stalls the SoC. Keep AUD_PLL_LOCK/CON1/CON0 (d09c9a3fb) since
+ * AUD_PLL is not restored by S-Boot.
+ */
 static const unsigned long topc_clk_regs[] __initconst = {
-	CC_PLL_LOCK,
-	BUS0_PLL_LOCK,
-	BUS1_DPLL_LOCK,
-	MFC_PLL_LOCK,
 	AUD_PLL_LOCK,
-	CC_PLL_CON0,
-	BUS0_PLL_CON0,
-	BUS1_DPLL_CON0,
-	MFC_PLL_CON0,
 	AUD_PLL_CON1,
 	AUD_PLL_CON0,
 	MUX_SEL_TOPC0,
@@ -693,23 +693,30 @@ CLK_OF_DECLARE(exynos7_clk_topc, "samsung,exynos7-clock-topc",
 #define MUX_SEL_TOP00			0x0200
 #define MUX_SEL_TOP01			0x0204
 #define MUX_SEL_TOP03			0x020C
+#define MUX_SEL_TOP04			0x0210
+#define MUX_SEL_TOP05			0x0214
+#define MUX_SEL_TOP06			0x0218
+#define MUX_SEL_TOP07			0x021C
+#define MUX_SEL_TOP0_DISP		0x0220
+#define MUX_SEL_TOP0_CAM10		0x0224
+#define MUX_SEL_TOP0_CAM11		0x0228
 #define MUX_SEL_TOP0_PERIC0		0x0230
 #define MUX_SEL_TOP0_PERIC1		0x0234
 #define MUX_SEL_TOP0_PERIC2		0x0238
 #define MUX_SEL_TOP0_PERIC3		0x023C
-#define MUX_SEL_TOP0_DISP		0x0220
-#define MUX_SEL_TOP05			0x0214
-#define MUX_SEL_TOP06			0x0218
-#define MUX_SEL_TOP0_CAM11		0x0228
 #define DIV_TOP03			0x060C
+#define DIV_TOP04			0x0610
 #define DIV_TOP05			0x0614
 #define DIV_TOP06			0x0618
+#define DIV_TOP07			0x061C
+#define DIV_TOP0_DISP			0x0620
+#define DIV_TOP0_CAM10			0x0624
 #define DIV_TOP0_CAM11			0x0628
 #define DIV_TOP0_PERIC0			0x0630
 #define DIV_TOP0_PERIC1			0x0634
 #define DIV_TOP0_PERIC2			0x0638
 #define DIV_TOP0_PERIC3			0x063C
-#define DIV_TOP0_DISP			0x0620
+#define ENABLE_ACLK_TOP02		0x0808
 #define ENABLE_ACLK_TOP03		0x080C
 #define ENABLE_ACLK_TOP04		0x0810
 #define ENABLE_ACLK_TOP05		0x0814
@@ -767,39 +774,54 @@ PNAME(mout_top0_group2) = {"mout_top0_bus0_pll_half",
 PNAME(mout_sclk_isp_sensor_p) = {"mout_top0_bus0_pll_half",
 	"mout_top0_bus1_pll_half", "mout_top0_cc_pll_half", "fin_pll"};
 
+/*
+ * Match vendor clk-exynos7420.c CMU_TOP0 sleep save list (including ISP/CAM1
+ * MUX_SEL_TOP04/07/CAM10, DIV_TOP04/07/CAM10, and ENABLE_ACLK_TOP02). Restore
+ * dividers before muxes, MUX_SEL_TOP00/01 (PLL users & /2 half muxes) before
+ * downstream MUX_SEL_TOP03..07, ISP_PLL/CAM_PLL CON0 AFTER all muxes have
+ * switched off them (avoiding glitchless mux deadlocks when those PLLs are
+ * disabled), and clock gates last.
+ */
 static const unsigned long top0_clk_regs[] __initconst = {
-	ISP_PLL_LOCK,
-	CAM_PLL_LOCK,
-	ISP_PLL_CON0,
-	CAM_PLL_CON0,
-	MUX_SEL_TOP00,
-	MUX_SEL_TOP05,
-	MUX_SEL_TOP06,
-	MUX_SEL_TOP0_CAM11,
+	DIV_TOP03,
+	DIV_TOP04,
 	DIV_TOP05,
 	DIV_TOP06,
-	DIV_TOP0_CAM11,
-	ENABLE_ACLK_TOP04,
-	ENABLE_ACLK_TOP05,
-	ENABLE_ACLK_TOP06,
-	ENABLE_ACLK_TOP07,
-	ENABLE_SCLK_TOP0_CAM10,
-	ENABLE_SCLK_TOP0_CAM11,
-	MUX_SEL_TOP01,
-	MUX_SEL_TOP03,
-	MUX_SEL_TOP0_DISP,
-	MUX_SEL_TOP0_PERIC0,
-	MUX_SEL_TOP0_PERIC1,
-	MUX_SEL_TOP0_PERIC2,
-	MUX_SEL_TOP0_PERIC3,
-	DIV_TOP03,
+	DIV_TOP07,
 	DIV_TOP0_DISP,
+	DIV_TOP0_CAM10,
+	DIV_TOP0_CAM11,
 	DIV_TOP0_PERIC0,
 	DIV_TOP0_PERIC1,
 	DIV_TOP0_PERIC2,
 	DIV_TOP0_PERIC3,
+	MUX_SEL_TOP00,
+	MUX_SEL_TOP01,
+	MUX_SEL_TOP03,
+	MUX_SEL_TOP04,
+	MUX_SEL_TOP05,
+	MUX_SEL_TOP06,
+	MUX_SEL_TOP07,
+	MUX_SEL_TOP0_DISP,
+	MUX_SEL_TOP0_CAM10,
+	MUX_SEL_TOP0_CAM11,
+	MUX_SEL_TOP0_PERIC0,
+	MUX_SEL_TOP0_PERIC1,
+	MUX_SEL_TOP0_PERIC2,
+	MUX_SEL_TOP0_PERIC3,
+	ISP_PLL_LOCK,
+	CAM_PLL_LOCK,
+	ISP_PLL_CON0,
+	CAM_PLL_CON0,
+	ENABLE_ACLK_TOP02,
 	ENABLE_ACLK_TOP03,
+	ENABLE_ACLK_TOP04,
+	ENABLE_ACLK_TOP05,
+	ENABLE_ACLK_TOP06,
+	ENABLE_ACLK_TOP07,
 	ENABLE_SCLK_TOP0_DISP,
+	ENABLE_SCLK_TOP0_CAM10,
+	ENABLE_SCLK_TOP0_CAM11,
 	ENABLE_SCLK_TOP0_PERIC0,
 	ENABLE_SCLK_TOP0_PERIC1,
 	ENABLE_SCLK_TOP0_PERIC2,
@@ -1134,6 +1156,7 @@ CLK_OF_DECLARE(exynos7_clk_top0, "samsung,exynos7-clock-top0",
 #define DIV_TOP1_FSYS0			0x0624
 #define DIV_TOP1_FSYS1			0x0628
 #define DIV_TOP1_FSYS11			0x062C
+#define ENABLE_ACLK_TOP12		0x0808
 #define ENABLE_ACLK_TOP13		0x080C
 #define ENABLE_SCLK_TOP1_FSYS0		0x0A24
 #define ENABLE_SCLK_TOP1_FSYS1		0x0A28
@@ -1169,6 +1192,7 @@ static const unsigned long top1_clk_regs[] __initconst = {
 	DIV_TOP1_FSYS0,
 	DIV_TOP1_FSYS1,
 	DIV_TOP1_FSYS11,
+	ENABLE_ACLK_TOP12,
 	ENABLE_ACLK_TOP13,
 	ENABLE_SCLK_TOP1_FSYS0,
 	ENABLE_SCLK_TOP1_FSYS1,

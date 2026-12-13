@@ -49,6 +49,15 @@ config EXYNOS_PMU_ARM_DRIVERS
 	bool "Exynos PMU ARMv7-specific driver extensions" if COMPILE_TEST
 	depends on EXYNOS_PMU
 
+config EXYNOS7_PM
+	bool "Exynos7 (Exynos 7420) system sleep support"
+	depends on EXYNOS_PMU && ARM64 && PM_SLEEP
+	default y if ARCH_EXYNOS && ARM64 && PM_SLEEP
+	help
+	  Enable Suspend-to-RAM (SYS_SLEEP) support on Exynos7 (Exynos 7420)
+	  platforms using PSCI CPU_SUSPEND affinity level 3 and the Exynos PMU
+	  central sequencer.
+
 config EXYNOS_PM_DOMAINS
 	bool "Exynos PM domains" if COMPILE_TEST
 	depends on (ARCH_EXYNOS && PM_GENERIC_DOMAINS) || COMPILE_TEST

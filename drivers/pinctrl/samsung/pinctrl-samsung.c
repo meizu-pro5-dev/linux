@@ -1420,8 +1420,8 @@ static const struct of_device_id samsung_pinctrl_dt_match[] = {
 };
 
 static const struct dev_pm_ops samsung_pinctrl_pm_ops = {
-	SET_LATE_SYSTEM_SLEEP_PM_OPS(samsung_pinctrl_suspend,
-				     samsung_pinctrl_resume)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(samsung_pinctrl_suspend,
+				      samsung_pinctrl_resume)
 };
 
 static struct platform_driver samsung_pinctrl_driver = {

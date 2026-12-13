@@ -144,6 +144,7 @@
 	psci {
 		compatible = "arm,psci";
 		method = "smc";
+		cpu_suspend = <0xc4000001>;
 		cpu_off = <0x84000002>;
 		cpu_on = <0xc4000003>;
 	};
@@ -673,6 +674,13 @@
 			status = "disabled";
 		};
 
+		sysram_ns: sysram-ns@2157000 {
+			compatible = "samsung,exynos7420-sysram-ns",
+				     "samsung,exynos4210-sysram-ns";
+			reg = <0x02157000 0x1000>;
+			status = "disabled";
+		};
+
 		sysreg: syscon@10050000 {
 			compatible = "samsung,exynos7420-sysreg", "syscon";
 			reg = <0x10050000 0x3000>;
@@ -680,7 +688,7 @@
 
 		pmu_system_controller: system-controller@105c0000 {
 			compatible = "samsung,exynos7-pmu", "syscon";
-			reg = <0x105c0000 0x5000>;
+			reg = <0x105c0000 0x10000>;
 		};
 
 		pd_aud: power-domain@105c4000 {

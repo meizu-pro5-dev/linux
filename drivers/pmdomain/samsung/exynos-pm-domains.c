@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/samsung/exynos-pm-domains.h>
 #include <linux/soc/samsung/exynos7420-tmu.h>
 
 struct exynos_pm_domain_config {
@@ -138,15 +139,26 @@ static const struct exynos7420_reg_bits exynos7420_sys_pwr_isp1[] = {
 };
 
 static const struct exynos7420_reg_bits exynos7420_local_clks_cam0[] = {
+	{ 0x144d0300, 0x11111111 },	/* MUX_ENABLE_CAM00 */
+	{ 0x144d0304, 0x00000011 },	/* MUX_ENABLE_CAM01 */
+	{ 0x144d0308, 0x00011111 },	/* MUX_ENABLE_CAM02 */
 	{ 0x144d0800, BIT(4) | BIT(3) | BIT(2) | BIT(1) | BIT(0) },
-	{ 0x144d0804, BIT(18) | BIT(17) | BIT(16) | BIT(10) },
+	{ 0x144d0804, BIT(28) | BIT(19) | BIT(18) | BIT(17) | BIT(16) |
+		      BIT(12) | BIT(10) | BIT(9) | BIT(8) },
 	{ 0x144d0900, BIT(4) | BIT(3) | BIT(2) | BIT(1) | BIT(0) },
 	{ 0x144d0904, BIT(17) | BIT(16) },
+	{ 0x144d0b00, 0xffffffff },	/* ENABLE_IP_CAM00 */
+	{ 0x144d0b04, 0xffffffff },	/* ENABLE_IP_CAM01 */
+	{ 0x144d0b08, 0xffffffff },	/* ENABLE_IP_CAM02 */
 	{ 0x140f0800, BIT(6) | BIT(5) | BIT(4) | BIT(1) | BIT(0) },
 	{ 0x140f0900, BIT(6) | BIT(5) | BIT(4) | BIT(1) | BIT(0) },
 };
 static const struct exynos7420_reg_bits exynos7420_async_clks_cam0[] = {
-	{ 0x145d0804, BIT(23) },
+	{ 0x145d0804, BIT(23) },	/* CMU_CAM1: ENABLE_ACLK_CAM11 */
+	{ 0x146d0800, BIT(12) },	/* CMU_ISP0 */
+	{ 0x14290800, BIT(12) },	/* CMU_ISP0_LOCAL */
+	{ 0x147d0800, BIT(4) },		/* CMU_ISP1 */
+	{ 0x142f0800, BIT(4) },		/* CMU_ISP1_LOCAL */
 };
 static const struct exynos7420_reg_bits exynos7420_sys_pwr_cam0[] = {
 	{ 0x105c1448, BIT(0) },
@@ -155,6 +167,29 @@ static const struct exynos7420_reg_bits exynos7420_sys_pwr_cam0[] = {
 	{ 0x105c1508, BIT(0) },
 	{ 0x105c1548, BIT(5) | BIT(4) | BIT(1) | BIT(0) },
 	{ 0x105c1588, BIT(0) },
+};
+/*
+ * Restore CMU_CAM0 across pd-cam0 power cycles even when 144d0000.clock-controller
+ * remains runtime-suspended across genpd_resume_noirq(); without this, CMU_CAM0
+ * powers back on at hardware reset defaults and subsequent pd-cam0 power-offs
+ * can stall in LPI handshake (stat 0x6000f).
+ */
+static struct exynos7420_sfr exynos7420_save_cam0[] = {
+	{ .pa = 0x144d0600 },	/* DIV_CAM0 */
+	{ .pa = 0x144d0300 },	/* MUX_ENABLE_CAM00 */
+	{ .pa = 0x144d0304 },	/* MUX_ENABLE_CAM01 */
+	{ .pa = 0x144d0308 },	/* MUX_ENABLE_CAM02 */
+	{ .pa = 0x144d0200 },	/* MUX_SEL_CAM00 */
+	{ .pa = 0x144d0204 },	/* MUX_SEL_CAM01 */
+	{ .pa = 0x144d0208 },	/* MUX_SEL_CAM02 */
+	{ .pa = 0x144d0800 },	/* ENABLE_ACLK_CAM00 */
+	{ .pa = 0x144d0804 },	/* ENABLE_ACLK_CAM01 */
+	{ .pa = 0x144d0900 },	/* ENABLE_PCLK_CAM00 */
+	{ .pa = 0x144d0904 },	/* ENABLE_PCLK_CAM01 */
+	{ .pa = 0x144d0a00 },	/* ENABLE_SCLK_CAM0 */
+	{ .pa = 0x144d0b00 },	/* ENABLE_IP_CAM00 */
+	{ .pa = 0x144d0b04 },	/* ENABLE_IP_CAM01 */
+	{ .pa = 0x144d0b08 },	/* ENABLE_IP_CAM02 */
 };
 static const struct exynos7420_reg_bits exynos7420_local_clks_cam1[] = {
 	{ 0x145d0800, BIT(3) | BIT(2) | BIT(0) },
@@ -339,6 +374,8 @@ static const struct exynos7420_pd_cfg exynos7420_pds[] = {
 		.async_before_on = true,
 		.sys_pwr_regs = exynos7420_sys_pwr_cam0,
 		.num_sys_pwr_regs = ARRAY_SIZE(exynos7420_sys_pwr_cam0),
+		.save_regs = exynos7420_save_cam0,
+		.num_save_regs = ARRAY_SIZE(exynos7420_save_cam0),
 	},
 	{
 		.name = "pd-cam1",
@@ -534,6 +571,27 @@ static int exynos7420_apply_pmu_list(void __iomem *pmu_base,
  */
 static DEFINE_MUTEX(exynos7420_pd_lock);
 
+/*
+ * Probed Exynos 7420 switchable domains indexed by exynos7420_pds[],
+ * plus child-before-parent sleep power-off order matching async bridge
+ * and subdomain dependencies (ISP0 -> CAM0 -> ISP1 -> CAM1, DISP -> VPP).
+ */
+struct exynos_pm_domain;
+static struct exynos_pm_domain *exynos7420_probed_pds[ARRAY_SIZE(exynos7420_pds)];
+static const u32 exynos7420_sleep_pd_order[] = {
+	0x4140, /* pd-isp0 */
+	0x4040, /* pd-cam0 */
+	0x4180, /* pd-isp1 */
+	0x4060, /* pd-cam1 */
+	0x4000, /* pd-aud  */
+	0x41a0, /* pd-mfc  */
+	0x41c0, /* pd-mscl */
+	0x4080, /* pd-disp */
+	0x41e0, /* pd-vpp  */
+	0x4100, /* pd-g3d  */
+};
+static unsigned long exynos7420_sleep_off_mask;
+
 /* CMU blocks inside a gated power domain, keyed by their 64 KiB window. */
 static const struct {
 	phys_addr_t base;
@@ -696,6 +754,53 @@ static int exynos7420_power_off_one(struct exynos_pm_domain *pd)
 		       cfg->name, readl_relaxed(pmu_base + cfg->pmu_off + 0x0),
 		       readl_relaxed(pmu_base + cfg->pmu_off + 0x4),
 		       readl_relaxed(pmu_base + cfg->pmu_off + 0x8));
+		if (cfg->pmu_off == 0x4040 && stat == 0xf) {
+			void __iomem *topc = exynos7420_cached_page(0x10570000);
+			void __iomem *top0 = exynos7420_cached_page(0x105d0000);
+			void __iomem *bus0 = exynos7420_cached_page(0x13400000);
+			void __iomem *cam0 = exynos7420_cached_page(0x144d0000);
+
+			pr_err("exynos-pd: pd-cam0 diag: cam1_stat=%#x isp0_stat=%#x isp1_stat=%#x\n",
+			       readl_relaxed(pmu_base + 0x4064),
+			       readl_relaxed(pmu_base + 0x4144),
+			       readl_relaxed(pmu_base + 0x4184));
+			if (top0) {
+				pr_err("exynos-pd: pd-cam0 diag top0: mux00=%#x mux01=%#x mux05=%#x mux06=%#x mux07=%#x div05=%#x div06=%#x div07=%#x\n",
+				       readl_relaxed(top0 + 0x200),
+				       readl_relaxed(top0 + 0x204),
+				       readl_relaxed(top0 + 0x214),
+				       readl_relaxed(top0 + 0x218),
+				       readl_relaxed(top0 + 0x21c),
+				       readl_relaxed(top0 + 0x614),
+				       readl_relaxed(top0 + 0x618),
+				       readl_relaxed(top0 + 0x61c));
+				pr_err("exynos-pd: pd-cam0 diag top0 stat: mstat00=%#x mstat05=%#x mstat06=%#x mstat07=%#x isp_con=%#x cam_con=%#x aclk05=%#x aclk06=%#x aclk07=%#x\n",
+				       readl_relaxed(top0 + 0x400),
+				       readl_relaxed(top0 + 0x414),
+				       readl_relaxed(top0 + 0x418),
+				       readl_relaxed(top0 + 0x41c),
+				       readl_relaxed(top0 + 0x110),
+				       readl_relaxed(top0 + 0x120),
+				       readl_relaxed(top0 + 0x814),
+				       readl_relaxed(top0 + 0x818),
+				       readl_relaxed(top0 + 0x81c));
+			}
+			if (topc && bus0)
+				pr_err("exynos-pd: pd-cam0 diag bus: topc_sclk1=%#x bus0_mux=%#x bus0_aclk=%#x\n",
+				       readl_relaxed(topc + 0xa04),
+				       readl_relaxed(bus0 + 0x200),
+				       readl_relaxed(bus0 + 0x800));
+			if (cam0)
+				pr_err("exynos-pd: pd-cam0 diag cmu: mux0=%#x mux1=%#x mstat0=%#x mstat1=%#x en0=%#x en1=%#x aclk0=%#x aclk1=%#x\n",
+				       readl_relaxed(cam0 + 0x200),
+				       readl_relaxed(cam0 + 0x204),
+				       readl_relaxed(cam0 + 0x400),
+				       readl_relaxed(cam0 + 0x404),
+				       readl_relaxed(cam0 + 0x300),
+				       readl_relaxed(cam0 + 0x304),
+				       readl_relaxed(cam0 + 0x800),
+				       readl_relaxed(cam0 + 0x804));
+		}
 		/*
 		 * Writing the domain back on from here hangs the SoC on Exynos
 		 * 7420 DISP, so only report it.
@@ -1084,7 +1189,99 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pd);
 	pm_runtime_enable(dev);
+
+	if (pd->e7420_cfg && pd->pmu_base) {
+		size_t idx = pd->e7420_cfg - exynos7420_pds;
+
+		mutex_lock(&exynos7420_pd_lock);
+		exynos7420_probed_pds[idx] = pd;
+		mutex_unlock(&exynos7420_pd_lock);
+	}
 	return 0;
+}
+
+static struct exynos_pm_domain *exynos7420_find_pd_by_off(u32 pmu_off)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(exynos7420_pds); i++)
+		if (exynos7420_pds[i].pmu_off == pmu_off)
+			return exynos7420_probed_pds[i];
+	return NULL;
+}
+
+/*
+ * Power off any still-powered Exynos 7420 switchable block power domains right
+ * before SYS_SLEEP (called from exynos7-pm prepare_late(), after
+ * dpm_suspend_noirq(), with IRQs enabled and all CPUs online). Uses the full
+ * per-domain save/async-clock/TMU/LPASS sequences and records which domains
+ * were powered off here so exynos7420_pd_sleep_resume() restores only those.
+ */
+int exynos7420_pd_sleep_suspend(void)
+{
+	int i, j, ret;
+
+	mutex_lock(&exynos7420_pd_lock);
+	exynos7420_sleep_off_mask = 0;
+
+	for (i = 0; i < ARRAY_SIZE(exynos7420_sleep_pd_order); i++) {
+		struct exynos_pm_domain *pd;
+
+		pd = exynos7420_find_pd_by_off(exynos7420_sleep_pd_order[i]);
+		if (!pd || !pd->pmu_base)
+			continue;
+
+		if ((readl_relaxed(pd->pmu_base + pd->e7420_cfg->pmu_off + 0x4) & 0xf) == 0)
+			continue;
+
+		ret = exynos7420_power_off_one(pd);
+		if (ret) {
+			pr_err("exynos-pd: sleep suspend failed on %s: %d\n",
+			       pd->e7420_cfg->name, ret);
+			for (j = i - 1; j >= 0; j--) {
+				if (!test_bit(j, &exynos7420_sleep_off_mask))
+					continue;
+				pd = exynos7420_find_pd_by_off(exynos7420_sleep_pd_order[j]);
+				if (pd)
+					exynos7420_power_on_one(pd);
+			}
+			exynos7420_sleep_off_mask = 0;
+			mutex_unlock(&exynos7420_pd_lock);
+			return ret;
+		}
+		__set_bit(i, &exynos7420_sleep_off_mask);
+	}
+
+	mutex_unlock(&exynos7420_pd_lock);
+	return 0;
+}
+
+/*
+ * Restore domains powered off by exynos7420_pd_sleep_suspend() in
+ * parent-before-child order (called from exynos7-pm wake(), before
+ * dpm_resume_noirq(), with IRQs enabled and all CPUs online).
+ */
+void exynos7420_pd_sleep_resume(void)
+{
+	int i, ret;
+
+	mutex_lock(&exynos7420_pd_lock);
+	for (i = ARRAY_SIZE(exynos7420_sleep_pd_order) - 1; i >= 0; i--) {
+		struct exynos_pm_domain *pd;
+
+		if (!test_bit(i, &exynos7420_sleep_off_mask))
+			continue;
+		pd = exynos7420_find_pd_by_off(exynos7420_sleep_pd_order[i]);
+		if (!pd)
+			continue;
+
+		ret = exynos7420_power_on_one(pd);
+		if (ret)
+			pr_err("exynos-pd: sleep resume failed on %s: %d\n",
+			       pd->e7420_cfg->name, ret);
+	}
+	exynos7420_sleep_off_mask = 0;
+	mutex_unlock(&exynos7420_pd_lock);
 }
 
 static struct platform_driver exynos_pd_driver = {

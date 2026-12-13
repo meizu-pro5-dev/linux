@@ -41,4 +41,10 @@ extern const struct exynos_pmu_data exynos5420_pmu_data;
 
 extern void pmu_raw_writel(u32 val, u32 offset);
 extern u32 pmu_raw_readl(u32 offset);
+
+#ifdef CONFIG_EXYNOS7_PM
+extern void exynos7_pm_init(void);
+#else
+static inline void exynos7_pm_init(void) { }
+#endif
 #endif /* __EXYNOS_PMU_H */

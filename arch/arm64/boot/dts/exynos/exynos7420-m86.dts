@@ -970,6 +970,7 @@
 			  <&cmu_disp CLK_DOUT_SUB_SCLK_DECON_INT_VCLK>;
 	assigned-clock-rates = <266000000>, <60000000>;
 	te-gpios = <&gpc0 1 GPIO_ACTIVE_HIGH>;
+	samsung,disp-sysreg = <&sysreg>;
 	samsung,bus = <&bus_mif>;
 	interconnects = <&bus_int &bus_mif>;
 	interconnect-names = "dma-mem";
@@ -1146,7 +1147,7 @@
 		interrupt-parent = <&gpa3>;
 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
 		pinctrl-names = "default";
-		pinctrl-0 = <&pmic_irq>;
+		pinctrl-0 = <&pmic_irq &pm_wrsti &g3d_dvs_sleep>;
 		wakeup-source;
 		regulators {
 			/* Dynamic MIF, CPU, and INT rails: BUCK1, BUCK2, BUCK3, BUCK4 */
@@ -1707,6 +1708,8 @@
 		samsung,pins = "gpf5-6", "gpg2-0";
 		samsung,pin-function = <1>;
 		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	pro5_pcie_clkreq_pins: pro5-pcie-clkreq-pins {
@@ -1714,12 +1717,30 @@
 		samsung,pin-function = <2>;
 		samsung,pin-pud = <0>;
 		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	pro5_pcie_reset_pins: pro5-pcie-reset-pins {
+		samsung,pins = "gpg2-2";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <1>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
 	};
 
 	pro5_pcie_reset_clear_pins: pro5-pcie-reset-clear-pins {
 		samsung,pins = "gpg2-2";
 		samsung,pin-function = <2>;
 		samsung,pin-pud = <3>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+	};
+
+	g3d_dvs_sleep: g3d-dvs-sleep-pins {
+		samsung,pins = "gpg1-1";
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	bt_ctrl: bt-ctrl-pins {
@@ -1789,6 +1810,21 @@
 		samsung,pin-pud = <1>;
 		samsung,pin-drv = <0>;
 	};
+
+	/*
+	 * S2MPS15 PMIC warm-reset input (WRSTBI): MUST stay HIGH across
+	 * SYS_SLEEP; hardware default CON_PDN=OUT0 triggers an instant PMIC
+	 * warm reset when TOP enters sleep.
+	 */
+	pm_wrsti: pm-wrsti-pins {
+		samsung,pins = "gpr1-4";
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
+&sysram_ns {
+	status = "okay";
 };
 
 &pmu_system_controller {
@@ -1820,9 +1856,10 @@
 };
 
 /*
- * SoC RTC alarm (GIC SPI 355) is the only RTC wake source: the S2MPS15 IRQ
- * line is not wired in this DT. rtc-s3c also exports RTCCON CLKOUTEN[9] as a
- * CCF clock provider consumed by WM8998 (mclk2) and ES705 (clk32k).
+ * Keep SoC RTC enabled for rtc_clkout (RTCCON CLKOUTEN[9], 32.768 kHz clock
+ * consumed by WM8998 mclk2 and ES705 clk32k), but mark it non-wakeup so
+ * alarmtimer binds exclusively to rtc0 (s2mps15-rtc / gpa3-0 EINT24), which
+ * holds valid wall time across cold boot and wakes Exynos 7420 from SYS_SLEEP.
  */
 &rtc {
 	clocks = <&clock_ccore PCLK_RTC>, <&m86_rtc_32k>;
@@ -1830,6 +1867,7 @@
 	#clock-cells = <0>;
 	clock-output-names = "rtc_clkout";
 	samsung,pmu-syscon = <&pmu_system_controller>;
+	samsung,no-wakeup-source;
 	status = "okay";
 };
 
@@ -1898,9 +1936,12 @@
 		interrupt-names = "elbi";
 		reset-gpios = <&gpg2 0 GPIO_ACTIVE_LOW>;
 		reg-on-gpios = <&gpf5 6 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "pcie_reset";
 		pinctrl-0 = <&pro5_pcie_gpio_pins &pro5_pcie_clkreq_pins
 			     &pro5_pcie_reset_clear_pins &pro5_pcie_wake_pins
+			     &pro5_pcie_clock_request_pins &wlan_host_wake>;
+		pinctrl-1 = <&pro5_pcie_gpio_pins &pro5_pcie_clkreq_pins
+			     &pro5_pcie_reset_pins &pro5_pcie_wake_pins
 			     &pro5_pcie_clock_request_pins &wlan_host_wake>;
 		/* The driver selects the four mux parents itself after stage0. */
 		clocks = <&clock_fsys1 ACLK_XIU_WIFI1X>,
@@ -2673,5 +2714,278 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-val = <0>;
+	};
+};
+
+/*
+ * Meizu PRO 5 (m86) verified Flyme 8.0.5.0A CON_PDN / PUD_PDN sleep pinconf
+ * hogs across all non-ALIVE pin controllers (180/180 non-AUD pins + BT UART4
+ * gpz1-0..3). Pinconf-only states (no samsung,pin-function) emit zero mux
+ * claims so peripheral drivers retain full runtime mux ownership while every
+ * pad enters the exact board-safe latched state during SYS_SLEEP.
+ */
+&pinctrl_aud {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_aud_sleep>;
+
+	m86_aud_sleep: m86-aud-sleep {
+		/* BT UART4 TX/RX/CTS: input pulled down while BLK_AUD is off. */
+		aud-input-down {
+			samsung,pins = "gpz1-0", "gpz1-1", "gpz1-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* BT UART4 RTSn: hold HIGH (deasserted) so BCM43455 sleeps cleanly. */
+		aud-bt-rts-high {
+			samsung,pins = "gpz1-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+		};
+	};
+};
+
+&pinctrl_bus0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_bus0_sleep>;
+
+	m86_bus0_sleep: m86-bus0-sleep {
+		bus0-out0-none {
+			samsung,pins = "gpb0-4", "gpc0-7", "gpc1-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		bus0-input-none {
+			samsung,pins = "gpb0-0", "gpb0-1", "gpb0-2", "gpb0-3",
+				       "gpc2-0", "gpc2-1", "gpc2-2", "gpc2-3",
+				       "gpc2-4", "gpc2-5", "gpc3-2", "gpc3-3",
+				       "gpc3-6", "gpd0-2", "gpd0-3", "gpd1-4",
+				       "gpd1-5", "gpd2-0", "gpd2-1", "gpd2-2",
+				       "gpd2-3", "gpd2-6", "gpd2-7", "gpd5-0",
+				       "gpd5-2", "gpd5-3", "gpd7-2", "gpg3-0",
+				       "gpg3-1", "gpg3-2", "gpg3-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		bus0-input-down {
+			samsung,pins = "gpc0-0", "gpc0-1", "gpc0-2", "gpc0-3",
+				       "gpc0-5", "gpc0-6", "gpc1-0", "gpc3-1",
+				       "gpc3-5", "gpd0-0", "gpd1-0", "gpd1-1",
+				       "gpd1-2", "gpd1-3", "gpd2-4", "gpd2-5",
+				       "gpd4-0", "gpd4-1", "gpd4-2", "gpd4-3",
+				       "gpd4-4", "gpd6-0", "gpd6-1", "gpd6-2",
+				       "gpd6-3", "gpd6-4", "gpd6-5", "gpd7-0",
+				       "gpd7-1", "gpd8-0", "gpd8-1", "gpg0-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		bus0-prev-none {
+			samsung,pins = "gpc0-4", "gpc3-0", "gpc3-7", "gpd0-1",
+				       "gpd5-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		bus0-prev-down {
+			samsung,pins = "gpc3-4";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* CP_ON (gpg0-0): retain live modem power state across SYS_SLEEP. */
+		bus0-prev-up {
+			samsung,pins = "gpg0-0";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+		};
+	};
+};
+
+&pinctrl_bus1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_bus1_sleep>;
+
+	m86_bus1_sleep: m86-bus1-sleep {
+		bus1-out0-none {
+			samsung,pins = "gpf1-1", "gpf2-1", "gpf2-3", "gpf3-1",
+				       "gph1-4", "gpv6-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		bus1-input-none {
+			samsung,pins = "gpf1-6", "gpf1-7", "gpg1-0", "gpg1-3",
+				       "gpg1-4";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		bus1-input-down {
+			samsung,pins = "gpf0-0", "gpf0-1", "gpf0-3", "gpf0-4",
+				       "gpf0-5", "gpf0-7", "gpf1-0", "gpf1-2",
+				       "gpf1-5", "gpf2-0", "gpf2-2", "gpf3-0",
+				       "gpf3-2", "gpf3-3", "gpf3-4", "gpf4-1",
+				       "gpf4-2", "gpf4-3", "gpf4-4", "gpf4-5",
+				       "gpf4-6", "gpf4-7", "gpf5-0", "gpf5-1",
+				       "gpf5-2", "gpf5-3", "gpg2-1", "gpg2-2",
+				       "gpg2-3", "gpg2-4", "gph1-0", "gph1-1",
+				       "gph1-2", "gph1-3", "gph1-5", "gpv6-0",
+				       "gpv6-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* WLAN reg-on (gpf5-6), BT reg-on (gpf5-7), PCIe1 PERST/CLKREQ, G3D DVS */
+		bus1-prev-none {
+			samsung,pins = "gpf0-2", "gpf0-6", "gpf1-3", "gpf1-4",
+				       "gpf4-0", "gpf5-4", "gpf5-5", "gpf5-6",
+				       "gpf5-7", "gpg1-1", "gpg2-0";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		/* CP_RESET (gpg1-2): retain live modem reset state across SYS_SLEEP. */
+		bus1-prev-up {
+			samsung,pins = "gpg1-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+		};
+	};
+};
+
+&pinctrl_ese {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_ese_sleep>;
+
+	m86_ese_sleep: m86-ese-sleep {
+		ese-input-down {
+			samsung,pins = "gpv7-0", "gpv7-1", "gpv7-2", "gpv7-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* FPC1150B fingerprint reset (gpv7-4): keep sensor alive for wake/unlock. */
+		ese-prev-none {
+			samsung,pins = "gpv7-4";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+	};
+};
+
+&pinctrl_ff {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_ff_sleep>;
+
+	m86_ff_sleep: m86-ff-sleep {
+		ff-input-down {
+			samsung,pins = "gpg4-0", "gpg4-1", "gpg4-2", "gpg4-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+	};
+};
+
+&pinctrl_fsys0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_fsys0_sleep>;
+
+	m86_fsys0_sleep: m86-fsys0-sleep {
+		fsys0-input-none {
+			samsung,pins = "gpr4-1", "gpr4-2", "gpr4-3", "gpr4-4",
+				       "gpr4-5", "gpr4-6";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		fsys0-input-down {
+			samsung,pins = "gpr4-0";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+	};
+};
+
+&pinctrl_fsys1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_fsys1_sleep>;
+
+	m86_fsys1_sleep: m86-fsys1-sleep {
+		fsys1-out0-down {
+			samsung,pins = "gpr3-0", "gpr3-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* S2MPS15 WRSTBI (gpr1-4): MUST hold OUT1/NONE across SYS_SLEEP. */
+		fsys1-out1-none {
+			samsung,pins = "gpr1-4";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		fsys1-input-none {
+			samsung,pins = "gpr0-0", "gpr0-1", "gpr0-3", "gpr1-0",
+				       "gpr1-1", "gpr1-2", "gpr1-3", "gpr1-5",
+				       "gpr1-7", "gpr3-3", "gpr3-5", "gpr3-6";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		fsys1-input-down {
+			samsung,pins = "gpr0-2", "gpr1-6", "gpr2-0", "gpr2-1",
+				       "gpr2-2", "gpr2-3", "gpr2-4", "gpr3-4";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* AP_STATUS (gpr3-1), CP_WAKEUP (gpr3-7) */
+		fsys1-prev-up {
+			samsung,pins = "gpr3-1", "gpr3-7";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+		};
+	};
+};
+
+&pinctrl_nfc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_nfc_sleep>;
+
+	m86_nfc_sleep: m86-nfc-sleep {
+		nfc-input-none {
+			samsung,pins = "gpj0-0", "gpj0-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		/* WM8998 LDOENA (gpj0-2) */
+		nfc-prev-none {
+			samsung,pins = "gpj0-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+	};
+};
+
+&pinctrl_touch {
+	pinctrl-names = "default";
+	pinctrl-0 = <&m86_touch_sleep>;
+
+	m86_touch_sleep: m86-touch-sleep {
+		touch-input-none {
+			samsung,pins = "gpj1-0", "gpj1-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		touch-prev-none {
+			samsung,pins = "gpj1-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
 	};
 };

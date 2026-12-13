@@ -12,8 +12,10 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/soc/samsung/exynos7420-cpu-clk.h>
 #include <linux/soc/samsung/exynos7420-cpuidle.h>
 
 #define PLL_MASK ((0x3ff << 16) | (0x3f << 8) | 7)
@@ -44,6 +46,34 @@ struct m86_cpuclk {
 
 #define to_m86(hw) container_of(hw, struct m86_cpuclk, hw)
 
+/* Registered cluster clocks (0 atlas, 1 apollo) for post-S2R cache drop. */
+static struct m86_cpuclk *m86_cpuclks[2];
+
+void exynos7420_cpu_clk_invalidate(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(m86_cpuclks); i++) {
+		struct m86_cpuclk *c = READ_ONCE(m86_cpuclks[i]);
+
+		if (!c)
+			continue;
+		mutex_lock(&c->lock);
+		c->cached_rate = 0;
+		mutex_unlock(&c->lock);
+	}
+}
+EXPORT_SYMBOL_GPL(exynos7420_cpu_clk_invalidate);
+
+static void m86_unregister_cpuclk_slot(void *data)
+{
+	struct m86_cpuclk *c = data;
+	unsigned int slot = c->atlas ? 0 : 1;
+
+	if (READ_ONCE(m86_cpuclks[slot]) == c)
+		WRITE_ONCE(m86_cpuclks[slot], NULL);
+}
+
 static unsigned long pll_rate(u32 con, unsigned long fin)
 {
 	u32 p = (con >> 8) & 0x3f;
@@ -64,6 +94,57 @@ static bool accessible(struct m86_cpuclk *c)
 	return c->online;
 }
 
+static bool current_pinned_to_cluster(const struct cpumask *cpus)
+{
+	return (current->flags & PF_NO_SETAFFINITY) &&
+	       cpumask_subset(current->cpus_ptr, cpus);
+}
+
+static u32 div0_stat_mask(const struct m86_cpuclk *c)
+{
+	return c->atlas ? 0x4101111U : 0x1111111U;
+}
+
+static u32 div1_stat_mask(const struct m86_cpuclk *c)
+{
+	return c->atlas ? 0x111U : 0x11U;
+}
+
+/*
+ * Wait briefly for the cluster's documented divider/mux status bits to settle.
+ * Only check the documented divider status bits (matching vendor
+ * exynos7420-{atlas,apollo}-cpufreq.c) rather than unmasked 32-bit reads.
+ */
+static bool wait_status_idle(struct m86_cpuclk *c)
+{
+	u32 d0_mask = div0_stat_mask(c);
+	u32 d1_mask = div1_stat_mask(c);
+	int tries;
+
+	for (tries = 0; tries < 100; tries++) {
+		if (!(readl(c->base + 0x700) & d0_mask) &&
+		    !(readl(c->base + 0x704) & d1_mask) &&
+		    (readl(c->base + 0x408) & 7) != 4 &&
+		    (readl(c->base + 0x400) & 7) != 4 &&
+		    (readl(c->base + 0x404) & 7) != 4)
+			return true;
+		udelay(1);
+	}
+	return false;
+}
+
+static void dump_cmu_regs(struct m86_cpuclk *c, const char *ctx, int err)
+{
+	dev_err(c->dev,
+		"%s err=%d cpu=%d con0=%#x msel=%#x/%#x/%#x mstat=%#x/%#x/%#x div=%#x/%#x dstat=%#x/%#x\n",
+		ctx, err, raw_smp_processor_id(),
+		readl(c->base + 0x100),
+		readl(c->base + 0x200), readl(c->base + 0x204), readl(c->base + 0x208),
+		readl(c->base + 0x400), readl(c->base + 0x404), readl(c->base + 0x408),
+		readl(c->base + 0x600), readl(c->base + 0x604),
+		readl(c->base + 0x700), readl(c->base + 0x704));
+}
+
 /* Caller holds provider mutex; CPUHP callbacks gate cluster accessibility. */
 static unsigned long current_rate(struct m86_cpuclk *c)
 {
@@ -72,7 +153,7 @@ static unsigned long current_rate(struct m86_cpuclk *c)
 
 	if (!accessible(c))
 		return 0;
-	if (readl(c->base + 0x700) || readl(c->base + 0x704))
+	if (!wait_status_idle(c))
 		return 0;
 	root = readl(c->base + 0x408) & 7;
 	if (root != (readl(c->base + 0x208) & 1))
@@ -100,7 +181,7 @@ static unsigned long current_rate_raw(struct m86_cpuclk *c, unsigned long fin,
 
 	if (!accessible(c) || !fin)
 		return 0;
-	if (readl(c->base + 0x700) || readl(c->base + 0x704))
+	if (!wait_status_idle(c))
 		return 0;
 	root = readl(c->base + 0x408) & 7;
 	if (root != (readl(c->base + 0x208) & 1))
@@ -146,13 +227,36 @@ static unsigned long m86_recalc(struct clk_hw *hw, unsigned long parent_rate)
 		mutex_unlock(&c->lock);
 		return 0;
 	}
-	if (!c->atlas ||
-	    cpumask_test_cpu(raw_smp_processor_id(), &c->cpus) ||
-	    exynos7420_atlas_cpd_inhibited()) {
+	if (current_pinned_to_cluster(&c->cpus)) {
 		rate = current_rate(c);
 		if (rate)
 			c->cached_rate = rate;
-	} else if (c->cached_rate) {
+	} else if (!c->atlas) {
+		rate = current_rate(c);
+		if (rate) {
+			c->cached_rate = rate;
+		} else {
+			/*
+			 * Cross-cluster or unpinned Apollo read may have caught
+			 * all Apollo cores in C2/WFI with USE_L2QACTIVE gating
+			 * CMU_APOLLO; retry on an online Apollo CPU.
+			 */
+			struct m86_recalc_arg arg = {
+				.c = c,
+				.fin = clk_get_rate(c->fin),
+				.safe = clk_get_rate(c->safe),
+			};
+			unsigned int cpu;
+
+			for_each_cpu_and(cpu, &c->cpus, cpu_online_mask) {
+				if (smp_call_on_cpu(cpu, m86_recalc_on_cpu_cb,
+						    &arg, false) == 0) {
+					rate = c->cached_rate;
+					break;
+				}
+			}
+		}
+	} else if (c->cached_rate && !exynos7420_atlas_cpd_inhibited()) {
 		/*
 		 * Cross-cluster read-only queries (clk_summary, cpuinfo_cur_freq,
 		 * thermal monitor) from an Apollo core must not touch CMU_ATLAS
@@ -161,6 +265,11 @@ static unsigned long m86_recalc(struct clk_hw *hw, unsigned long parent_rate)
 		 */
 		rate = c->cached_rate;
 	} else {
+		/*
+		 * Never touch CMU_ATLAS from an unpinned or Apollo context even
+		 * when CPD is inhibited: all Atlas cores may still sit in C2
+		 * with USE_L2QACTIVE gating CMU_ATLAS. Query on an Atlas CPU.
+		 */
 		struct m86_recalc_arg arg = {
 			.c = c,
 			.fin = clk_get_rate(c->fin),
@@ -204,11 +313,11 @@ static int set_divs(struct m86_cpuclk *c, u32 d0, u32 d1)
 	int ret;
 
 	writel(d0, c->base + 0x600);
-	ret = wait_clear(c, 0x700, c->atlas ? 0x4101111 : 0x1111111);
+	ret = wait_clear(c, 0x700, div0_stat_mask(c));
 	if (ret || readl(c->base + 0x600) != d0)
 		return ret ?: -EIO;
 	writel(d1, c->base + 0x604);
-	ret = wait_clear(c, 0x704, c->atlas ? 0x111 : 0x11);
+	ret = wait_clear(c, 0x704, div1_stat_mask(c));
 	if (ret || readl(c->base + 0x604) != d1)
 		return ret ?: -EIO;
 	return 0;
@@ -271,8 +380,9 @@ static int m86_set(struct clk_hw *hw, unsigned long hz, unsigned long parent)
 	struct m86_cpuclk *c = to_m86(hw);
 	const struct m86_rate *target = NULL;
 	u32 old0, old1, temp0, temp1, target0, target1, core_div;
-	unsigned long old, safe;
+	unsigned long old, safe, got = 0;
 	unsigned int i;
+	const char *step = "precheck";
 	int ret = -EINVAL;
 
 	for (i = 0; i < c->nr_rates; i++)
@@ -280,9 +390,7 @@ static int m86_set(struct clk_hw *hw, unsigned long hz, unsigned long parent)
 			target = &c->rates[i];
 	if (!target || hz > c->ceiling || c->failed)
 		return c->failed ? -EIO : -EINVAL;
-	if (c->atlas &&
-	    WARN_ON_ONCE(!cpumask_test_cpu(raw_smp_processor_id(), &c->cpus) &&
-			 !exynos7420_atlas_cpd_inhibited()))
+	if (WARN_ON_ONCE(!current_pinned_to_cluster(&c->cpus)))
 		return -EAGAIN;
 	mutex_lock(&c->lock);
 	/* A fully offline cluster is inaccessible, not a poisoned PLL. */
@@ -332,23 +440,30 @@ static int m86_set(struct clk_hw *hw, unsigned long hz, unsigned long parent)
 			   c->atlas ? ARRAY_SIZE(atlas_fields) : ARRAY_SIZE(apollo_fields));
 	temp0 = (temp0 & ~7U) | max(temp0 & 7, core_div - 1);
 	temp1 = max_fields(old1, target1, div1_fields, c->atlas ? 3 : 2);
+	step = "temp_divs";
 	ret = set_divs(c, temp0, temp1);
 	if (ret)
 		goto failed;
+	step = "root_safe";
 	ret = select_root(c, 1);
 	if (ret)
 		goto failed;
 	/* Core on BUS0 <= min(old,new); auxiliary dividers never reduced here. */
+	step = "program_pll";
 	ret = program_pll(c, target->pms);
 	if (ret)
 		goto failed;
+	step = "root_pll";
 	ret = select_root(c, 0);
 	if (ret)
 		goto failed;
+	step = "target_divs";
 	ret = set_divs(c, target0, target1);
 	if (ret)
 		goto failed;
-	if (current_rate(c) != hz) {
+	step = "verify_rate";
+	got = current_rate(c);
+	if (got != hz) {
 		ret = -EIO;
 		goto failed;
 	}
@@ -358,8 +473,9 @@ failed:
 	/* Never guess a rollback rate. Preserve observed state and prohibit retries. */
 	c->failed = true;
 	c->cached_rate = 0;
-	dev_err(c->dev, "transition failed=%d; observed_hz=%lu; later changes locked\n",
-		ret, current_rate(c));
+	dump_cmu_regs(c, step, ret);
+	dev_err(c->dev, "transition failed=%d (step=%s req_hz=%lu got_hz=%lu); observed_hz=%lu; later changes locked\n",
+		ret, step, hz, got, current_rate(c));
 out:
 	mutex_unlock(&c->lock);
 	return ret;
@@ -462,7 +578,11 @@ static int m86_probe(struct platform_device *pdev)
 	ret = devm_clk_hw_register(&pdev->dev, &c->hw);
 	if (ret)
 		return ret;
-	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_simple_get, &c->hw);
+	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_simple_get, &c->hw);
+	if (ret)
+		return ret;
+	WRITE_ONCE(m86_cpuclks[c->atlas ? 0 : 1], c);
+	return devm_add_action_or_reset(&pdev->dev, m86_unregister_cpuclk_slot, c);
 }
 
 static const struct of_device_id m86_matches[] = {
