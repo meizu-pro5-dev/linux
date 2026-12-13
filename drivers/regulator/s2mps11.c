@@ -264,6 +264,12 @@ static int s2mps11_regulator_enable(struct regulator_dev *rdev)
 		else
 			val = rdev->desc->enable_mask;
 		break;
+	case S2MPS15X:
+		if (test_bit(rdev_id, s2mps11->suspend_state))
+			val = S2MPS15_ENABLE_SUSPEND;
+		else
+			val = rdev->desc->enable_mask;
+		break;
 	case S2MPU02:
 		if (test_bit(rdev_id, s2mps11->suspend_state))
 			val = S2MPU02_ENABLE_SUSPEND;
@@ -309,6 +315,25 @@ static int s2mps11_regulator_set_suspend_disable(struct regulator_dev *rdev)
 			break;
 		}
 		break;
+	case S2MPS15X:
+		/*
+		 * Never drop LPDDR4 (BUCK7), always-on core supply rails
+		 * (BUCK8/9, BB/BUCK11), ALIVE core (LDO1), or ALIVE/wake
+		 * I/O supply (LDO3) in SYS_SLEEP.
+		 */
+		switch (rdev_id) {
+		case S2MPS15_BUCK7:
+		case S2MPS15_BUCK8:
+		case S2MPS15_BUCK9:
+		case S2MPS15_BUCK11:
+		case S2MPS15_LDO1:
+		case S2MPS15_LDO3:
+			return 0;
+		default:
+			state = S2MPS15_ENABLE_SUSPEND;
+			break;
+		}
+		break;
 	case S2MPU02:
 		switch (rdev_id) {
 		case S2MPU02_LDO13:
@@ -342,8 +367,39 @@ static int s2mps11_regulator_set_suspend_disable(struct regulator_dev *rdev)
 	if (!(val & rdev->desc->enable_mask))
 		return 0;
 
-	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
-				  rdev->desc->enable_mask, state);
+	ret = regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
+				 rdev->desc->enable_mask, state);
+	if (s2mps11->dev_type == S2MPS15X && rdev_id == S2MPS15_LDO8)
+		WRITE_ONCE(s2mps11->ldo8_ctrl_cache, -1);
+
+	return ret;
+}
+
+static int s2mps15_regulator_set_suspend_enable(struct regulator_dev *rdev)
+{
+	struct s2mps11_info *s2mps11 = rdev_get_drvdata(rdev);
+	int rdev_id = rdev_get_id(rdev);
+	unsigned int val;
+	int ret;
+
+	if (s2mps11->dev_type != S2MPS15X)
+		return -EINVAL;
+
+	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
+	if (ret < 0)
+		return ret;
+
+	clear_bit(rdev_id, s2mps11->suspend_state);
+	if (!(val & rdev->desc->enable_mask))
+		return 0;
+
+	ret = regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
+				 rdev->desc->enable_mask,
+				 rdev->desc->enable_mask);
+	if (rdev_id == S2MPS15_LDO8)
+		WRITE_ONCE(s2mps11->ldo8_ctrl_cache, -1);
+
+	return ret;
 }
 
 static const struct regulator_ops s2mps11_ldo_ops = {
@@ -717,10 +773,23 @@ static const struct regulator_ops s2mps15_reg_ldo_ops = {
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.map_voltage		= regulator_map_voltage_linear_range,
 	.is_enabled		= regulator_is_enabled_regmap,
-	.enable			= regulator_enable_regmap,
+	.enable			= s2mps11_regulator_enable,
 	.disable		= regulator_disable_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
+};
+
+/*
+ * Firmware-owned S2MPS15 rails whose voltage and runtime enable state must
+ * remain untouched, but whose PWREN sleep mode (OPMODE[7:6]) is configured
+ * at probe via regulator-state-mem.
+ */
+static const struct regulator_ops s2mps15_opmode_only_ops = {
+	.is_enabled		= regulator_is_enabled_regmap,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
 };
 
 /* Experimental m86 CPU rail observation: no hardware write callbacks. */
@@ -734,11 +803,13 @@ static const struct regulator_ops s2mps15_reg_buck_ops = {
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.map_voltage		= regulator_map_voltage_linear_range,
 	.is_enabled		= regulator_is_enabled_regmap,
-	.enable			= regulator_enable_regmap,
+	.enable			= s2mps11_regulator_enable,
 	.disable		= regulator_disable_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
 };
 
 static int *s2mps15_m86_buck_cache(struct s2mps11_info *s2mps11, int id)
@@ -807,6 +878,8 @@ static const struct regulator_ops s2mps15_m86_buck14_ops = {
 	.get_voltage_sel	= s2mps15_m86_buck14_get_voltage_sel,
 	.set_voltage_sel	= s2mps15_m86_buck14_set_voltage_sel,
 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
 };
 
 static int s2mps15_m86_ldo8_get_voltage_sel(struct regulator_dev *rdev)
@@ -861,16 +934,21 @@ static const struct regulator_ops s2mps15_m86_ldo8_ops = {
 	.get_voltage_sel	= s2mps15_m86_ldo8_get_voltage_sel,
 	.set_voltage_sel	= s2mps15_m86_ldo8_set_voltage_sel,
 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
 };
 
 /*
  * Fixed Normal-ON G3D memory rail (LDO10): keep permanently on and immutable
- * after takeover to respect the S2MPS15 GPU cold-rail erratum.
+ * after takeover to respect the S2MPS15 GPU cold-rail erratum, while allowing
+ * PWREN sleep-mode (OPMODE_STANDBY) programming.
  */
 static const struct regulator_ops s2mps15_m86_ldo10_ops = {
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
+	.set_suspend_enable	= s2mps15_regulator_set_suspend_enable,
 };
 
 /**
@@ -914,7 +992,13 @@ static int s2mps15_m86_buck6_takeover(struct sec_pmic_dev *iodev,
 	if (ret)
 		return ret;
 
-	if (ldo10 != 0xd4 || (ctrl1 & 0xfe) != 0xf8 || (sync & BIT(6))) {
+	/*
+	 * Accept both Normal-ON (0xd4/0xf8) and Standby-ON (0x54/0x78) after
+	 * warm reboot when DVS sync (bit 6) is already cleared.
+	 */
+	if ((ldo10 != 0xd4 && ldo10 != 0x54) ||
+	    ((ctrl1 & 0xfe) != 0xf8 && (ctrl1 & 0xfe) != 0x78) ||
+	    (sync & BIT(6))) {
 		if ((ctrl1 & 0xfe) != 0x38 || ldo10 != 0x14) {
 			dev_err(dev,
 				"Unexpected BUCK6/LDO10 handoff state: B6CTRL1=%#x L10CTRL=%#x sync=%#x\n",
@@ -1465,6 +1549,24 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 			continue;
 
 		if (iodev->device_type == S2MPS15X && rail_np &&
+		    of_property_read_bool(rail_np, "meizu,opmode-only")) {
+			struct regulator_desc *opmode_desc;
+
+			opmode_desc = devm_kmemdup(&pdev->dev, desc,
+						   sizeof(*opmode_desc),
+						   GFP_KERNEL);
+			if (!opmode_desc) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			opmode_desc->ops = &s2mps15_opmode_only_ops;
+			opmode_desc->n_voltages = 0;
+			opmode_desc->linear_ranges = NULL;
+			opmode_desc->n_linear_ranges = 0;
+			opmode_desc->vsel_reg = 0;
+			opmode_desc->vsel_mask = 0;
+			desc = opmode_desc;
+		} else if (iodev->device_type == S2MPS15X && rail_np &&
 		    (i == S2MPS15_BUCK1 || i == S2MPS15_BUCK4) &&
 		    of_property_read_bool(rail_np, "meizu,cached-voltage-rail")) {
 			struct regulator_desc *buck_desc;

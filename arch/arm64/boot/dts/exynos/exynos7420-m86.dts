@@ -1150,13 +1150,23 @@
 		pinctrl-0 = <&pmic_irq &pm_wrsti &g3d_dvs_sleep>;
 		wakeup-source;
 		regulators {
-			/* Dynamic MIF, CPU, and INT rails: BUCK1, BUCK2, BUCK3, BUCK4 */
+			/*
+			 * Dynamic MIF, CPU, INT, DISP, and G3D rails.
+			 * Sleep OPMODE parity matches live Flyme 8 DTB:
+			 * - 25 rails use OPMODE_STANDBY (0x40, PWREN-gated in SYS_SLEEP)
+			 * - 13 rails stay OPMODE_ON (0xC0): 6 critical rails
+			 *   (BUCK7/8/9, BB, LDO1/3) remain undescribed and untouched,
+			 *   plus 7 described wake/peripheral rails (LDO14/16/17/21/22/23/27).
+			 */
 			m86_buck1_mif: BUCK1 {
 				regulator-name = "vdd_mif";
 				regulator-min-microvolt = <500000>;
 				regulator-max-microvolt = <1100000>;
 				regulator-always-on;
 				meizu,cached-voltage-rail;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_buck2_cpu: BUCK2 {
 				regulator-name = "vdd_atlas";
@@ -1164,6 +1174,9 @@
 				regulator-max-microvolt = <1300000>;
 				regulator-always-on;
 				meizu,cpu-dvfs-active;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_buck3_cpu: BUCK3 {
 				regulator-name = "vdd_apollo";
@@ -1171,6 +1184,9 @@
 				regulator-max-microvolt = <1200000>;
 				regulator-always-on;
 				meizu,cpu-dvfs-active;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_buck4_int: BUCK4 {
 				regulator-name = "vdd_int";
@@ -1180,6 +1196,9 @@
 				meizu,cached-voltage-rail;
 				regulator-coupled-with = <&m86_ldo8_int_m &m86_buck5_disp>;
 				regulator-coupled-max-spread = <400000 500000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_buck5_disp: BUCK5 {
 				regulator-name = "vdd_disp";
@@ -1189,6 +1208,9 @@
 				regulator-always-on;
 				regulator-coupled-with = <&m86_buck4_int &m86_ldo8_int_m>;
 				regulator-coupled-max-spread = <500000 400000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_ldo8_int_m: LDO8 {
 				regulator-name = "vdd_int_m";
@@ -1199,6 +1221,9 @@
 				meizu,cached-voltage-rail;
 				regulator-coupled-with = <&m86_buck4_int &m86_buck5_disp>;
 				regulator-coupled-max-spread = <400000 400000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_buck6_g3d: BUCK6 {
 				regulator-name = "vdd_g3d";
@@ -1206,12 +1231,96 @@
 				regulator-max-microvolt = <1100000>;
 				regulator-always-on;
 				meizu,gpu-normal-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_ldo10_g3d_m: LDO10 {
 				regulator-name = "vdd_g3d_m";
 				regulator-min-microvolt = <800000>;
 				regulator-max-microvolt = <800000>;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			/*
+			 * Firmware-owned rails whose voltage/enable remain
+			 * untouched (no voltage constraints or DVS writes),
+			 * configured strictly for OPMODE_STANDBY (0x40) in
+			 * SYS_SLEEP to match Flyme 8 standby power drop.
+			 */
+			BUCK10 {
+				regulator-name = "vdd12_ufs";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO4 {
+				regulator-name = "vdd09_hsif";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO5 {
+				regulator-name = "vdd18_apio";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO6 {
+				regulator-name = "vdd33_usb";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO7 {
+				regulator-name = "vdd_atlas_m";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO9 {
+				regulator-name = "vdd_apollo_m";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO11 {
+				regulator-name = "vdd11_dram";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO12 {
+				regulator-name = "vdd12_hsif";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+			LDO13 {
+				regulator-name = "vdd11_dram_clk";
+				regulator-always-on;
+				meizu,opmode-only;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			/*
 			 * Board LDOs. These constraints can write the voltage
@@ -1223,6 +1332,9 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			ldo17_reg: LDO17 {
 				regulator-name = "vdd28_sen";
@@ -1230,6 +1342,9 @@
 				regulator-max-microvolt = <2800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			m86_lcd_1v8: LDO18 {
 				regulator-name = "vdd18_lcd";
@@ -1237,6 +1352,9 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_lcd_3v3: LDO19 {
 				regulator-name = "vdd33_lcd";
@@ -1244,28 +1362,43 @@
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			m86_touch_3v3: LDO21 {
 				regulator-name = "vdd33_touch";
 				regulator-min-microvolt = <2900000>;
 				regulator-max-microvolt = <2900000>;
 				regulator-boot-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			m86_es705_1v1: LDO22 {
 				regulator-name = "vdd11_nr";
 				regulator-min-microvolt = <1100000>;
 				regulator-max-microvolt = <1100000>;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			m86_touch_1v8: LDO23 {
 				regulator-name = "vdd18_touch";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			ldo25_reg: LDO25 {
 				regulator-name = "vdd28_ps";
 				regulator-min-microvolt = <2800000>;
 				regulator-max-microvolt = <2800000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			ldo14_reg: LDO14 {
 				regulator-name = "vdd28_fp";
@@ -1273,12 +1406,18 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			ldo2_reg: LDO2 {
 				regulator-name = "vqmmc_sdcard";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			ldo27_reg: LDO27 {
 				regulator-name = "vdd18_nfc";
@@ -1286,26 +1425,41 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 			ldo15_reg: LDO15 {
 				regulator-name = "vdd18_bcam";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			ldo20_reg: LDO20 {
 				regulator-name = "vdd18_fcam";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			ldo24_reg: LDO24 {
 				regulator-name = "avdd28_drv";
 				regulator-min-microvolt = <2800000>;
 				regulator-max-microvolt = <2800000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 			ldo26_reg: LDO26 {
 				regulator-name = "vdd11_bcam";
 				regulator-min-microvolt = <1150000>;
 				regulator-max-microvolt = <1150000>;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
 			};
 		};
 	};

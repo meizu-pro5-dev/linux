@@ -225,11 +225,44 @@ unlock:
 	return ret;
 }
 
+static int m86_cpu_buck_set_suspend_disable(struct regulator_dev *rdev)
+{
+	struct m86_cpu_rail_context *ctx = rdev_get_drvdata(rdev);
+	struct s2mps11_info *info = ctx->info;
+	int rdev_id = rdev_get_id(rdev);
+	unsigned int val;
+	int ret;
+
+	mutex_lock(&info->m86_cpu_lock);
+	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
+	if (ret < 0)
+		goto unlock;
+
+	set_bit(rdev_id, info->suspend_state);
+	if (!(val & rdev->desc->enable_mask))
+		goto unlock;
+
+	ret = regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
+				 rdev->desc->enable_mask,
+				 S2MPS15_ENABLE_SUSPEND);
+	if (ret)
+		goto unlock;
+
+	ctx->state_valid = false;
+	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
+	if (!ret)
+		info->m86_cpu_ctrl[ctx->index] = val;
+unlock:
+	mutex_unlock(&info->m86_cpu_lock);
+	return ret;
+}
+
 static const struct regulator_ops m86_cpu_buck_active_ops = {
 	.list_voltage = regulator_list_voltage_linear_range,
 	.map_voltage = regulator_map_voltage_linear_range,
 	.is_enabled = regulator_is_enabled_regmap,
 	.get_voltage_sel = m86_cpu_get_selector,
 	.set_voltage_sel = m86_cpu_set_selector,
+	.set_suspend_disable = m86_cpu_buck_set_suspend_disable,
 	/* All steps settle internally. No enable/disable/mode/ramp-write ops. */
 };
