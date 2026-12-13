@@ -801,6 +801,23 @@ static bool link_active(struct modem_link_pm *pm)
 	return ret;
 }
 
+/*
+ * The link is mounted from the first CP wakeup until the LLI reports the
+ * unmount. Its clocks run all that time and deep sleep would power the LLI
+ * off under it, so the system must not suspend before UNMOUNTED.
+ */
+static bool link_mounted(struct modem_link_pm *pm)
+{
+	bool ret;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pm->lock, flags);
+	ret = pm->active && pm->fsm.state != PM_STATE_UNMOUNTED;
+	spin_unlock_irqrestore(&pm->lock, flags);
+
+	return ret;
+}
+
 static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 {
 	int cp2ap_wakeup;
@@ -923,13 +940,19 @@ int init_link_device_pm(struct link_device *ld,
 	pm->gpio_cp2ap_status = mld->gpio_cp_status;
 	pm->gpio_ap2cp_status = mld->gpio_ap_status;
 
+	/*
+	 * Arm CP link lines as wake IRQs (mif_request_irq() calls
+	 * enable_irq_wake()), not IRQF_NO_SUSPEND: the core wakes on an edge
+	 * and replays it after resume_noirq instead of running the link state
+	 * machine while devices are suspended.
+	 */
 	num = gpio_to_irq(pm->gpio_cp2ap_wakeup);
-	flags = IRQF_NO_THREAD | IRQF_NO_SUSPEND | IRQF_ONESHOT;
+	flags = IRQF_NO_THREAD | IRQF_ONESHOT;
 	snprintf(name, MAX_NAME_LEN, "%s_cp2ap_wakeup", pm->link_name);
 	mif_init_irq(&pm->cp2ap_wakeup_irq, num, name, flags);
 
 	num = gpio_to_irq(pm->gpio_cp2ap_status);
-	flags = IRQF_NO_THREAD | IRQF_NO_SUSPEND | IRQF_ONESHOT;
+	flags = IRQF_NO_THREAD | IRQF_ONESHOT;
 	snprintf(name, MAX_NAME_LEN, "%s_cp2ap_status", pm->link_name);
 	mif_init_irq(&pm->cp2ap_status_irq, num, name, flags);
 
@@ -1010,6 +1033,7 @@ int init_link_device_pm(struct link_device *ld,
 	pm->request_hold = request_hold;
 	pm->release_hold = release_hold;
 	pm->link_active = link_active;
+	pm->link_mounted = link_mounted;
 
 	return 0;
 }

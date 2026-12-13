@@ -362,7 +362,7 @@ int ss333_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 	register_cp_crash_notifier(&mc->event_nfb);
 
 	irq = mc->irq_phone_active;
-	flag = IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND;
+	flag = IRQF_TRIGGER_RISING;
 	ret = request_irq(irq, phone_active_handler, flag, "umts_active", mc);
 	if (ret) {
 		mif_err("ERR! request_irq(#%d) fail (err %d)\n", irq, ret);

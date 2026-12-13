@@ -205,6 +205,7 @@ struct modem_link_pm {
 	void (*request_hold)(struct modem_link_pm *pm);
 	void (*release_hold)(struct modem_link_pm *pm);
 	bool (*link_active)(struct modem_link_pm *pm);
+	bool (*link_mounted)(struct modem_link_pm *pm);
 
 	/*
 	Linux notifier lists

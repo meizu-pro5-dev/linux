@@ -209,6 +209,8 @@ struct exynos5_usbdrd_phy_drvdata {
 	u32 pmu_offset_usbdrd0_phy;
 	u32 pmu_offset_usbdrd1_phy;
 	bool has_common_clk_gate;
+	bool keep_powered;
+	bool has_exynos7_hs_tune;
 };
 
 /**
@@ -243,6 +245,7 @@ struct exynos5_usbdrd_phy {
 		struct regmap *reg_pmu;
 		u32 pmu_offset;
 		const struct exynos5_usbdrd_phy_config *phy_cfg;
+		bool powered;
 	} phys[EXYNOS5_DRDPHYS_NUM];
 	u32 extrefclk;
 	struct clk *ref_clk;
@@ -487,6 +490,10 @@ static int exynos5_usbdrd_phy_init(struct phy *phy)
 	/* UTMI or PIPE3 specific init */
 	inst->phy_cfg->phy_init(phy_drd);
 
+	if (phy_drd->drv_data->has_exynos7_hs_tune &&
+	    inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
+		exynos7_usbdrd_hs_tune(phy_drd);
+
 	/* reference clock settings */
 	reg = inst->phy_cfg->set_refclk(inst);
 
@@ -519,6 +526,10 @@ static int exynos5_usbdrd_phy_exit(struct phy *phy)
 	u32 reg;
 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
 	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
+
+	/* See exynos5_usbdrd_phy_power_off(). */
+	if (phy_drd->drv_data->keep_powered)
+		return 0;
 
 	ret = clk_prepare_enable(phy_drd->clk);
 	if (ret)
@@ -555,6 +566,11 @@ static int exynos5_usbdrd_phy_power_on(struct phy *phy)
 
 	dev_dbg(phy_drd->dev, "Request to power_on usbdrd_phy phy\n");
 
+	if (phy_drd->drv_data->keep_powered && inst->powered) {
+		inst->phy_cfg->phy_isol(inst, 0);
+		return 0;
+	}
+
 	clk_prepare_enable(phy_drd->ref_clk);
 	if (!phy_drd->drv_data->has_common_clk_gate) {
 		clk_prepare_enable(phy_drd->pipeclk);
@@ -582,6 +598,7 @@ static int exynos5_usbdrd_phy_power_on(struct phy *phy)
 
 	/* Power-on PHY*/
 	inst->phy_cfg->phy_isol(inst, 0);
+	inst->powered = true;
 
 	return 0;
 
@@ -606,6 +623,20 @@ static int exynos5_usbdrd_phy_power_off(struct phy *phy)
 	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
 
 	dev_dbg(phy_drd->dev, "Request to power_off usbdrd_phy phy\n");
+
+	/*
+	 * Exynos7: once the PHY is isolated with its clocks gated, PHY and
+	 * dwc3 register reads raise an asynchronous SError. dwc3 powers the
+	 * PHY off on system suspend, then touches PHY registers in phy_exit
+	 * and its own registers on resume before it powers the PHY on, so
+	 * the first suspend panicked. Keep the PHY powered as probe left
+	 * it; inst->powered avoids clock/regulator refcount leaks across
+	 * resume cycles.
+	 */
+	if (phy_drd->drv_data->keep_powered)
+		return 0;
+
+	inst->powered = false;
 
 	/* Power-off the PHY */
 	inst->phy_cfg->phy_isol(inst, 1);
@@ -1052,6 +1083,8 @@ static const struct exynos5_usbdrd_phy_drvdata exynos7_usbdrd_phy = {
 	.phy_ops		= &exynos7_usbdrd_phy_ops,
 	.pmu_offset_usbdrd0_phy	= EXYNOS5_USBDRD_PHY_CONTROL,
 	.has_common_clk_gate	= false,
+	.keep_powered		= true,
+	.has_exynos7_hs_tune	= true,
 };
 
 static const struct exynos5_usbdrd_phy_drvdata exynos850_usbdrd_phy = {

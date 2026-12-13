@@ -761,6 +761,30 @@ static int modem_suspend(struct device *pdev)
 {
 	struct modem_ctl *mc = dev_get_drvdata(pdev);
 
+#ifdef CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM
+	/*
+	 * A forced suspend (e.g. direct write to /sys/power/state) bypasses
+	 * wakeup sources. Lowering PDA_ACTIVE while LLI is mounted causes
+	 * LLI power loss in deep sleep and a post-wake SError panic when the
+	 * link-PM watchdog touches dead LLI registers. Refuse with -EBUSY.
+	 */
+	if (mc->msd) {
+		struct link_device *ld;
+
+		list_for_each_entry(ld, &mc->msd->link_dev_list, list) {
+			struct modem_link_pm *pm = &ld->pm;
+
+			if (pm->link_mounted && pm->link_mounted(pm)) {
+				dev_info_ratelimited(pdev,
+					"%s link mounted (%s), not suspending\n",
+					pm->link_name,
+					pm_state2str(pm->fsm.state));
+				return -EBUSY;
+			}
+		}
+	}
+#endif
+
 #ifdef CONFIG_LTE_MODEM_S5E7580
 	if (mc->ops.suspend_modem_ctrl != NULL) {
 		mif_err("%s: pd_active:0\n", mc->name);

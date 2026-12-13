@@ -15,10 +15,12 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/workqueue.h>
 
 #include <video/of_display_timing.h>
@@ -45,6 +47,10 @@
  */
 
 #define MIN_FB_WIDTH_FOR_16WORD_BURST 128
+
+/* Exynos 7420 SYSREG_TOP (0x10050000, BLK_TOP — reset across SYS_SLEEP). */
+#define EXYNOS7420_SYSREG_DISP_CFG		0x2910
+#define EXYNOS7420_DISP_CFG_UNMASK_GLOBAL	BIT(4)
 
 /*
  * Exynos7420 DECON-INT contains 2 internal DMA channels:
@@ -183,6 +189,7 @@ struct decon_context {
 	struct clk			*vclk;
 	struct clk			*aclk_disp;
 	void __iomem			*regs;
+	struct regmap			*sysreg;
 	unsigned long			irq_flags;
 	bool				i80_if;
 	wait_queue_head_t		wait_vsync_queue;
@@ -1598,6 +1605,16 @@ static void decon_i80_init(struct decon_context *ctx)
 		dev_warn(ctx->dev, "DECON reset did not finish: VIDCON0 0x%08x\n",
 			 val);
 
+	/*
+	 * SYSREG_TOP DISP_CFG loses power in SYS_SLEEP (BLK_TOP); unmask the
+	 * global DECON-to-DSIM path on every init, matching stock
+	 * decon_set_sysreg_disp_cfg().
+	 */
+	if (ctx->sysreg)
+		regmap_update_bits(ctx->sysreg, EXYNOS7420_SYSREG_DISP_CFG,
+				   EXYNOS7420_DISP_CFG_UNMASK_GLOBAL,
+				   EXYNOS7420_DISP_CFG_UNMASK_GLOBAL);
+
 	writel(readl(ctx->regs + DECON_CMU) & ~DECON_CMU_ALL_CLKGATE_ENABLE,
 	       ctx->regs + DECON_CMU);
 	writel(BLENDCON_NEW_8BIT_ALPHA_VALUE, ctx->regs + BLENDCON);
@@ -2145,6 +2162,19 @@ static int decon_probe(struct platform_device *pdev)
 		goto err_iounmap;
 	}
 
+	ctx->sysreg = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
+							       "samsung,disp-sysreg");
+	if (IS_ERR(ctx->sysreg)) {
+		ret = dev_err_probe(dev, PTR_ERR(ctx->sysreg),
+				    "failed to get disp sysreg\n");
+		goto err_iounmap;
+	}
+	if (!ctx->sysreg) {
+		ctx->sysreg = syscon_regmap_lookup_by_compatible("samsung,exynos7420-sysreg");
+		if (IS_ERR(ctx->sysreg))
+			ctx->sysreg = NULL;
+	}
+
 	ret =  platform_get_irq_byname(pdev, ctx->i80_if ? "lcd_sys" : "vsync");
 	if (ret < 0)
 		goto err_iounmap;
@@ -2239,6 +2269,13 @@ static int decon_remove(struct platform_device *pdev)
 static int exynos7_decon_suspend(struct device *dev)
 {
 	struct decon_context *ctx = dev_get_drvdata(dev);
+
+	/*
+	 * Ensure no TE-triggered command-mode frame fetch stays active across
+	 * system sleep if DECON was suspended outside decon_atomic_disable().
+	 */
+	if (ctx->i80_if)
+		decon_i80_stop(ctx);
 
 	clk_disable_unprepare(ctx->vclk);
 	clk_disable_unprepare(ctx->eclk);

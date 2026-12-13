@@ -264,7 +264,7 @@ struct exynos_mipi_video_phy {
 
 static int exynos7420_dsim_pair_enable(struct exynos_mipi_video_phy *state)
 {
-	unsigned int id, value;
+	unsigned int id, value, sysreg_val;
 	int ret;
 
 	for (id = 0; id < 2; id++) {
@@ -274,16 +274,28 @@ static int exynos7420_dsim_pair_enable(struct exynos_mipi_video_phy *state)
 		ret = regmap_read(state->regmaps[0], reg, &value);
 		if (ret)
 			return ret;
-		/* Preserve U-Boot's already enabled M4S4/M4S0 PHY, vendor path. */
-		if (value & BIT(0))
+		ret = regmap_read(state->regmaps[1],
+				  EXYNOS7420_SYSREG_MIPI_PHY_CON, &sysreg_val);
+		if (ret)
+			return ret;
+		/*
+		 * Preserve an already active M4S4/M4S0 PHY only when both PMU
+		 * isolation (PMU_ALIVE) and SYSREG D-PHY reset release
+		 * (0x10052930 in BLK_TOP, cleared across SYS_SLEEP) are set.
+		 */
+		if ((value & BIT(0)) && (sysreg_val & reset))
 			continue;
 		ret = regmap_update_bits(state->regmaps[0], reg, BIT(0), BIT(0));
 		if (ret)
 			return ret;
-		ret = regmap_update_bits(state->regmaps[1], 0x2930, reset, 0);
+		ret = regmap_update_bits(state->regmaps[1],
+					 EXYNOS7420_SYSREG_MIPI_PHY_CON,
+					 reset, 0);
 		if (ret)
 			return ret;
-		ret = regmap_update_bits(state->regmaps[1], 0x2930, reset, reset);
+		ret = regmap_update_bits(state->regmaps[1],
+					 EXYNOS7420_SYSREG_MIPI_PHY_CON,
+					 reset, reset);
 		if (ret)
 			return ret;
 	}
