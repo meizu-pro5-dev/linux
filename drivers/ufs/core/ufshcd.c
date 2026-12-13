@@ -9640,13 +9640,17 @@ static int ufshcd_link_state_transition(struct ufs_hba *hba,
 		 * unipro. But putting the link in hibern8 is much faster.
 		 *
 		 * Note also that putting the link in Hibern8 is a requirement
-		 * for entering DeepSleep.
+		 * for entering DeepSleep. Hosts with broken post-SSU Hibern8
+		 * can stop the HBA directly on non-DeepSleep link-off.
 		 */
-		ret = ufshcd_uic_hibern8_enter(hba);
-		if (ret) {
-			dev_err(hba->dev, "%s: hibern8 enter failed %d\n",
-					__func__, ret);
-			goto out;
+		if (!(hba->quirks & UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF) ||
+		    ufshcd_is_ufs_dev_deepsleep(hba)) {
+			ret = ufshcd_uic_hibern8_enter(hba);
+			if (ret) {
+				dev_err(hba->dev, "%s: hibern8 enter failed %d\n",
+						__func__, ret);
+				goto out;
+			}
 		}
 		/*
 		 * Change controller state to "reset state" which
@@ -9992,7 +9996,28 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			goto vendor_suspend;
 	}
 
-	if (!ufshcd_is_ufs_dev_active(hba)) {
+	/*
+	 * A link-off suspend power-cycles the device, so each LU holds a
+	 * POWER ON RESET unit attention. Each SDEV_EVT_POWER_ON_RESET_OCCURRED
+	 * is a KOBJ_CHANGE uevent, and Android's health HAL holds a wakeup
+	 * source for every uevent, aborting the next suspend attempt.
+	 * Mark this PM-initiated reset expected so SCSI consumes it quietly.
+	 */
+	if (old_link_state == UIC_LINK_OFF_STATE) {
+		struct scsi_device *sdev;
+
+		shost_for_each_device(sdev, hba->host)
+			sdev->expect_power_on_ua = 1;
+	}
+
+	/*
+	 * After a link-off suspend the device returns from power-on reset with
+	 * a POWER ON RESET unit attention pending on the device W-LUN. Send
+	 * START STOP UNIT during resume to consume it now rather than failing
+	 * the next suspend.
+	 */
+	if (old_link_state == UIC_LINK_OFF_STATE ||
+	    !ufshcd_is_ufs_dev_active(hba)) {
 		ret = ufshcd_set_dev_pwr_mode(hba, UFS_ACTIVE_PWR_MODE);
 		if (ret)
 			goto set_old_link_state;

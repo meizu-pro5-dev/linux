@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -191,6 +192,17 @@ static inline void exynos_ufs_ungate_clks(struct exynos_ufs *ufs)
 
 static int exynos7_ufs_drv_init(struct device *dev, struct exynos_ufs *ufs)
 {
+	/*
+	 * Exynos 7420 + Samsung KLUBG4G1BD cannot reliably enter Hibern8 right
+	 * after START STOP UNIT (DME_HIBER_ENTER intermittently times out with
+	 * -110). Keep the link active at runtime (UFS_PM_LVL_2) and power the
+	 * device down with link off for system suspend (UFS_PM_LVL_5, paired
+	 * with UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF), matching stock Exynos 7420
+	 * kernels so SYS_SLEEP cleanly resets and restores the link on resume.
+	 */
+	ufs->hba->rpm_lvl = UFS_PM_LVL_2;
+	ufs->hba->spm_lvl = UFS_PM_LVL_5;
+
 	return 0;
 }
 
@@ -968,7 +980,15 @@ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!ufs)
 		return 0;
 
-	if (on && status == PRE_CHANGE) {
+	/*
+	 * The internal clock controls live in the HCI. Touch them only while
+	 * the HCI is clocked: after the external clocks are enabled, and
+	 * before they are disabled. An unclocked access hangs the bus on 7420.
+	 */
+	if (!ufs->clk_hci_core || !__clk_is_enabled(ufs->clk_hci_core))
+		return 0;
+
+	if (on && status == POST_CHANGE) {
 		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
 			exynos_ufs_disable_auto_ctrl_hcc(ufs);
 		exynos_ufs_ungate_clks(ufs);
@@ -992,7 +1012,7 @@ static int exynos_ufs_pre_link(struct ufs_hba *hba)
 	exynos_ufs_config_intr(ufs, DFES_DEF_L4_ERRS, UNIPRO_L4);
 	exynos_ufs_set_unipro_pclk_div(ufs);
 
-	exynos_ufs_setup_clocks(hba, true, PRE_CHANGE);
+	exynos_ufs_setup_clocks(hba, true, POST_CHANGE);
 
 	/* unipro */
 	exynos_ufs_config_unipro(ufs);
@@ -1426,12 +1446,16 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	int ret;
 
 	if (ufs->icc)
 		icc_set_bw(ufs->icc, 800000, 800000);
 
-	if (!ufshcd_is_link_active(hba))
-		phy_power_on(ufs->phy);
+	if (!ufshcd_is_link_active(hba)) {
+		ret = phy_power_on(ufs->phy);
+		if (ret)
+			return ret;
+	}
 
 	exynos_ufs_config_smu(ufs);
 
@@ -1640,17 +1664,18 @@ static int exynos_ufs_probe(struct platform_device *pdev)
 
 	/*
 	 * DME_HIBER_ENTER right after START STOP UNIT to SLEEP or POWERDOWN
-	 * intermittently times out (-110), and the core enters Hibern8 for
-	 * every link-inactive level, including link-off. Keep the link
-	 * active: the vendor kernel defaults to SLEEP with the link active
-	 * at runtime and stops the HBA without Hibern8 for system sleep.
-	 * ufshcd_init() sets the defaults, so override them afterwards.
+	 * intermittently times out (-110) on Exynos 7420 + KLUBG4G1BD.
+	 * Keep the link active at runtime (UFS_PM_LVL_2) and power the device
+	 * and link off for system sleep (UFS_PM_LVL_5), relying on
+	 * UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF to stop the HBA without Hibern8,
+	 * matching the stock kernel and allowing full DME_LINKSTARTUP after
+	 * SYS_SLEEP power-off.
 	 */
 	if (drv_data && drv_data->opts & EXYNOS_UFS_OPT_BROKEN_H8_AFTER_SSU) {
 		struct ufs_hba *hba = platform_get_drvdata(pdev);
 
 		hba->rpm_lvl = UFS_PM_LVL_2;
-		hba->spm_lvl = UFS_PM_LVL_2;
+		hba->spm_lvl = UFS_PM_LVL_5;
 	}
 
 	return 0;
@@ -1731,7 +1756,8 @@ static const struct exynos_ufs_drv_data exynos_ufs_drvs = {
 				  UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR |
 				  UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
 				  UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL |
-				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
+				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING |
+				  UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF,
 	.opts			= EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL |
 				  EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |
 				  EXYNOS_UFS_OPT_BROKEN_RX_SEL_IDX |
@@ -1799,8 +1825,10 @@ static const struct of_device_id exynos_ufs_of_match[] = {
 };
 
 static const struct dev_pm_ops exynos_ufs_pm_ops = {
-	/* Keep UFS host alive during development s2idle to prevent disk deadlock */
+	SET_SYSTEM_SLEEP_PM_OPS(ufshcd_system_suspend, ufshcd_system_resume)
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
+	.prepare	= ufshcd_suspend_prepare,
+	.complete	= ufshcd_resume_complete,
 };
 
 static struct platform_driver exynos_ufs_pltform = {

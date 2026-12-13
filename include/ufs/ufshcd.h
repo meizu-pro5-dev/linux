@@ -663,6 +663,15 @@ enum ufshcd_quirks {
 	 * thus need this quirk to skip related flow.
 	 */
 	UFSHCD_QUIRK_MCQ_BROKEN_RTC			= 1 << 21,
+
+	/*
+	 * This quirk needs to be enabled if the host/device combination cannot
+	 * reliably enter Hibern8 immediately after START STOP UNIT (e.g.
+	 * Exynos 7420 + Samsung KLUBG4G1BD). Skip DME_HIBER_ENTER before
+	 * ufshcd_hba_stop() on UIC_LINK_OFF_STATE (except DeepSleep, which
+	 * requires Hibern8), matching stock vendor link-off behavior.
+	 */
+	UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF		= 1 << 22,
 };
 
 enum ufshcd_android_quirks {
