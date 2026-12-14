@@ -70,6 +70,7 @@ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
 obj-$(CONFIG_M86_TSU6721)	+= tsu6721.o
 obj-$(CONFIG_M86_FP_SECBUF)	+= m86-fp-secbuf.o
 m86-fp-secbuf-y			:= m86_fp_secbuf.o
+obj-$(CONFIG_M86_BCM47531_GPS)	+= m86-bcm47531-gps.o
 obj-$(CONFIG_MIPI_LLI)		+= mipi-lli/
 obj-$(CONFIG_SEC_MODEM_IF_V1)	+= modem_v1/
 obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o

@@ -611,6 +611,14 @@ config M86_FP_SECBUF
 	  (SECMEM_IOC_GET_FD_PHYS_ADDR) ioctls backed by a dedicated non-reusable
 	  32-bit reserved-memory DMA pool for Flyme 8 FPC1150B TrustZone DMA.
 
+config M86_BCM47531_GPS
+	tristate "Meizu PRO 5 Broadcom BCM47531 GNSS power/wake control"
+	depends on OF && GPIOLIB
+	help
+	  Power enable (GPS_PWR_EN) and HOST_REQ wakeup driver for the Broadcom
+	  BCM47531 GNSS receiver on Meizu PRO 5 (m86), exposing
+	  /sys/class/misc/gps/device/pwr for userspace gpsd over UART1.
+
 source "drivers/misc/mipi-lli/Kconfig"
 source "drivers/misc/modem_v1/Kconfig"
 endmenu

@@ -28,6 +28,7 @@
 		rtc0 = &m86_pmic;
 		rtc1 = &rtc;
 		serial0 = &serial_2;
+		serial1 = &serial_1;
 		serial4 = &serial_4;
 		i2c2 = &hsi2c_2;
 		i2c6 = &hsi2c_6;
@@ -190,6 +191,22 @@
 	fp_secbuf: fp-secbuf {
 		compatible = "meizu,m86-fp-secbuf";
 		memory-region = <&fp_secbuf_mem>;
+	};
+
+	/*
+	 * Broadcom BCM47531 GNSS power/wake control (paired with &serial_1 /
+	 * /dev/ttySAC1). Kept at root rather than under &serial_1 so Linux
+	 * serdev does not suppress /dev/ttySAC1.
+	 */
+	m86_gps: bcm47531-gps {
+		compatible = "meizu,m86-bcm47531-gps", "broadcom,bcm47531-gps",
+			     "broadcom,bcm47531_gps";
+		pinctrl-names = "default";
+		pinctrl-0 = <&m86_gps_en &m86_gps_hostwake>;
+		enable-gpios = <&gpj1 2 GPIO_ACTIVE_HIGH>;
+		host-wake-gpios = <&gpa2 7 GPIO_ACTIVE_HIGH>;
+		wakeup-source;
+		status = "okay";
 	};
 
 	dvdd29_tf: regulator-tf-2v9 {
@@ -1786,6 +1803,14 @@
 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
 	};
 
+	/* Active high HOST_REQ from BCM47531; pulled down while GPS is off. */
+	m86_gps_hostwake: gps-hostwake-pins {
+		samsung,pins = "gpa2-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
 	cwmcu_irq_pin: cwmcu-irq-pins {
 		samsung,pins = "gpa1-7";
 		samsung,pin-function = <0xf>;
@@ -2024,6 +2049,20 @@
 	clock-output-names = "rtc_clkout";
 	samsung,pmu-syscon = <&pmu_system_controller>;
 	samsung,no-wakeup-source;
+	status = "okay";
+};
+
+/*
+ * UART1 wired to Broadcom BCM47531 GNSS (921600 baud, RTS/CTS, 256 B FIFO).
+ * Uses exynos5433-uart drv_data so port index 1 receives its 256 B hardware
+ * FIFO (exynos4210-uart hardcodes fifosize[1] = 64). Kept childless so Linux
+ * serdev does not suppress /dev/ttySAC1; power/wake live on root m86_gps.
+ */
+&serial_1 {
+	compatible = "samsung,exynos5433-uart";
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_data &uart1_fctl>;
+	samsung,uart-fifosize = <256>;
 	status = "okay";
 };
 
@@ -3136,6 +3175,14 @@
 &pinctrl_touch {
 	pinctrl-names = "default";
 	pinctrl-0 = <&m86_touch_sleep>;
+
+	m86_gps_en: gps-en-pins {
+		samsung,pins = "gpj1-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+		samsung,pin-val = <0>;
+	};
 
 	m86_touch_sleep: m86-touch-sleep {
 		touch-input-none {
