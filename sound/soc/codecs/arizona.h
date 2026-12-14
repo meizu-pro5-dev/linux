@@ -59,6 +59,12 @@
 #define ARIZONA_MAX_DAI  10
 #define ARIZONA_MAX_ADSP 4
 
+#define ARIZONA_AIF_RATE_SEL       0
+
+#define ARIZONA_SAMPLE_RATE_SEL_1  0
+#define ARIZONA_SAMPLE_RATE_SEL_2  1
+#define ARIZONA_SAMPLE_RATE_SEL_3  2
+
 #define ARIZONA_DVFS_SR1_RQ	0x001
 #define ARIZONA_DVFS_ADSP1_RQ	0x100
 
@@ -69,6 +75,7 @@ struct wm_adsp;
 
 struct arizona_dai_priv {
 	int clk;
+	unsigned int rate_select;
 
 	struct snd_pcm_hw_constraint_list constraint;
 };

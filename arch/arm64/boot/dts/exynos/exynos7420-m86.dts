@@ -2048,6 +2048,12 @@
 	bluetooth {
 		compatible = "brcm,bcm4345c5";
 		max-speed = <1500000>;
+		/*
+		 * Hardware SCO PCM pins wired to WM8998 AIF2:
+		 * routing=0x00 (PCM), rate=0x01 (256 kbps), frame=0x00 (short/DSP_A),
+		 * sync=0x00 (slave), clock=0x00 (slave; WM8998 AIF2 drives BCLK/LRCLK).
+		 */
+		brcm,bt-pcm-int-params = [00 01 00 00 00];
 		shutdown-gpios = <&gpf5 7 GPIO_ACTIVE_HIGH>;
 		device-wakeup-gpios = <&gpf4 0 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&gpa2>;

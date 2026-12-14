@@ -630,7 +630,7 @@ const char *arizona_sample_rate_val_to_name(unsigned int rate_val)
 EXPORT_SYMBOL_GPL(arizona_sample_rate_val_to_name);
 
 const char * const arizona_rate_text[ARIZONA_RATE_ENUM_SIZE] = {
-	"SYNCCLK rate", "8kHz", "16kHz", "ASYNCCLK rate",
+	"SYNCCLK rate 1", "SYNCCLK rate 2", "SYNCCLK rate 3", "ASYNCCLK rate",
 };
 EXPORT_SYMBOL_GPL(arizona_rate_text);
 
@@ -1715,6 +1715,12 @@ static int arizona_hw_params_rate(struct snd_pcm_substream *substream,
 
 	switch (dai_priv->clk) {
 	case ARIZONA_CLK_SYSCLK:
+		if (dai_priv->rate_select > ARIZONA_SAMPLE_RATE_SEL_3) {
+			arizona_aif_err(dai, "Invalid SYSCLK rate select %u\n",
+					dai_priv->rate_select);
+			return -EINVAL;
+		}
+
 		switch (priv->arizona->type) {
 		case WM5102:
 			arizona_wm5102_set_dac_comp(component,
@@ -1724,13 +1730,17 @@ static int arizona_hw_params_rate(struct snd_pcm_substream *substream,
 			break;
 		}
 
-		snd_soc_component_update_bits(component, ARIZONA_SAMPLE_RATE_1,
+		snd_soc_component_update_bits(component,
+					      ARIZONA_SAMPLE_RATE_1 +
+					      dai_priv->rate_select,
 					      ARIZONA_SAMPLE_RATE_1_MASK,
 					      sr_val);
 		if (base)
 			snd_soc_component_update_bits(component,
 					base + ARIZONA_AIF_RATE_CTRL,
-					ARIZONA_AIF1_RATE_MASK, 0);
+					ARIZONA_AIF1_RATE_MASK,
+					dai_priv->rate_select <<
+					ARIZONA_AIF1_RATE_SHIFT);
 		break;
 	case ARIZONA_CLK_ASYNCCLK:
 		snd_soc_component_update_bits(component,
@@ -2022,12 +2032,31 @@ static int arizona_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	return 0;
 }
 
+static int arizona_set_clkdiv(struct snd_soc_dai *dai, int div_id, int div)
+{
+	struct snd_soc_component *component = dai->component;
+	struct arizona_priv *priv = snd_soc_component_get_drvdata(component);
+	struct arizona_dai_priv *dai_priv = &priv->dai[dai->id - 1];
+
+	switch (div_id) {
+	case ARIZONA_AIF_RATE_SEL:
+		if (div < ARIZONA_SAMPLE_RATE_SEL_1 ||
+		    div > ARIZONA_SAMPLE_RATE_SEL_3)
+			return -EINVAL;
+		dai_priv->rate_select = div;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 const struct snd_soc_dai_ops arizona_dai_ops = {
 	.startup = arizona_startup,
 	.set_fmt = arizona_set_fmt,
 	.set_tdm_slot = arizona_set_tdm_slot,
 	.hw_params = arizona_hw_params,
 	.set_sysclk = arizona_dai_set_sysclk,
+	.set_clkdiv = arizona_set_clkdiv,
 	.set_tristate = arizona_set_tristate,
 };
 EXPORT_SYMBOL_GPL(arizona_dai_ops);

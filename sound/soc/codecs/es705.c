@@ -50,6 +50,7 @@
 #define ES705_CMD_SEND_RETRIES		3
 
 #define ES705_RATES			SNDRV_PCM_RATE_8000_192000
+#define ES705_VOICE_RATES		(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000)
 #define ES705_FORMATS			(SNDRV_PCM_FMTBIT_S16_LE | \
 					 SNDRV_PCM_FMTBIT_S20_3LE | \
 					 SNDRV_PCM_FMTBIT_S24_LE | \
@@ -62,21 +63,64 @@ enum es705_route {
 	ES705_ROUTE_BOARD_MIC_DRC,
 	ES705_ROUTE_VOIP_HANDSET,
 	ES705_ROUTE_VOIP_SPEAKER,
+	ES705_ROUTE_VOIP_HEADPHONE,
+	ES705_ROUTE_VOIP_HEADSET,
+	ES705_ROUTE_VOIP_BT,
+	ES705_ROUTE_VOIP_BT_NREC_OFF,
+	ES705_ROUTE_VOICE_NB_HANDSET,
+	ES705_ROUTE_VOICE_NB_SPEAKER,
+	ES705_ROUTE_VOICE_NB_HEADPHONE,
+	ES705_ROUTE_VOICE_NB_HEADSET,
+	ES705_ROUTE_VOICE_NB_BT,
+	ES705_ROUTE_VOICE_NB_BT_NREC_OFF,
+	ES705_ROUTE_VOICE_WB_HANDSET,
+	ES705_ROUTE_VOICE_WB_SPEAKER,
+	ES705_ROUTE_VOICE_WB_HEADPHONE,
+	ES705_ROUTE_VOICE_WB_HEADSET,
+	ES705_ROUTE_VOICE_WB_BT,
+	ES705_ROUTE_VOICE_WB_BT_NREC_OFF,
 	ES705_ROUTE_MAX,
 };
 
 #define ES705_ROUTE_NONE		(-1)
 
 static const char * const es705_route_texts[] = {
-	[ES705_ROUTE_DHWPT]		= "DHWPT",
-	[ES705_ROUTE_BOARD_MIC]		= "Board Mic",
-	[ES705_ROUTE_BOARD_MIC_NS]	= "Board Mic NS",
-	[ES705_ROUTE_BOARD_MIC_DRC]	= "Board Mic DRC",
-	[ES705_ROUTE_VOIP_HANDSET]	= "VoIP Handset",
-	[ES705_ROUTE_VOIP_SPEAKER]	= "VoIP Speaker",
+	[ES705_ROUTE_DHWPT]			= "DHWPT",
+	[ES705_ROUTE_BOARD_MIC]			= "Board Mic",
+	[ES705_ROUTE_BOARD_MIC_NS]		= "Board Mic NS",
+	[ES705_ROUTE_BOARD_MIC_DRC]		= "Board Mic DRC",
+	[ES705_ROUTE_VOIP_HANDSET]		= "VoIP Handset",
+	[ES705_ROUTE_VOIP_SPEAKER]		= "VoIP Speaker",
+	[ES705_ROUTE_VOIP_HEADPHONE]		= "VoIP Headphone",
+	[ES705_ROUTE_VOIP_HEADSET]		= "VoIP Headset",
+	[ES705_ROUTE_VOIP_BT]			= "VoIP BT",
+	[ES705_ROUTE_VOIP_BT_NREC_OFF]		= "VoIP BT NREC Off",
+	[ES705_ROUTE_VOICE_NB_HANDSET]		= "Voice NB Handset",
+	[ES705_ROUTE_VOICE_NB_SPEAKER]		= "Voice NB Speaker",
+	[ES705_ROUTE_VOICE_NB_HEADPHONE]	= "Voice NB Headphone",
+	[ES705_ROUTE_VOICE_NB_HEADSET]		= "Voice NB Headset",
+	[ES705_ROUTE_VOICE_NB_BT]		= "Voice NB BT",
+	[ES705_ROUTE_VOICE_NB_BT_NREC_OFF]	= "Voice NB BT NREC Off",
+	[ES705_ROUTE_VOICE_WB_HANDSET]		= "Voice WB Handset",
+	[ES705_ROUTE_VOICE_WB_SPEAKER]		= "Voice WB Speaker",
+	[ES705_ROUTE_VOICE_WB_HEADPHONE]	= "Voice WB Headphone",
+	[ES705_ROUTE_VOICE_WB_HEADSET]		= "Voice WB Headset",
+	[ES705_ROUTE_VOICE_WB_BT]		= "Voice WB BT",
+	[ES705_ROUTE_VOICE_WB_BT_NREC_OFF]	= "Voice WB BT NREC Off",
 };
 
 static_assert(ARRAY_SIZE(es705_route_texts) == ES705_ROUTE_MAX);
+
+static inline bool es705_is_voice_route(enum es705_route route)
+{
+	return route >= ES705_ROUTE_VOICE_NB_HANDSET &&
+	       route <= ES705_ROUTE_VOICE_WB_BT_NREC_OFF;
+}
+
+static inline bool es705_is_48k_route(enum es705_route route)
+{
+	return route != ES705_ROUTE_DHWPT && !es705_is_voice_route(route);
+}
 
 struct es705_route_desc {
 	const u32 *cmds;
@@ -100,6 +144,8 @@ struct es705_priv {
 	enum es705_route desired_route;
 	int active_route;
 	unsigned int stream_rate[2];
+	unsigned int voice_stream_rate[2];
+	unsigned int voice_active;
 };
 
 static int es705_set_clocks(struct es705_priv *es705, bool on)
@@ -372,6 +418,104 @@ static const u32 es705_route_voip_speaker_cmds[] = {
 	0x8031039d, /* Preset 925: FT 2-Mic NS+AEC algo */
 };
 
+static const u32 es705_route_voip_headphone_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x903103ed, /* Preset 1005: 48 kHz 3-segment headphone VoIP */
+	0x80310250, /* Preset 592: 3-segment headphone VoIP algo */
+};
+
+static const u32 es705_route_voip_headset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x903103ee, /* Preset 1006: 48 kHz BT/WHS VoIP */
+	0x8031024e, /* Preset 590: BT/WHS VoIP algo (NS/AEC on) */
+};
+
+static const u32 es705_route_voip_bt_nrec_off_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f5, /* Preset 501: Port A master 48 kHz */
+	0x903103ee, /* Preset 1006: 48 kHz BT/WHS VoIP */
+	0x80310252, /* Preset 594: BT/WHS algo (NS/AEC off) */
+};
+
+/*
+ * Cellular Voice Call routes (NB = stock 30..35, WB = stock 40..45).
+ * Verified byte-for-byte against Flyme 5.1.5.0/8.0.5.0 bno:65152 firmware:
+ * Port A is set to 16 kHz (#502), and the route presets (#1332/#1363/#1313/#1315)
+ * bring up Port B (Shannon 333 CP PCM) and Port D (16 kHz I2S master to WM8998
+ * AIF1 slave). Returning to DHWPT sends #503/#512 to restore Port A/D slave.
+ */
+static const u32 es705_route_voice_nb_handset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x90310534, /* Preset 1332: CT 2-Mic NB/WB */
+	0x8031022a, /* Preset 554: CT 2-Mic NB algo */
+};
+
+static const u32 es705_route_voice_nb_speaker_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x90310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
+	0x8031039d, /* Preset 925: FT 2-Mic NB algo */
+};
+
+static const u32 es705_route_voice_nb_headphone_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x90310521, /* Preset 1313: 3-segment headphone NB/WB */
+	0x80310250, /* Preset 592: 3-segment headphone NB algo */
+};
+
+static const u32 es705_route_voice_nb_headset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x8031024e, /* Preset 590: BT/WHS NB algo (NREC on) */
+};
+
+static const u32 es705_route_voice_nb_bt_nrec_off_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310252, /* Preset 594: BT/WHS NB algo (NREC off) */
+};
+
+static const u32 es705_route_voice_wb_handset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x80310534, /* Preset 1332: CT 2-Mic NB/WB */
+	0x9031022b, /* Preset 555: CT 2-Mic WB algo */
+};
+
+static const u32 es705_route_voice_wb_speaker_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x80310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
+	0x9031039e, /* Preset 926: FT 2-Mic WB algo */
+};
+
+static const u32 es705_route_voice_wb_headphone_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x80310521, /* Preset 1313: 3-segment headphone NB/WB */
+	0x90310251, /* Preset 593: 3-segment headphone WB algo */
+};
+
+static const u32 es705_route_voice_wb_headset_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB */
+	0x9031024f, /* Preset 591: BT/WHS WB algo (NREC on) */
+};
+
+static const u32 es705_route_voice_wb_bt_nrec_off_cmds[] = {
+	0x90520000, /* DHWPT disable */
+	0x903101f6, /* Preset 502: Port A master 16 kHz */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB */
+	0x90310253, /* Preset 595: BT/WHS WB algo (NREC off) */
+};
+
 static const struct es705_route_desc es705_routes[ES705_ROUTE_MAX] = {
 	[ES705_ROUTE_DHWPT] = {
 		.cmds		= es705_route_dhwpt_cmds,
@@ -396,6 +540,70 @@ static const struct es705_route_desc es705_routes[ES705_ROUTE_MAX] = {
 	[ES705_ROUTE_VOIP_SPEAKER] = {
 		.cmds		= es705_route_voip_speaker_cmds,
 		.num_cmds	= ARRAY_SIZE(es705_route_voip_speaker_cmds),
+	},
+	[ES705_ROUTE_VOIP_HEADPHONE] = {
+		.cmds		= es705_route_voip_headphone_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_headphone_cmds),
+	},
+	[ES705_ROUTE_VOIP_HEADSET] = {
+		.cmds		= es705_route_voip_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_headset_cmds),
+	},
+	[ES705_ROUTE_VOIP_BT] = {
+		.cmds		= es705_route_voip_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_headset_cmds),
+	},
+	[ES705_ROUTE_VOIP_BT_NREC_OFF] = {
+		.cmds		= es705_route_voip_bt_nrec_off_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voip_bt_nrec_off_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_HANDSET] = {
+		.cmds		= es705_route_voice_nb_handset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_handset_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_SPEAKER] = {
+		.cmds		= es705_route_voice_nb_speaker_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_speaker_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_HEADPHONE] = {
+		.cmds		= es705_route_voice_nb_headphone_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_headphone_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_HEADSET] = {
+		.cmds		= es705_route_voice_nb_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_headset_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_BT] = {
+		.cmds		= es705_route_voice_nb_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_headset_cmds),
+	},
+	[ES705_ROUTE_VOICE_NB_BT_NREC_OFF] = {
+		.cmds		= es705_route_voice_nb_bt_nrec_off_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_nb_bt_nrec_off_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_HANDSET] = {
+		.cmds		= es705_route_voice_wb_handset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_handset_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_SPEAKER] = {
+		.cmds		= es705_route_voice_wb_speaker_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_speaker_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_HEADPHONE] = {
+		.cmds		= es705_route_voice_wb_headphone_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_headphone_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_HEADSET] = {
+		.cmds		= es705_route_voice_wb_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_headset_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_BT] = {
+		.cmds		= es705_route_voice_wb_headset_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_headset_cmds),
+	},
+	[ES705_ROUTE_VOICE_WB_BT_NREC_OFF] = {
+		.cmds		= es705_route_voice_wb_bt_nrec_off_cmds,
+		.num_cmds	= ARRAY_SIZE(es705_route_voice_wb_bt_nrec_off_cmds),
 	},
 };
 
@@ -633,6 +841,14 @@ err_route:
 	return ret;
 }
 
+static bool es705_primary_active_locked(struct es705_priv *es705)
+{
+	lockdep_assert_held(&es705->lock);
+
+	return es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK] ||
+	       es705->stream_rate[SNDRV_PCM_STREAM_CAPTURE];
+}
+
 static unsigned int es705_active_non_48k_rate_locked(struct es705_priv *es705)
 {
 	lockdep_assert_held(&es705->lock);
@@ -677,12 +893,27 @@ static int es705_route_put(struct snd_kcontrol *kcontrol,
 
 	mutex_lock(&es705->lock);
 
-	if (route != ES705_ROUTE_DHWPT) {
+	if (es705_is_48k_route(route)) {
+		if (es705->voice_active) {
+			dev_warn(es705->dev,
+				 "Cannot select 48 kHz ES705 route '%s' while voice call is active\n",
+				 es705_route_texts[route]);
+			mutex_unlock(&es705->lock);
+			return -EBUSY;
+		}
 		conflict_rate = es705_active_non_48k_rate_locked(es705);
 		if (conflict_rate) {
 			dev_warn(es705->dev,
 				 "Cannot select ES705 route '%s' while stream is active at %u Hz\n",
 				 es705_route_texts[route], conflict_rate);
+			mutex_unlock(&es705->lock);
+			return -EBUSY;
+		}
+	} else if (es705_is_voice_route(route)) {
+		if (es705_primary_active_locked(es705)) {
+			dev_warn(es705->dev,
+				 "Cannot select voice ES705 route '%s' while primary PCM is active\n",
+				 es705_route_texts[route]);
 			mutex_unlock(&es705->lock);
 			return -EBUSY;
 		}
@@ -730,7 +961,14 @@ static int es705_dai_hw_params(struct snd_pcm_substream *substream,
 	int ret = 0;
 
 	mutex_lock(&es705->lock);
-	if (es705->desired_route != ES705_ROUTE_DHWPT && rate != 48000) {
+	if (es705->voice_active || es705_is_voice_route(es705->desired_route)) {
+		dev_err(es705->dev,
+			"Primary PCM unavailable while ES705 voice route '%s' is active\n",
+			es705_route_texts[es705->desired_route]);
+		ret = -EBUSY;
+		goto out;
+	}
+	if (es705_is_48k_route(es705->desired_route) && rate != 48000) {
 		dev_err(es705->dev,
 			"ES705 route '%s' requires 48000 Hz (got %u Hz)\n",
 			es705_route_texts[es705->desired_route], rate);
@@ -798,35 +1036,146 @@ static const struct snd_soc_dai_ops es705_dai_ops = {
 	.prepare	= es705_dai_prepare,
 };
 
-static struct snd_soc_dai_driver es705_dai = {
-	.name = "es705-dhwpt",
-	.playback = {
-		.stream_name = "DHWPT Playback",
-		.channels_min = 1,
-		.channels_max = 6,
-		.rates = ES705_RATES,
-		.formats = ES705_FORMATS,
+static int es705_voice_dai_startup(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	es705->voice_active++;
+	mutex_unlock(&es705->lock);
+	return 0;
+}
+
+static int es705_voice_dai_hw_params(struct snd_pcm_substream *substream,
+				     struct snd_pcm_hw_params *params,
+				     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+	unsigned int rate = params_rate(params);
+	int ret = 0;
+
+	if (rate != 8000 && rate != 16000) {
+		dev_err(es705->dev, "ES705 voice DAI requires 8000 or 16000 Hz (got %u Hz)\n",
+			rate);
+		return -EINVAL;
+	}
+
+	mutex_lock(&es705->lock);
+	if (es705_is_48k_route(es705->desired_route)) {
+		dev_err(es705->dev,
+			"Cannot open voice DAI while 48 kHz ES705 route '%s' is selected\n",
+			es705_route_texts[es705->desired_route]);
+		ret = -EBUSY;
+		goto out;
+	}
+	es705->voice_stream_rate[substream->stream] = rate;
+out:
+	mutex_unlock(&es705->lock);
+	return ret;
+}
+
+static int es705_voice_dai_hw_free(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	es705->voice_stream_rate[substream->stream] = 0;
+	mutex_unlock(&es705->lock);
+	return 0;
+}
+
+static void es705_voice_dai_shutdown(struct snd_pcm_substream *substream,
+				     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	es705->voice_stream_rate[substream->stream] = 0;
+	if (es705->voice_active > 0)
+		es705->voice_active--;
+
+	/*
+	 * If all voice substreams have closed while a cellular voice route is
+	 * still active (e.g. HAL exited without resetting), restore DHWPT so
+	 * Port D returns to slave mode and primary audio is never stranded.
+	 */
+	if (es705->voice_active == 0 &&
+	    (es705_is_voice_route(es705->desired_route) ||
+	     (es705->active_route >= 0 &&
+	      es705_is_voice_route((enum es705_route)es705->active_route)))) {
+		es705->desired_route = ES705_ROUTE_DHWPT;
+		if (es705->booted)
+			es705_apply_route_locked(es705, ES705_ROUTE_DHWPT, true);
+	}
+	mutex_unlock(&es705->lock);
+}
+
+static const struct snd_soc_dai_ops es705_voice_dai_ops = {
+	.startup	= es705_voice_dai_startup,
+	.hw_params	= es705_voice_dai_hw_params,
+	.hw_free	= es705_voice_dai_hw_free,
+	.shutdown	= es705_voice_dai_shutdown,
+	.prepare	= es705_dai_prepare,
+};
+
+static struct snd_soc_dai_driver es705_dais[] = {
+	{
+		.name = "es705-dhwpt",
+		.id = 0,
+		.playback = {
+			.stream_name = "DHWPT Playback",
+			.channels_min = 1,
+			.channels_max = 6,
+			.rates = ES705_RATES,
+			.formats = ES705_FORMATS,
+		},
+		.capture = {
+			.stream_name = "DHWPT Capture",
+			.channels_min = 1,
+			.channels_max = 6,
+			.rates = ES705_RATES,
+			.formats = ES705_FORMATS,
+		},
+		.ops = &es705_dai_ops,
 	},
-	.capture = {
-		.stream_name = "DHWPT Capture",
-		.channels_min = 1,
-		.channels_max = 6,
-		.rates = ES705_RATES,
-		.formats = ES705_FORMATS,
+	{
+		.name = "es705-voice",
+		.id = 1,
+		.playback = {
+			.stream_name = "Voice Playback",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = ES705_VOICE_RATES,
+			.formats = ES705_FORMATS,
+		},
+		.capture = {
+			.stream_name = "Voice Capture",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = ES705_VOICE_RATES,
+			.formats = ES705_FORMATS,
+		},
+		.ops = &es705_voice_dai_ops,
 	},
-	.ops = &es705_dai_ops,
 };
 
 static const struct snd_soc_dapm_widget es705_dapm_widgets[] = {
 	SND_SOC_DAPM_INPUT("PORTA IN"),
+	SND_SOC_DAPM_INPUT("PORTB IN"),
 	SND_SOC_DAPM_INPUT("ES705 DMIC"),
 	SND_SOC_DAPM_OUTPUT("PORTA OUT"),
+	SND_SOC_DAPM_OUTPUT("PORTB OUT"),
 };
 
 static const struct snd_soc_dapm_route es705_dapm_routes[] = {
 	{ "PORTA OUT", NULL, "DHWPT Playback" },
 	{ "DHWPT Capture", NULL, "PORTA IN" },
 	{ "DHWPT Capture", NULL, "ES705 DMIC" },
+	{ "PORTB OUT", NULL, "Voice Playback" },
+	{ "Voice Capture", NULL, "PORTB IN" },
+	{ "Voice Capture", NULL, "ES705 DMIC" },
 };
 
 static const struct snd_soc_component_driver es705_component_driver = {
@@ -906,6 +1255,11 @@ static int es705_pm_prepare(struct device *dev)
 	struct es705_priv *es705 = dev_get_drvdata(dev);
 
 	mutex_lock(&es705->lock);
+	if (es705->voice_active) {
+		dev_info(dev, "ES705 staying active across suspend (voice call active)\n");
+		mutex_unlock(&es705->lock);
+		return 0;
+	}
 	es705_halt_locked(es705);
 	mutex_unlock(&es705->lock);
 
@@ -980,7 +1334,7 @@ static int es705_spi_probe(struct spi_device *spi)
 	}
 
 	return devm_snd_soc_register_component(dev, &es705_component_driver,
-					       &es705_dai, 1);
+					       es705_dais, ARRAY_SIZE(es705_dais));
 }
 
 static const struct of_device_id es705_of_match[] = {
