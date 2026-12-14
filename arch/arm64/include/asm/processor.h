@@ -51,8 +51,12 @@
  * TASK_UNMAPPED_BASE - the lower boundary of the mmap VM area.
  */
 
-#define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
-#define TASK_SIZE_64		(UL(1) << vabits_actual)
+/* Cap user-space VA window at 39 bits (512 GiB, matching Android GKI 4K-page
+ * ABI and Xiaomi HyperOS RefBase RBSAN <= 0x7fffffffff check) while keeping
+ * 48-bit kernel VA_BITS / PAGE_OFFSET ABI intact for prebuilt vendor .ko modules.
+ */
+#define DEFAULT_MAP_WINDOW_64	(UL(1) << 39)
+#define TASK_SIZE_64		(UL(1) << 39)
 #define TASK_SIZE_MAX		(UL(1) << VA_BITS)
 
 #ifdef CONFIG_COMPAT
