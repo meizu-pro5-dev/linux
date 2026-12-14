@@ -162,6 +162,8 @@ static int ss333_off(struct modem_ctl *mc)
 	}
 
 	mc->phone_state = STATE_OFFLINE;
+	if (wake_lock_active(&mc->mc_wake_lock))
+		wake_unlock(&mc->mc_wake_lock);
 	spin_unlock_irqrestore(&mc->lock, flags);
 
 	if (ld->off)
@@ -170,6 +172,7 @@ static int ss333_off(struct modem_ctl *mc)
 	gpio_set_value(mc->gpio_cp_reset, 0);
 
 	gpio_set_value(mc->gpio_cp_on, 0);
+	gpio_set_value(mc->gpio_pda_active, 0);
 
 	mif_err("---\n");
 	return 0;
@@ -257,7 +260,12 @@ static int ss333_boot_on(struct modem_ctl *mc)
 
 	mif_err("+++\n");
 
-	disable_irq_nosync(mc->irq_phone_active);
+	spin_lock_irqsave(&mc->lock, flags);
+	if (mc->phone_active_irq_enabled) {
+		disable_irq_nosync(mc->irq_phone_active);
+		mc->phone_active_irq_enabled = false;
+	}
+	spin_unlock_irqrestore(&mc->lock, flags);
 
 	gpio_set_value(mc->gpio_ap_status, 1);
 
@@ -291,12 +299,23 @@ static int ss333_boot_off(struct modem_ctl *mc)
 
 static int ss333_boot_done(struct modem_ctl *mc)
 {
+	unsigned long flags;
+	bool need_enable = false;
+
 	mif_err("+++\n");
 
 	if (wake_lock_active(&mc->mc_wake_lock))
 		wake_unlock(&mc->mc_wake_lock);
 
-	enable_irq(mc->irq_phone_active);
+	spin_lock_irqsave(&mc->lock, flags);
+	if (!mc->phone_active_irq_enabled) {
+		mc->phone_active_irq_enabled = true;
+		need_enable = true;
+	}
+	spin_unlock_irqrestore(&mc->lock, flags);
+
+	if (need_enable)
+		enable_irq(mc->irq_phone_active);
 
 	mif_err("---\n");
 	return 0;
@@ -369,6 +388,7 @@ int ss333_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 		mif_err("xxx\n");
 		return ret;
 	}
+	mc->phone_active_irq_enabled = true;
 	ret = enable_irq_wake(irq);
 	if (ret)
 		mif_err("enable_irq_wake(#%d) fail (err %d)\n", irq, ret);

@@ -146,6 +146,7 @@ struct mipi_lli {
 
 	unsigned int		irq;		/* irq allocated */
 	unsigned int		irq_sig;	/* irq_sig allocated */
+	bool			irqs_enabled;
 	bool			irq_sig_active;
 	void __iomem		*regs;		/* device memory/io */
 	void __iomem		*remote_regs;	/* device memory/io */
@@ -178,6 +179,7 @@ struct lli_driver {
 	int	flags;
 
 	int	(*init)(struct mipi_lli *lli);
+	int	(*reset)(struct mipi_lli *lli);
 	int	(*exit)(struct mipi_lli *lli);
 	int	(*set_master)(struct mipi_lli *lli, bool is_master);
 	int	(*link_startup_mount)(struct mipi_lli *lli);

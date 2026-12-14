@@ -172,7 +172,7 @@ static struct modem_ctl *create_modemctl_device(struct platform_device *pdev,
 		mif_err("%s: call_modem_init_func fail (err %d)\n",
 			pdata->name, ret);
 		mif_err("%s: xxx\n", pdata->name);
-		kfree(modemctl);
+		devm_kfree(dev, modemctl);
 		return NULL;
 	}
 
@@ -234,7 +234,7 @@ static struct io_device *create_io_device(struct platform_device *pdev,
 	/* register misc device or net device */
 	ret = exynos_init_io_device(iod);
 	if (ret) {
-		kfree(iod);
+		devm_kfree(dev, iod);
 		mif_err("exynos_init_io_device fail (%d)\n", ret);
 		return NULL;
 	}
@@ -622,9 +622,11 @@ static struct modem_data *modem_if_parse_dt_pdata(struct device *dev)
 	}
 
 	if (parse_dt_iodevs_pdata(dev, iodevs, pdata)) {
+		of_node_put(iodevs);
 		mif_err("DT error: failed to parse iodevs\n");
 		goto error;
 	}
+	of_node_put(iodevs);
 
 	dev->platform_data = pdata;
 	mif_info("DT parse complete!\n");
@@ -666,6 +668,12 @@ static int __devinit modem_probe(struct platform_device *pdev)
 
 	mif_err("%s: +++\n", pdev->name);
 
+#ifdef CONFIG_LINK_DEVICE_LLI
+	/* Ensure mipi-lli has probed before requesting GPIOs and shmem */
+	if (!mipi_lli_get_phys_size())
+		return -EPROBE_DEFER;
+#endif
+
 	if (dev->of_node) {
 		pdata = modem_if_parse_dt_pdata(dev);
 		if (IS_ERR(pdata)) {
@@ -683,7 +691,6 @@ static int __devinit modem_probe(struct platform_device *pdev)
 	modemctl = create_modemctl_device(pdev, msd);
 	if (!modemctl) {
 		mif_err("%s: modemctl == NULL\n", pdata->name);
-		kfree(msd);
 		return -ENOMEM;
 	}
 
@@ -707,6 +714,8 @@ static int __devinit modem_probe(struct platform_device *pdev)
 	/* create io deivces and connect to modemctl device */
 	size = sizeof(struct io_device *) * pdata->num_iodevs;
 	iod = (struct io_device **)devm_kzalloc(dev, size, GFP_KERNEL);
+	if (!iod)
+		goto free_mc;
 	for (i = 0; i < pdata->num_iodevs; i++) {
 		iod[i] = create_io_device(pdev, &pdata->iodevs[i], msd,
 					modemctl, pdata);
@@ -728,17 +737,7 @@ static int __devinit modem_probe(struct platform_device *pdev)
 	return 0;
 
 free_iod:
-	for (i = 0; i < pdata->num_iodevs; i++) {
-		if (iod[i])
-			kfree(iod[i]);
-	}
 free_mc:
-	if (modemctl)
-		kfree(modemctl);
-
-	if (msd)
-		kfree(msd);
-
 	mif_err("%s: xxx\n", pdata->name);
 	return -ENOMEM;
 }
@@ -761,13 +760,21 @@ static int modem_suspend(struct device *pdev)
 {
 	struct modem_ctl *mc = dev_get_drvdata(pdev);
 
-#ifdef CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM
+	if (!mc)
+		return 0;
+
 	/*
-	 * A forced suspend (e.g. direct write to /sys/power/state) bypasses
-	 * wakeup sources. Lowering PDA_ACTIVE while LLI is mounted causes
-	 * LLI power loss in deep sleep and a post-wake SError panic when the
-	 * link-PM watchdog touches dead LLI registers. Refuse with -EBUSY.
+	 * Refuse forced suspend during CP boot or while the MIPI-LLI link is
+	 * mounted: deep S2R powers off the LLI domain and lowering PDA_ACTIVE
+	 * mid-mount leaves the link-PM watchdog touching dead LLI registers.
 	 */
+	if (mc->phone_state == STATE_BOOTING) {
+		dev_info_ratelimited(pdev, "%s CP booting, not suspending\n",
+				     mc->name);
+		return -EBUSY;
+	}
+
+#ifdef CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM
 	if (mc->msd) {
 		struct link_device *ld;
 
@@ -782,6 +789,15 @@ static int modem_suspend(struct device *pdev)
 				return -EBUSY;
 			}
 		}
+	}
+#endif
+
+#ifdef CONFIG_LINK_DEVICE_LLI
+	if (mipi_lli_get_link_status() != LLI_UNMOUNTED) {
+		dev_info_ratelimited(pdev,
+			"%s LLI status %d != UNMOUNTED, not suspending\n",
+			mc->name, mipi_lli_get_link_status());
+		return -EBUSY;
 	}
 #endif
 
@@ -812,6 +828,9 @@ static int modem_resume(struct device *pdev)
 {
 	struct modem_ctl *mc = dev_get_drvdata(pdev);
 
+	if (!mc)
+		return 0;
+
 #ifdef CONFIG_LTE_MODEM_S5E7580
 	if (mc->ops.suspend_modem_ctrl != NULL) {
 		mif_err("%s: pd_active:1\n", mc->name);
@@ -826,7 +845,8 @@ static int modem_resume(struct device *pdev)
 	print_status(mc);
 #endif
 
-	gpio_set_value(mc->gpio_pda_active, 1);
+	if (mc->phone_state != STATE_OFFLINE)
+		gpio_set_value(mc->gpio_pda_active, 1);
 	//if ((mipi_lli_get_link_status() == LLI_UNMOUNTED) ||
 	//	(gpio_get_value(mc->gpio_ap_wakeup) == 0))
 	//	mipi_lli_reload();
@@ -842,6 +862,32 @@ static int modem_resume(struct device *pdev)
 #define modem_resume	NULL
 #endif
 
+static ssize_t value_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct modem_ctl *mc = dev_get_drvdata(dev);
+
+	if (!mc)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n", gpio_get_value(mc->gpio_cp_status));
+}
+static DEVICE_ATTR_RO(value);
+
+static struct attribute *cp_status_attrs[] = {
+	&dev_attr_value.attr,
+	NULL
+};
+
+static const struct attribute_group cp_status_group = {
+	.name = "cp_status",
+	.attrs = cp_status_attrs,
+};
+
+static const struct attribute_group *modem_groups[] = {
+	&cp_status_group,
+	NULL
+};
+
 static const struct dev_pm_ops modem_pm_ops = {
 	.suspend = modem_suspend,
 	.resume = modem_resume,
@@ -854,6 +900,7 @@ static struct platform_driver modem_driver = {
 		.name = "mif_exynos",
 		.owner = THIS_MODULE,
 		.pm = &modem_pm_ops,
+		.dev_groups = modem_groups,
 
 #ifdef CONFIG_OF
 		.of_match_table = of_match_ptr(sec_modem_match),

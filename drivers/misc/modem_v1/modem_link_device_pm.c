@@ -83,11 +83,6 @@ static inline void print_pm_fsm(struct modem_link_pm *pm)
 
 static void pm_wdog_bark(struct timer_list *t);
 
-static inline void change_irq_level(unsigned int irq, unsigned int value)
-{
-	irq_set_irq_type(irq, value ? IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH);
-}
-
 static inline void release_ap2cp_wakeup(struct modem_link_pm *pm)
 {
 	gpio_set_value(pm->gpio_ap2cp_wakeup, 0);
@@ -650,8 +645,6 @@ static irqreturn_t cp2ap_wakeup_handler(int irq, void *data)
 	else
 		run_pm_fsm(pm, PM_EVENT_CP2AP_WAKEUP_LOW);
 
-	change_irq_level(irq, cp2ap_wakeup);
-
 	return IRQ_HANDLED;
 }
 
@@ -665,8 +658,6 @@ static irqreturn_t cp2ap_status_handler(int irq, void *data)
 		run_pm_fsm(pm, PM_EVENT_CP2AP_STATUS_HIGH);
 	else
 		run_pm_fsm(pm, PM_EVENT_CP2AP_STATUS_LOW);
-
-	change_irq_level(irq, cp2ap_status);
 
 	return IRQ_HANDLED;
 }
@@ -820,8 +811,6 @@ static bool link_mounted(struct modem_link_pm *pm)
 
 static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 {
-	int cp2ap_wakeup;
-	int cp2ap_status;
 	enum pm_state state;
 	unsigned long flags;
 
@@ -849,14 +838,10 @@ static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 	}
 
 	/*
-	Enable every CP-to-AP IRQ and set it as a wake-up source
-	*/
-	cp2ap_wakeup = gpio_get_value(pm->gpio_cp2ap_wakeup);
-	change_irq_level(pm->cp2ap_wakeup_irq.num, cp2ap_wakeup);
+	 * Enable CP-to-AP IRQs (both-edge wake-capable, no irq_set_irq_type
+	 * from atomic context).
+	 */
 	mif_enable_irq(&pm->cp2ap_wakeup_irq);
-
-	cp2ap_status = gpio_get_value(pm->gpio_cp2ap_status);
-	change_irq_level(pm->cp2ap_status_irq.num, cp2ap_status);
 	mif_enable_irq(&pm->cp2ap_status_irq);
 
 	set_pm_fsm(pm, PM_STATE_UNMOUNTED, state, event);
@@ -885,6 +870,10 @@ static void stop_link_pm(struct modem_link_pm *pm)
 		goto exit;
 
 	pm->active = false;
+	pm->hold_requested = false;
+
+	del_timer(&pm->wdog.timer);
+	cancel_cp_free(pm);
 
 	mif_disable_irq(&pm->cp2ap_wakeup_irq);
 	mif_err("%s: PM %s_irq#%d handler disabled\n", pm->link_name,
@@ -897,6 +886,7 @@ static void stop_link_pm(struct modem_link_pm *pm)
 	state = pm->fsm.state;
 	event = PM_EVENT_STOP_PM;
 	set_pm_fsm(pm, state, PM_STATE_UNMOUNTED, event);
+	unlock_pm_wake(pm);
 #ifdef DEBUG_MODEM_IF
 	print_pm_event(pm, event);
 #endif
@@ -919,8 +909,6 @@ int init_link_device_pm(struct link_device *ld,
 {
 	struct lli_link_device *mld = container_of(ld, struct lli_link_device, ld);
 	int err;
-	int cp2ap_wakeup;
-	int cp2ap_status;
 	unsigned int num;
 	unsigned long flags;
 	char name[MAX_NAME_LEN];
@@ -941,18 +929,20 @@ int init_link_device_pm(struct link_device *ld,
 	pm->gpio_ap2cp_status = mld->gpio_ap_status;
 
 	/*
+	 * Use both edges with the GPIO level read in the handler instead of
+	 * flipping level triggers via irq_set_irq_type() from hard-IRQ context.
 	 * Arm CP link lines as wake IRQs (mif_request_irq() calls
 	 * enable_irq_wake()), not IRQF_NO_SUSPEND: the core wakes on an edge
 	 * and replays it after resume_noirq instead of running the link state
 	 * machine while devices are suspended.
 	 */
+	flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_NO_THREAD;
+
 	num = gpio_to_irq(pm->gpio_cp2ap_wakeup);
-	flags = IRQF_NO_THREAD | IRQF_ONESHOT;
 	snprintf(name, MAX_NAME_LEN, "%s_cp2ap_wakeup", pm->link_name);
 	mif_init_irq(&pm->cp2ap_wakeup_irq, num, name, flags);
 
 	num = gpio_to_irq(pm->gpio_cp2ap_status);
-	flags = IRQF_NO_THREAD | IRQF_ONESHOT;
 	snprintf(name, MAX_NAME_LEN, "%s_cp2ap_status", pm->link_name);
 	mif_init_irq(&pm->cp2ap_status_irq, num, name, flags);
 
@@ -967,16 +957,37 @@ int init_link_device_pm(struct link_device *ld,
 	mif_err("AP2CP_STATUS GPIO:%d\n", pm->gpio_ap2cp_status);
 
 	/*
+	 * Initialize locks, timer, wakeup source and workqueue before
+	 * requesting IRQs so handlers and stop_link_pm() always see valid state.
+	 */
+	spin_lock_init(&pm->lock);
+	timer_setup(&pm->wdog.timer, pm_wdog_bark, 0);
+
+	snprintf(pm->wlock_name, MAX_NAME_LEN, "%s_pm_wlock", pm->link_name);
+	wake_lock_init(&pm->wlock, WAKE_LOCK_SUSPEND, pm->wlock_name);
+
+	snprintf(pm->wq_name, MAX_NAME_LEN, "%s_pm_wq", pm->link_name);
+	pm->wq = alloc_workqueue(pm->wq_name, WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (!pm->wq) {
+		mif_err("%s: ERR! fail to create %s\n",
+			pm->link_name, pm->wq_name);
+		return -EFAULT;
+	}
+
+	INIT_DELAYED_WORK(&pm->cp_free_dwork, cp_free_work_func);
+
+	init_pm_fsm(pm);
+
+	/*
 	Register cp2ap_wakeup IRQ handler
 	*/
-	cp2ap_wakeup = gpio_get_value(pm->gpio_cp2ap_wakeup);
-	change_irq_level(pm->cp2ap_wakeup_irq.num, cp2ap_wakeup);
-
 	err = mif_request_irq(&pm->cp2ap_wakeup_irq, cp2ap_wakeup_handler, pm);
 	if (err) {
 		mif_err("%s: ERR! request_irq(%s#%d) fail (%d)\n",
 			pm->link_name, pm->cp2ap_wakeup_irq.name,
 			pm->cp2ap_wakeup_irq.num, err);
+		destroy_workqueue(pm->wq);
+		pm->wq = NULL;
 		return err;
 	}
 	mif_disable_irq(&pm->cp2ap_wakeup_irq);
@@ -987,42 +998,20 @@ int init_link_device_pm(struct link_device *ld,
 	/*
 	Register cp2ap_status IRQ handler
 	*/
-	cp2ap_status = gpio_get_value(pm->gpio_cp2ap_status);
-	change_irq_level(pm->cp2ap_status_irq.num, cp2ap_status);
-
 	err = mif_request_irq(&pm->cp2ap_status_irq, cp2ap_status_handler, pm);
 	if (err) {
 		mif_err("%s: ERR! request_irq(%s#%d) fail (%d)\n",
 			pm->link_name, pm->cp2ap_status_irq.name,
 			pm->cp2ap_status_irq.num, err);
 		free_irq(pm->cp2ap_wakeup_irq.num, pm);
+		destroy_workqueue(pm->wq);
+		pm->wq = NULL;
 		return err;
 	}
 	mif_disable_irq(&pm->cp2ap_status_irq);
 
 	mif_err("%s: %s_irq#%d handler registered\n", pm->link_name,
 		pm->cp2ap_status_irq.name, pm->cp2ap_status_irq.num);
-
-	/*
-	Initialize common variables for PM
-	*/
-	spin_lock_init(&pm->lock);
-
-	snprintf(pm->wlock_name, MAX_NAME_LEN, "%s_pm_wlock", pm->link_name);
-	wake_lock_init(&pm->wlock, WAKE_LOCK_SUSPEND, pm->wlock_name);
-
-	snprintf(pm->wq_name, MAX_NAME_LEN, "%s_pm_wq", pm->link_name);
-	flags = 0 | WQ_UNBOUND | WQ_HIGHPRI;
-	pm->wq = alloc_workqueue(pm->wq_name, flags, 1);
-	if (!pm->wq) {
-		mif_err("%s: ERR! fail to create %s\n",
-			pm->link_name, pm->wq_name);
-		return -EFAULT;
-	}
-
-	INIT_DELAYED_WORK(&pm->cp_free_dwork, cp_free_work_func);
-
-	init_pm_fsm(pm);
 
 	/*
 	Register PM functions set by the common link PM framework and used by

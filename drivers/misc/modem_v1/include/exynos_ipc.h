@@ -111,7 +111,7 @@ struct __packed exynos_link_header {
 
 struct __packed exynos_seq_num {
 	u16 frame_cnt;
-	u8 ch_cnt[255];
+	u8 ch_cnt[256];
 };
 
 struct exynos_frame_data {

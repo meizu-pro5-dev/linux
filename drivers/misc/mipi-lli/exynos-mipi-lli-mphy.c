@@ -262,7 +262,8 @@ static struct exynos_mphy_driver exynos_combo_mphy_driver = {
 
 static int exynos_mipi_lli_mphy_get_setting(struct exynos_mphy *phy)
 {
-	struct device_node *modem_node;
+	struct device_node *modems_node = NULL;
+	struct device_node *modem_node = NULL;
 	struct device_node *mphy_node = phy->dev->of_node;
 	const char *modem_name;
 	const __be32 *prop;
@@ -272,12 +273,12 @@ static int exynos_mipi_lli_mphy_get_setting(struct exynos_mphy *phy)
 		dev_err(phy->dev, "parsing err : modem-name\n");
 		goto parsing_err;
 	}
-	modem_node = of_get_child_by_name(mphy_node, "modems");
-	if (!modem_node) {
+	modems_node = of_get_child_by_name(mphy_node, "modems");
+	if (!modems_node) {
 		dev_err(phy->dev, "parsing err : modems node\n");
 		goto parsing_err;
 	}
-	modem_node = of_get_child_by_name(modem_node, modem_name);
+	modem_node = of_get_child_by_name(modems_node, modem_name);
 	if (!modem_node) {
 		dev_err(phy->dev, "parsing err : modem node\n");
 		goto parsing_err;
@@ -315,6 +316,8 @@ static int exynos_mipi_lli_mphy_get_setting(struct exynos_mphy *phy)
 		phy->is_shared_clk = true;
 
 parsing_err:
+	of_node_put(modem_node);
+	of_node_put(modems_node);
 	dev_err(phy->dev, "modem_name:%s, gear:%s-G%d%s, shdclk:%d\n",
 			modem_name,
 			phy->default_mode & OPMODE_HS ? "HS" : "PWM",

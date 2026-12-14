@@ -1043,7 +1043,7 @@ extern void update_mdcrash_rstcnt(u32 crash_type);
 void update_mdcrash_rstcnt(u32 crash_type) {}
 #endif
 
-static unsigned int misc_poll(struct file *filp, struct poll_table_struct *wait)
+static __poll_t misc_poll(struct file *filp, struct poll_table_struct *wait)
 {
 	struct io_device *iod = (struct io_device *)filp->private_data;
 	struct modem_ctl *mc = iod->mc;
@@ -1051,7 +1051,7 @@ static unsigned int misc_poll(struct file *filp, struct poll_table_struct *wait)
 	poll_wait(filp, &iod->wq, wait);
 
 	if (!skb_queue_empty(&iod->sk_rx_q) && mc->phone_state != STATE_OFFLINE)
-		return POLLIN | POLLRDNORM;
+		return EPOLLIN | EPOLLRDNORM;
 
 	if (mc->phone_state == STATE_CRASH_RESET
 	    || mc->phone_state == STATE_CRASH_EXIT
@@ -1074,7 +1074,7 @@ static unsigned int misc_poll(struct file *filp, struct poll_table_struct *wait)
 //		mif_err("%s: state %s\n",
 //			iod->name, get_cp_state_str(mc->phone_state));
 
-		return POLLHUP;
+		return EPOLLHUP;
 	} else {
 		return 0;
 	}
@@ -1478,13 +1478,13 @@ static int vnet_stop(struct net_device *ndev)
 	return 0;
 }
 
-static int vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
+static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct vnet *vnet = netdev_priv(ndev);
 	struct io_device *iod = vnet->iod;
 	struct link_device *ld = get_current_link(iod);
 	struct sk_buff *skb_new = skb;
-	struct iphdr *ip_header = (struct iphdr *)skb->data;
+	struct iphdr *ip_header;
 	struct modem_ctl *mc = iod->mc;
 	int ret;
 	unsigned headroom;
@@ -1543,8 +1543,8 @@ static int vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	if (fr_cfg)
 		exynos_build_header(iod, ld, buff, fr_cfg, 0, count);
 
-	/* IP loop-back */
-	ip_header = (struct iphdr *)skb->data;
+	/* IP loop-back: use skb_new payload past link header (skb may be freed) */
+	ip_header = (struct iphdr *)(buff + headroom);
 	if (iod->msd->loopback_ipaddr &&
 		ip_header->daddr == iod->msd->loopback_ipaddr) {
 		swap(ip_header->saddr, ip_header->daddr);
@@ -1565,9 +1565,10 @@ static int vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	ret = ld->send(ld, iod, skb_new);
 	if (ret < 0) {
 		netif_stop_queue(ndev);
+		ndev->stats.tx_dropped++;
 		mif_info("%s->%s: ERR! ld->send fail (err %d, tx_bytes %ld)\n",
 			iod->name, ld->name, ret, tx_bytes);
-		return NETDEV_TX_BUSY;
+		return NETDEV_TX_OK;
 	}
 
 	if (ret != tx_bytes) {
@@ -1650,6 +1651,7 @@ static void exynos_build_header(struct io_device *iod, struct link_device *ld,
 int exynos_init_io_device(struct io_device *iod)
 {
 	int ret = 0;
+	int i;
 	struct vnet *vnet;
 
 	if (iod->attrs & IODEV_ATTR(ATTR_NO_LINK_HEADER))
@@ -1671,6 +1673,8 @@ int exynos_init_io_device(struct io_device *iod)
 	case IODEV_MISC:
 		init_waitqueue_head(&iod->wq);
 		skb_queue_head_init(&iod->sk_rx_q);
+		for (i = 0; i < NUM_EXYNOS_MULTI_FRAME_IDS; i++)
+			skb_queue_head_init(&iod->sk_multi_q[i]);
 
 		iod->miscdev.minor = MISC_DYNAMIC_MINOR;
 		iod->miscdev.name = iod->name;
@@ -1685,26 +1689,31 @@ int exynos_init_io_device(struct io_device *iod)
 	case IODEV_NET:
 		skb_queue_head_init(&iod->sk_rx_q);
 		if (iod->use_handover)
-			iod->ndev = alloc_netdev(0, iod->name, NET_NAME_UNKNOWN,
+			iod->ndev = alloc_netdev(sizeof(struct vnet), iod->name,
+						NET_NAME_UNKNOWN,
 						vnet_setup_ether);
 		else
-			iod->ndev = alloc_netdev(0, iod->name, NET_NAME_UNKNOWN, vnet_setup);
+			iod->ndev = alloc_netdev(sizeof(struct vnet), iod->name,
+						NET_NAME_UNKNOWN, vnet_setup);
 
 		if (!iod->ndev) {
 			mif_info("%s: ERR! alloc_netdev fail\n", iod->name);
 			return -ENOMEM;
 		}
 
-		ret = register_netdev(iod->ndev);
-		if (ret) {
-			mif_info("%s: ERR! register_netdev fail\n", iod->name);
-			free_netdev(iod->ndev);
-		}
-
+		/* Initialize netdev_priv before register_netdev() so ndo_open is safe */
 		mif_debug("iod 0x%p\n", iod);
 		vnet = netdev_priv(iod->ndev);
 		mif_debug("vnet 0x%p\n", vnet);
 		vnet->iod = iod;
+
+		ret = register_netdev(iod->ndev);
+		if (ret) {
+			mif_info("%s: ERR! register_netdev fail\n", iod->name);
+			free_netdev(iod->ndev);
+			iod->ndev = NULL;
+			return ret;
+		}
 
 		break;
 

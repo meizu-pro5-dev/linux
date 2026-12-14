@@ -311,9 +311,9 @@ struct data_info {
 #define SIZE_OF_HDLC_END	1
 #define MAX_LINK_PADDING_SIZE	3
 
-#define EXYNOS_MULTI_FRAME_ID_BITS	7
-#define NUM_EXYNOS_MULTI_FRAME_IDS		(2 ^ EXYNOS_MULTI_FRAME_ID_BITS)
-#define MAX_EXYNOS_MULTI_FRAME_ID		(NUM_EXYNOS_MULTI_FRAME_IDS - 1)
+#define EXYNOS_MULTI_FRAME_ID_BITS	8
+#define NUM_EXYNOS_MULTI_FRAME_IDS	(1 << EXYNOS_MULTI_FRAME_ID_BITS)
+#define MAX_EXYNOS_MULTI_FRAME_ID	(NUM_EXYNOS_MULTI_FRAME_IDS - 1)
 
 struct header_data {
 	char hdr[HDLC_HEADER_MAX_SIZE];
@@ -844,6 +844,7 @@ struct modem_ctl {
 	unsigned gpio_phone_active;
 	unsigned mbx_phone_active;
 	int irq_phone_active;
+	bool phone_active_irq_enabled;
 	struct modem_irq irq_cp_wdt;		/* watchdog timer */
 	struct modem_irq irq_cp_fail;
 

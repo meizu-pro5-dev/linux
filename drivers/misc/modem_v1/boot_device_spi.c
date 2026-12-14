@@ -148,7 +148,7 @@ static long spi_boot_ioctl(struct file *filp, unsigned int cmd,
 		}
 		mif_info("IOCTL_MODEM_XMIT_BOOT (size %d)\n", img.size);
 
-		if (img.size > SZ_16K) {
+		if (!img.size || img.size > SZ_16K) {
 			mif_err("Unexpected cp bootloader size : 0x%x\n", img.size);
 			ret = -EINVAL;
 			break;
@@ -160,7 +160,7 @@ static long spi_boot_ioctl(struct file *filp, unsigned int cmd,
 			break;
 		}
 
-		if (!boot->gpio_cp_status)
+		if (!gpio_is_valid(boot->gpio_cp_status))
 			break;
 
 		ret = check_cp_status(boot->gpio_cp_status, 100);
@@ -227,7 +227,7 @@ static int modem_spi_boot_probe(struct spi_device *spi)
 
 	if (dev->of_node) {
 		struct device_node *np;
-		unsigned gpio_cp_status;
+		int gpio_cp_status;
 
 		np = of_find_compatible_node(NULL, NULL,
 					     "sec_modem,modem_pdata");
@@ -238,9 +238,11 @@ static int modem_spi_boot_probe(struct spi_device *spi)
 		}
 
 		gpio_cp_status = of_get_named_gpio(np, "mif,gpio_cp_status", 0);
-		if (!gpio_is_valid(gpio_cp_status)) {
-			mif_err("gpio_cp_status: Invalied gpio pins\n");
-			ret = -EINVAL;
+		of_node_put(np);
+		if (gpio_cp_status < 0) {
+			ret = gpio_cp_status;
+			if (ret != -EPROBE_DEFER)
+				mif_err("gpio_cp_status: Invalid gpio pins (%d)\n", ret);
 			goto err_setup;
 		}
 		mif_err("gpio_cp_status: %d\n", gpio_cp_status);
@@ -284,13 +286,10 @@ err_alloc:
 
 static void modem_spi_boot_remove(struct spi_device *spi)
 {
-	struct device *dev = &spi->dev;
 	struct modem_boot_spi *boot = spi_get_drvdata(spi);
 
 	misc_deregister(&boot->misc_dev);
 	mutex_destroy(&boot->lock);
-	devm_kfree(dev, boot);
-
 }
 
 #ifdef CONFIG_OF

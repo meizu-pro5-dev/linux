@@ -72,7 +72,7 @@ EXPORT_SYMBOL(mipi_lli_release_sh_region);
  */
 phys_addr_t mipi_lli_get_phys_base(void)
 {
-	return g_lli->phys_addr;
+	return g_lli ? g_lli->phys_addr : 0;
 }
 EXPORT_SYMBOL(mipi_lli_get_phys_base);
 
@@ -83,7 +83,7 @@ EXPORT_SYMBOL(mipi_lli_get_phys_base);
  */
 unsigned long mipi_lli_get_phys_size(void)
 {
-	return g_lli->shdmem_size;
+	return g_lli ? g_lli->shdmem_size : 0;
 }
 EXPORT_SYMBOL(mipi_lli_get_phys_size);
 
@@ -94,7 +94,7 @@ EXPORT_SYMBOL(mipi_lli_get_phys_size);
  */
 int mipi_lli_suspended(void)
 {
-	return g_lli->is_suspended;
+	return g_lli ? g_lli->is_suspended : 1;
 }
 EXPORT_SYMBOL(mipi_lli_suspended);
 
@@ -105,7 +105,7 @@ EXPORT_SYMBOL(mipi_lli_suspended);
  */
 int mipi_lli_get_link_status(void)
 {
-	return atomic_read(&g_lli->state);
+	return g_lli ? atomic_read(&g_lli->state) : LLI_UNMOUNTED;
 }
 EXPORT_SYMBOL(mipi_lli_get_link_status);
 
@@ -116,8 +116,11 @@ EXPORT_SYMBOL(mipi_lli_get_link_status);
  */
 int mipi_lli_set_link_status(int state)
 {
+	if (!g_lli)
+		return -ENODEV;
+
 	atomic_set(&g_lli->state, state);
-	if (atomic_read(&g_lli->state) == LLI_WAITFORMOUNT)
+	if (atomic_read(&g_lli->state) == LLI_WAITFORMOUNT && g_lli->hd.handler)
 		g_lli->hd.handler(g_lli->hd.data, LLI_EVENT_WAITFORMOUNT, 0);
 
 	return 0;
@@ -135,6 +138,8 @@ EXPORT_SYMBOL(mipi_lli_set_link_status);
 int mipi_lli_register_handler(void (*handler)(void *, enum mipi_lli_event, u32),
 		void *data)
 {
+	if (!g_lli)
+		return -ENODEV;
 	if (!handler)
 		return -EINVAL;
 
@@ -156,6 +161,8 @@ EXPORT_SYMBOL(mipi_lli_register_handler);
 int mipi_lli_unregister_handler(void (*handler)(void *, enum mipi_lli_event,
 			u32))
 {
+	if (!g_lli)
+		return -ENODEV;
 	if (!handler || (g_lli->hd.handler != handler))
 		return -EINVAL;
 
@@ -226,11 +233,13 @@ EXPORT_SYMBOL(mipi_lli_debug_info);
  */
 void mipi_lli_reset(void)
 {
-	if (!g_lli || !g_lli->driver || !g_lli->driver->init)
+	if (!g_lli || !g_lli->driver)
 		return;
 
-	g_lli->driver->init(g_lli);
-	//atomic_set(&g_lli->mnt_cnt, 0);
+	if (g_lli->driver->reset)
+		g_lli->driver->reset(g_lli);
+	else if (g_lli->driver->init)
+		g_lli->driver->init(g_lli);
 }
 EXPORT_SYMBOL(mipi_lli_reset);
 
@@ -338,7 +347,7 @@ int mipi_lli_event_irq(struct mipi_lli *lli, enum mipi_lli_event event)
  */
 void mipi_lli_intr_enable(void)
 {
-	if (!g_lli || !g_lli->driver || !g_lli->driver->suspend)
+	if (!g_lli || !g_lli->driver || !g_lli->driver->intr_enable)
 		return;
 
 	g_lli->driver->intr_enable(g_lli);
@@ -415,7 +424,7 @@ int mipi_lli_add_driver(struct device *dev,
 	lli->dev = dev;
 	lli->irq_sig = irq;
 
-	ret = request_irq(irq, mipi_lli_sig_irq, 0, dev_name(dev), lli);
+	ret = request_irq(irq, mipi_lli_sig_irq, IRQF_NO_AUTOEN, dev_name(dev), lli);
 	if (ret < 0)
 		return ret;
 
@@ -450,6 +459,7 @@ EXPORT_SYMBOL(mipi_lli_add_driver);
 
 void mipi_lli_remove_driver(struct mipi_lli *lli)
 {
+	device_remove_file(lli->dev, &dev_attr_lli_control);
 	free_irq(lli->irq_sig, lli);
 
 	g_lli = NULL;

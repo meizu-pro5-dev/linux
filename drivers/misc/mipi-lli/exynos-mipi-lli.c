@@ -267,6 +267,13 @@ static void exynos_lli_sys_init(struct work_struct *work)
 	writel(0x3FFFF, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
 	writel(1, lli->regs + EXYNOS_DME_LLI_RESET);
 
+	/* First power-up: clocks are now on, safe to unmask LLI/sig IRQs */
+	if (!lli->irqs_enabled) {
+		enable_irq(lli->irq);
+		enable_irq(lli->irq_sig);
+		lli->irqs_enabled = true;
+	}
+
 	mutex_unlock(&lli_mutex_lock);
 
 	if (lli->event == LLI_EVENT_RESUME)
@@ -275,14 +282,17 @@ static void exynos_lli_sys_init(struct work_struct *work)
 
 static int exynos_lli_init(struct mipi_lli *lli)
 {
-	unsigned long irq_flags;
-
-	spin_lock_irqsave(&lli->lock, irq_flags);
-	if (atomic_read(&init_start) == 0) {
-		atomic_set(&init_start, 1);
+	if (atomic_cmpxchg(&init_start, 0, 1) == 0)
 		queue_work(lli->wq, &lli->wq_sys_init);
-	}
-	spin_unlock_irqrestore(&lli->lock, irq_flags);
+
+	return 0;
+}
+
+/* Hard reset path (CP boot/reset): always schedule sys_init even if prior mount failed */
+static int exynos_lli_reset(struct mipi_lli *lli)
+{
+	atomic_set(&init_start, 1);
+	queue_work(lli->wq, &lli->wq_sys_init);
 
 	return 0;
 }
@@ -507,6 +517,8 @@ static int exynos_lli_intr_enable(struct mipi_lli *lli)
 
 static int exynos_lli_intr_disable(struct mipi_lli *lli)
 {
+	atomic_set(&init_start, 0);
+
 	if (mipi_lli_suspended())
 		return -1;
 
@@ -518,7 +530,9 @@ static int exynos_lli_intr_disable(struct mipi_lli *lli)
 
 static int exynos_lli_mask_sb_intr(struct mipi_lli *lli, bool flag)
 {
-	spin_lock(&lli->lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&lli->lock, flags);
 
 	if (flag) {
 		if (lli->irq_sig_active) {
@@ -540,10 +554,11 @@ static int exynos_lli_mask_sb_intr(struct mipi_lli *lli, bool flag)
 			else
 				writel(SIG_INT_MASK0,
 				       lli->sys_regs + FSYS0_LLI_SIG_INT_MASK0_1);
+			lli->irq_sig_active = true;
 		}
 	}
 
-	spin_unlock(&lli->lock);
+	spin_unlock_irqrestore(&lli->lock, flags);
 
 	return 0;
 }
@@ -552,31 +567,30 @@ static int exynos_lli_mask_sb_intr(struct mipi_lli *lli, bool flag)
 /* exynos_lli_suspend must call by modem_if */
 static int exynos_lli_suspend(struct mipi_lli *lli)
 {
-	spin_lock(&lli->lock);
+	mutex_lock(&lli_mutex_lock);
 	if (lli->is_suspended) {
-		spin_unlock(&lli->lock);
+		mutex_unlock(&lli_mutex_lock);
 		return 0;
 	}
 
-	/* masking all of lli interrupts */
-	writel(0x0, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
-	/* clearing all of lli sideband signal */
-	exynos_lli_reset_signal(lli);
-
-#if 1
-	exynos_mphy_block_powerdown(lli->mphy, true);
-#endif
-
 	if (lli->is_clk_enabled) {
+		/* masking all of lli interrupts */
+		writel(0x0, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
+		/* clearing all of lli sideband signal */
+		exynos_lli_reset_signal(lli);
+
+		exynos_mphy_block_powerdown(lli->mphy, true);
+
 		exynos_lli_clock_gating(lli, true);
 		lli->is_clk_enabled = false;
 	}
 	/* disable LLI_PHY_CONTROL */
 	writel(0, lli->pmu_regs);
 
+	atomic_set(&init_start, 0);
 	lli->is_suspended = true;
 	lli->is_debug_possible = false;
-	spin_unlock(&lli->lock);
+	mutex_unlock(&lli_mutex_lock);
 
 	mipi_lli_event_irq(lli, LLI_EVENT_SUSPEND);
 
@@ -682,6 +696,7 @@ static void exynos_mipi_lli_set_automode(struct mipi_lli *lli, bool is_auto)
 
 const struct lli_driver exynos_lli_driver = {
 	.init = exynos_lli_init,
+	.reset = exynos_lli_reset,
 	.set_master = exynos_lli_set_master,
 	.link_startup_mount = exynos_lli_link_startup_mount,
 	.get_status = exynos_lli_get_status,
@@ -754,6 +769,7 @@ static irqreturn_t exynos_mipi_lli_thread(int irq, void *_dev)
 					readl(phy->loc_regs + PHY_TX_FSM_STATE(0)));
 			if (!credit) {
 				dev_err(dev, "ERR: Mount failed: %d\n", ++mnt_fail_cnt);
+				atomic_set(&init_start, 0);
 				mipi_lli_debug_info();
 				dev_err(dev, "DUMP: ok:%d fail:%d roe:%d",
 						mnt_cnt, mnt_fail_cnt, roe_cnt);
@@ -878,7 +894,8 @@ static irqreturn_t exynos_mipi_lli_irq(int irq, void *_dev)
 int mipi_lli_get_setting(struct mipi_lli *lli)
 {
 	struct device_node *lli_node = lli->dev->of_node;
-	struct device_node *modem_node;
+	struct device_node *modems_node = NULL;
+	struct device_node *modem_node = NULL;
 	const char *modem_name;
 	const __be32 *prop;
 
@@ -887,20 +904,18 @@ int mipi_lli_get_setting(struct mipi_lli *lli)
 		dev_err(lli->dev, "parsing err : modem-name node\n");
 		goto parsing_err;
 	}
-	modem_node = of_get_child_by_name(lli_node, "modems");
-	if (!modem_node) {
+	modems_node = of_get_child_by_name(lli_node, "modems");
+	if (!modems_node) {
 		dev_err(lli->dev, "parsing err : modems node\n");
 		goto parsing_err;
 	}
-	modem_node = of_get_child_by_name(modem_node, modem_name);
+	modem_node = of_get_child_by_name(modems_node, modem_name);
 	if (!modem_node) {
 		dev_err(lli->dev, "parsing err : modem node\n");
 		goto parsing_err;
 	}
 
-	lli->modem_info.name = devm_kzalloc(lli->dev, strlen(modem_name),
-			GFP_KERNEL);
-	strncpy(lli->modem_info.name, modem_name, strlen(modem_name));
+	lli->modem_info.name = devm_kstrdup(lli->dev, modem_name, GFP_KERNEL);
 
 	prop = of_get_property(modem_node, "scrambler", NULL);
 	if (prop)
@@ -915,6 +930,8 @@ int mipi_lli_get_setting(struct mipi_lli *lli)
 		lli->modem_info.automode = false;
 
 parsing_err:
+	of_node_put(modem_node);
+	of_node_put(modems_node);
 	dev_err(lli->dev, "modem_name:%s, scrambler:%d, automode:%d\n",
 			modem_name,
 			lli->modem_info.scrambler,
@@ -1086,6 +1103,21 @@ static int exynos_mipi_lli_probe(struct platform_device *pdev)
 		return -EBUSY;
 	}
 
+	/* Populate and wait for child M-PHY before registering global g_lli/IRQs */
+	if (node) {
+		ret = of_platform_populate(node, NULL, NULL, dev);
+		if (ret)
+			dev_err(dev, "failed to add mphy\n");
+	} else {
+		dev_err(dev, "no device node, failed to add mphy\n");
+		return -ENODEV;
+	}
+
+	if (!exynos_get_mphy()) {
+		dev_info(dev, "mphy not ready yet, deferring probe\n");
+		return -EPROBE_DEFER;
+	}
+
 	ret = mipi_lli_add_driver(dev, &exynos_lli_driver, irq_sig);
 	if (ret < 0)
 		return ret;
@@ -1097,6 +1129,7 @@ static int exynos_mipi_lli_probe(struct platform_device *pdev)
 	lli->sys_regs = sysregs;
 	lli->sysreg = sysreg;
 	lli->pmu_regs = pmuregs;
+	lli->mphy = exynos_get_mphy();
 	lli->is_master = false;
 #if 0 /* vendor LPA notifier, no mainline equivalent */
 	lli->lpa_nb.notifier_call = exynos_lli_lpa_event;
@@ -1107,51 +1140,44 @@ static int exynos_mipi_lli_probe(struct platform_device *pdev)
 	lli->wq = alloc_workqueue("lli_wq", 0 | WQ_UNBOUND | WQ_HIGHPRI, 1);
 
 	if (!lli->wq) {
-		dev_err(dev, "ERR! fail to create lli workqueue!! \n");
-		return -EFAULT;
+		dev_err(dev, "ERR! fail to create lli workqueue!!\n");
+		mipi_lli_remove_driver(lli);
+		return -ENOMEM;
 	}
 
 	INIT_WORK(&lli->wq_sys_init, exynos_lli_sys_init);
 
 	mipi_lli_get_setting(lli);
 
-	ret = request_threaded_irq(irq, exynos_mipi_lli_irq,
-			exynos_mipi_lli_thread, 0, dev_name(dev), dev);
-	if (ret < 0)
-		return ret;
-
-	lli->irq_sig_active = true;
-
-	if (node) {
-		ret = of_platform_populate(node, NULL, NULL, dev);
-		if (ret)
-			dev_err(dev, "failed to add mphy\n");
-	} else {
-		dev_err(dev, "no device node, failed to add mphy\n");
-		ret = -ENODEV;
-	}
-
-	lli->mphy = exynos_get_mphy();
-	if (!lli->mphy) {
-		dev_err(dev, "failed get mphy\n");
-		return -ENODEV;
-	}
-
 	ret = exynos_lli_get_clk_info(lli);
-	if (ret)
+	if (ret) {
+		destroy_workqueue(lli->wq);
+		mipi_lli_remove_driver(lli);
 		return dev_err_probe(dev, ret, "failed to get clocks\n");
-
-	exynos_lli_system_config(lli);
+	}
 
 	spin_lock_init(&lli->lock);
+	lli->irq_sig_active = true;
 	lli->is_suspended = true;
 	lli->is_debug_possible = false;
 	lli->event = LLI_EVENT_UNMOUNTED;
 	atomic_set(&init_start, 0);
 
+	lli->irq = irq;
+	ret = devm_request_threaded_irq(dev, irq, exynos_mipi_lli_irq,
+			exynos_mipi_lli_thread, IRQF_NO_AUTOEN,
+			dev_name(dev), dev);
+	if (ret < 0) {
+		destroy_workqueue(lli->wq);
+		mipi_lli_remove_driver(lli);
+		return ret;
+	}
+
+	exynos_lli_system_config(lli);
+
 	dev_debugfs_add(lli);
 	dev_info(dev, "Registered MIPI-LLI interface\n");
-	return ret;
+	return 0;
 }
 
 static int exynos_mipi_lli_remove(struct platform_device *pdev)

@@ -1604,6 +1604,9 @@ static int xmit_ipc_msg(struct lli_link_device *mld, int dev)
 	bool chk_nospc = false;
 	int lli_mount_cnt = 0;
 
+	if (skb_queue_empty(txq))
+		return 0;
+
 	while (!(mipi_lli_get_link_status() & LLI_MOUNTED)) {
 		udelay(50);
 		if (lli_mount_cnt++ > LLI_MOUNT_TIMEOUT)
@@ -1801,6 +1804,9 @@ static void fmt_tx_work(struct work_struct *ws)
 	ld = container_of(ws, struct link_device, fmt_tx_dwork.work);
 	mld = to_lli_link_device(ld);
 
+	if (!cp_online(ld->mc) || skb_queue_empty(ld->skb_txq[IPC_FMT]))
+		return;
+
 #ifdef CONFIG_LINK_DEVICE_SHMEM
 	ret = wait_for_res_ack(mld, IPC_FMT);
 	/* ret < 0 if interrupted */
@@ -1844,6 +1850,9 @@ static void raw_tx_work(struct work_struct *ws)
 
 	ld = container_of(ws, struct link_device, raw_tx_dwork.work);
 	mld = to_lli_link_device(ld);
+
+	if (!cp_online(ld->mc) || skb_queue_empty(ld->skb_txq[IPC_RAW]))
+		return;
 
 #ifdef CONFIG_LINK_DEVICE_SHMEM
 	ret = wait_for_res_ack(mld, IPC_RAW);
@@ -2723,7 +2732,6 @@ static struct lli_link_device *mem_create_link_device(enum mem_iface_type type,
 	return mld;
 
 error:
-	kfree(mld);
 	mif_err("xxx\n");
 	return NULL;
 }
@@ -2841,7 +2849,6 @@ struct link_device *lli_create_link_device(struct platform_device *pdev)
 	return ld;
 
 error:
-	kfree(mld);
 	mif_err("xxx\n");
 	return NULL;
 }
