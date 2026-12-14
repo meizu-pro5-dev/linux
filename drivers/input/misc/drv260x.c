@@ -187,6 +187,7 @@ struct drv260x_data {
 	struct work_struct work;
 	struct gpio_desc *enable_gpio;
 	struct regulator *regulator;
+	bool enabled;
 	u8 magnitude;
 	u32 mode;
 	u32 library;
@@ -214,9 +215,12 @@ static void drv260x_worker(struct work_struct *work)
 	int error;
 
 	if (haptics->magnitude) {
-		gpiod_set_value(haptics->enable_gpio, 1);
-		/* Data sheet says to wait 250us before trying to communicate */
-		udelay(250);
+		if (!haptics->enabled) {
+			gpiod_set_value(haptics->enable_gpio, 1);
+			/* Data sheet says to wait 250us before trying to communicate */
+			udelay(250);
+			haptics->enabled = true;
+		}
 
 		error = regmap_write(haptics->regmap,
 				     DRV260X_MODE, DRV260X_RT_PLAYBACK);
@@ -230,7 +234,7 @@ static void drv260x_worker(struct work_struct *work)
 				dev_err(&haptics->client->dev,
 					"Failed to set magnitude: %d\n", error);
 		}
-	} else {
+	} else if (haptics->enabled) {
 		/* Let closed-loop LRA active braking settle before standby. */
 		regmap_write(haptics->regmap, DRV260X_RT_PB_IN, 0);
 		usleep_range(5000, 6000);
@@ -242,6 +246,7 @@ static void drv260x_worker(struct work_struct *work)
 				"Failed to enter standby mode: %d\n", error);
 
 		gpiod_set_value(haptics->enable_gpio, 0);
+		haptics->enabled = false;
 	}
 }
 
@@ -276,12 +281,15 @@ static void drv260x_close(struct input_dev *input)
 
 	cancel_work_sync(&haptics->work);
 
-	error = regmap_write(haptics->regmap, DRV260X_MODE, DRV260X_STANDBY);
-	if (error)
-		dev_err(&haptics->client->dev,
-			"Failed to enter standby mode: %d\n", error);
+	if (haptics->enabled) {
+		error = regmap_write(haptics->regmap, DRV260X_MODE, DRV260X_STANDBY);
+		if (error)
+			dev_err(&haptics->client->dev,
+				"Failed to enter standby mode: %d\n", error);
 
-	gpiod_set_value(haptics->enable_gpio, 0);
+		gpiod_set_value(haptics->enable_gpio, 0);
+		haptics->enabled = false;
+	}
 }
 
 static const struct reg_sequence drv260x_lra_cal_regs[] = {
@@ -536,7 +544,7 @@ static int drv260x_probe(struct i2c_client *client)
 		return error;
 	}
 
-	/* suspend() disables and resume() re-enables vbat; keep them balanced. */
+	/* Keep vbat enabled for the driver lifetime so registers persist across suspend. */
 	error = regulator_enable(haptics->regulator);
 	if (error) {
 		dev_err(dev, "Failed to enable regulator: %d\n", error);
@@ -598,6 +606,7 @@ static int drv260x_probe(struct i2c_client *client)
 	/* Place chip in standby until an effect is played */
 	regmap_write(haptics->regmap, DRV260X_MODE, DRV260X_STANDBY);
 	gpiod_set_value(haptics->enable_gpio, 0);
+	haptics->enabled = false;
 
 	return 0;
 }
@@ -605,64 +614,46 @@ static int drv260x_probe(struct i2c_client *client)
 static int drv260x_suspend(struct device *dev)
 {
 	struct drv260x_data *haptics = dev_get_drvdata(dev);
-	int ret = 0;
+	int ret;
+
+	cancel_work_sync(&haptics->work);
 
 	mutex_lock(&haptics->input_dev->mutex);
 
-	if (input_device_enabled(haptics->input_dev)) {
+	if (haptics->enabled) {
+		regmap_write(haptics->regmap, DRV260X_RT_PB_IN, 0);
 		ret = regmap_update_bits(haptics->regmap,
 					 DRV260X_MODE,
 					 DRV260X_STANDBY_MASK,
 					 DRV260X_STANDBY);
-		if (ret) {
-			dev_err(dev, "Failed to set standby mode\n");
-			goto out;
-		}
+		if (ret)
+			dev_warn(dev, "Failed to set standby mode: %d\n", ret);
 
 		gpiod_set_value(haptics->enable_gpio, 0);
-
-		ret = regulator_disable(haptics->regulator);
-		if (ret) {
-			dev_err(dev, "Failed to disable regulator\n");
-			regmap_update_bits(haptics->regmap,
-					   DRV260X_MODE,
-					   DRV260X_STANDBY_MASK, 0);
-		}
+		haptics->enabled = false;
 	}
-out:
+
 	mutex_unlock(&haptics->input_dev->mutex);
-	return ret;
+	return 0;
 }
 
 static int drv260x_resume(struct device *dev)
 {
 	struct drv260x_data *haptics = dev_get_drvdata(dev);
-	int ret = 0;
 
+	/*
+	 * Keep the chip idle (EN low, standby) across system resume;
+	 * drv260x_worker() asserts EN, waits >=250 us, and exits standby on
+	 * demand when the next haptic effect plays. Writing I2C here while EN
+	 * is still low can time out (-ETIMEDOUT), and leaving EN high wastes
+	 * standby power after every S2R wakeup.
+	 */
 	mutex_lock(&haptics->input_dev->mutex);
-
-	if (input_device_enabled(haptics->input_dev)) {
-		ret = regulator_enable(haptics->regulator);
-		if (ret) {
-			dev_err(dev, "Failed to enable regulator\n");
-			goto out;
-		}
-
-		ret = regmap_update_bits(haptics->regmap,
-					 DRV260X_MODE,
-					 DRV260X_STANDBY_MASK, 0);
-		if (ret) {
-			dev_err(dev, "Failed to unset standby mode\n");
-			regulator_disable(haptics->regulator);
-			goto out;
-		}
-
-		gpiod_set_value(haptics->enable_gpio, 1);
-	}
-
-out:
+	gpiod_set_value(haptics->enable_gpio, 0);
+	haptics->enabled = false;
 	mutex_unlock(&haptics->input_dev->mutex);
-	return ret;
+
+	return 0;
 }
 
 /*
@@ -693,6 +684,7 @@ static void drv260x_shutdown(struct i2c_client *client)
 		dev_warn(&client->dev, "device reset failed: %d\n", error);
 
 	gpiod_set_value(haptics->enable_gpio, 0);
+	haptics->enabled = false;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(drv260x_pm_ops, drv260x_suspend, drv260x_resume);
