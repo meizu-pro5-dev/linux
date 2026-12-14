@@ -245,6 +245,14 @@ static int dw_mci_exynos_resume_noirq(struct device *dev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Force clock reprogramming after S2R (CMU_FSYS0/TOP1 dividers may
+	 * reset across SYS_SLEEP) and restore AXI_NON_BLOCKING_WR.
+	 */
+	priv->cur_speed = 0;
+	if (priv->ctrl_type >= DW_MCI_TYPE_EXYNOS5420)
+		mci_writel(host, HS400_DQS_EN, priv->saved_dqs_en);
+
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||

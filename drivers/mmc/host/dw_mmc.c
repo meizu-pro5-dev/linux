@@ -374,6 +374,8 @@ static inline void dw_mci_set_cto(struct dw_mci *host)
 
 	/* add a bit spare time */
 	cto_ms += 10;
+	if (host->cmd && !(host->cmd->flags & MMC_RSP_PRESENT) && cto_ms < 50)
+		cto_ms = 50;
 
 	/*
 	 * The durations we're working with are fairly short so we have to be
@@ -409,9 +411,11 @@ static void dw_mci_start_command(struct dw_mci *host,
 
 	mci_writel(host, CMD, cmd_flags | SDMMC_CMD_START);
 
-	/* response expected command only */
-	if (cmd_flags & SDMMC_CMD_RESP_EXP)
-		dw_mci_set_cto(host);
+	/*
+	 * Arm command timeout timer for all commands, including no-response
+	 * CMD0, so a stalled CIU clock cannot hang mmc_wait_for_req() forever.
+	 */
+	dw_mci_set_cto(host);
 }
 
 static inline void send_stop_abort(struct dw_mci *host, struct mmc_data *data)

@@ -1676,11 +1676,13 @@
 	sd-uhs-ddr50;
 	card-detect-delay = <200>;
 	samsung,dw-mshc-ciu-div = <3>;
-	samsung,dw-mshc-sdr-timing = <3 0 3 2>;
-	samsung,dw-mshc-ddr-timing = <3 0 2 1>;
+	samsung,dw-mshc-sdr-timing = <2 3>;
+	samsung,dw-mshc-ddr-timing = <1 2>;
 	fifo-depth = <0x40>;
 	bus-width = <4>;
-	cd-gpios = <&gpa1 3 GPIO_ACTIVE_LOW>;
+	disable-wp;
+	/* Shared SIM/microSD tray switch pulls gpa1-3 LOW on eject, HIGH when seated. */
+	cd-gpios = <&gpa1 3 GPIO_ACTIVE_HIGH>;
 	vmmc-supply = <&dvdd29_tf>;
 	vqmmc-supply = <&ldo2_reg>;
 	pinctrl-names = "default";
@@ -1748,7 +1750,7 @@
 	m86_sd2_cd: sd2-cd-pins {
 		samsung,pins = "gpa1-3";
 		samsung,pin-function = <0xf>;
-		samsung,pin-pud = <3>;
+		samsung,pin-pud = <0>;
 	};
 
 	nfc_int_pin: nfc-int-pins {
@@ -2971,7 +2973,7 @@
 	m86_bus1_sleep: m86-bus1-sleep {
 		bus1-out0-none {
 			samsung,pins = "gpf1-1", "gpf2-1", "gpf2-3", "gpf3-1",
-				       "gph1-4", "gpv6-2";
+				       "gph1-4";
 			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 		};
@@ -2998,11 +3000,11 @@
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
 		};
 
-		/* WLAN reg-on (gpf5-6), BT reg-on (gpf5-7), PCIe1 PERST/CLKREQ, G3D DVS */
+		/* WLAN reg-on (gpf5-6), BT reg-on (gpf5-7), PCIe1 PERST/CLKREQ, G3D DVS, XBOOTLDO1 (gpv6-2) */
 		bus1-prev-none {
 			samsung,pins = "gpf0-2", "gpf0-6", "gpf1-3", "gpf1-4",
 				       "gpf4-0", "gpf5-4", "gpf5-5", "gpf5-6",
-				       "gpf5-7", "gpg1-1", "gpg2-0";
+				       "gpf5-7", "gpg1-1", "gpg2-0", "gpv6-2";
 			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 		};

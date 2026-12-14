@@ -1687,8 +1687,8 @@ static const struct samsung_mux_clock fsys0_mux_clks[] __initconst = {
 	MUX(0, "mout_aclk_fsys0_200_user", mout_aclk_fsys0_200_user_p,
 		MUX_SEL_FSYS00, 24, 1),
 
-	MUX(0, "mout_sclk_mmc2_user", mout_sclk_mmc2_user_p,
-		MUX_SEL_FSYS01, 24, 1),
+	MUX_F(0, "mout_sclk_mmc2_user", mout_sclk_mmc2_user_p,
+		MUX_SEL_FSYS01, 24, 1, CLK_SET_RATE_PARENT, 0),
 	MUX(0, "mout_sclk_usbdrd300_user", mout_sclk_usbdrd300_user_p,
 		MUX_SEL_FSYS01, 28, 1),
 
@@ -1719,6 +1719,8 @@ static const struct samsung_gate_clock fsys0_gate_clks[] __initconst = {
 		ENABLE_ACLK_FSYS01, 29, 0, 0),
 	GATE(ACLK_MMC2, "aclk_mmc2", "mout_aclk_fsys0_200_user",
 		ENABLE_ACLK_FSYS01, 31, 0, 0),
+	GATE(SCLK_MMC2, "sclk_mmc2_fsys0", "mout_sclk_mmc2_user",
+		ENABLE_SCLK_FSYS01, 24, CLK_SET_RATE_PARENT, 0),
 
 	GATE(SCLK_USBDRD300_SUSPENDCLK, "sclk_usbdrd300_suspendclk",
 		"mout_sclk_usbdrd300_user",

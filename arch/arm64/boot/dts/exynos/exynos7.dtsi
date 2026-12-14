@@ -1222,7 +1222,7 @@
 			#size-cells = <0>;
 			reg = <0x15560000 0x2000>;
 			clocks = <&clock_fsys0 ACLK_MMC2>,
-				 <&clock_top1 CLK_SCLK_MMC2>;
+				 <&clock_fsys0 SCLK_MMC2>;
 			clock-names = "biu", "ciu";
 			fifo-depth = <0x40>;
 			status = "disabled";
