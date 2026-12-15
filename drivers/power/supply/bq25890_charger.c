@@ -815,8 +815,13 @@ static void bq25890_charger_external_power_changed(struct power_supply *psy)
 	int input_current_limit, ret;
 
 	if (bq->m86) {
-		if (!bq->m86_secondary)
-			mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
+		if (!bq->m86_secondary) {
+			mutex_lock(&bq->lock);
+			if (!bq->m86_suspended)
+				mod_delayed_work(system_power_efficient_wq,
+						 &bq->m86_work, 0);
+			mutex_unlock(&bq->lock);
+		}
 		return;
 	}
 	if (bq->chip_version != BQ25892)
@@ -947,16 +952,12 @@ static irqreturn_t bq25890_irq_handler_thread(int irq, void *private)
 {
 	struct bq25890_device *bq = private;
 	irqreturn_t ret;
-	bool kick_work = false;
 
 	mutex_lock(&bq->lock);
 	ret = __bq25890_handle_irq(bq);
 	if (bq->m86 && !bq->m86_secondary && !bq->m86_applied && !bq->m86_suspended)
-		kick_work = true;
-	mutex_unlock(&bq->lock);
-
-	if (kick_work)
 		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
+	mutex_unlock(&bq->lock);
 
 	return ret;
 }
@@ -1117,10 +1118,10 @@ static int bq25890_m86_set_charge_inhibit(struct bq25890_device *bq,
 
 	if (aux)
 		mutex_unlock(&aux->lock);
+	if (!bq->m86_suspended)
+		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
 	mutex_unlock(&bq->lock);
 
-	if (!READ_ONCE(bq->m86_suspended))
-		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
 	power_supply_changed(bq->charger);
 	return 0;
 }
@@ -1184,6 +1185,8 @@ static void bq25890_m86_poll(struct work_struct *work)
 
 	mutex_lock(&bq->lock);
 	mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
+	if (bq->m86_suspended)
+		goto out;
 	if (bq->otg_vbus_enabled) {
 		bq25890_m86_apply(aux, false, 100000, 450000, false);
 		bq25890_m86_sync_watchdog(aux, false);
@@ -1416,9 +1419,10 @@ cancel:
 	goto apply;
 out:
 	mutex_unlock(&aux->lock);
+	if (!bq->m86_suspended)
+		queue_delayed_work(system_power_efficient_wq, &bq->m86_work,
+				   (enable && bq->m86_ico_stage < 2) ? HZ : 5 * HZ);
 	mutex_unlock(&bq->lock);
-	queue_delayed_work(system_power_efficient_wq, &bq->m86_work,
-			   (enable && bq->m86_ico_stage < 2) ? HZ : 5 * HZ);
 }
 
 static void bq25890_m86_stop(void *data)
@@ -1749,7 +1753,17 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	int ret;
 
 	if (bq->m86) {
+		struct bq25890_device *aux = bq->secondary_chrg ?
+			power_supply_get_drvdata(bq->secondary_chrg) : NULL;
+
 		mutex_lock(&bq->lock);
+		/* Isolate aux in HIZ before enabling 5V OTG boost on main. */
+		if (aux) {
+			mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
+			bq25890_m86_apply(aux, false, 100000, 450000, false);
+			bq25890_m86_sync_watchdog(aux, false);
+			mutex_unlock(&aux->lock);
+		}
 		if (bq->m86_charge_enabled)
 			bq25890_m86_apply(bq, false, 500000, 450000, false);
 		bq->otg_vbus_enabled = true;
@@ -1791,7 +1805,9 @@ static int bq25890_vbus_disable(struct regulator_dev *rdev)
 		bq->m86_applied = false;
 		ret = bq25890_set_otg_cfg(bq, 0);
 		bq25890_m86_sync_watchdog(bq, false);
-		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
+		if (!bq->m86_suspended)
+			mod_delayed_work(system_power_efficient_wq,
+					 &bq->m86_work, 0);
 		mutex_unlock(&bq->lock);
 		return ret;
 	}
@@ -2241,19 +2257,24 @@ static int bq25890_suspend(struct device *dev)
 	int ret;
 
 	if (bq->m86) {
+		mutex_lock(&bq->lock);
+		bq->m86_suspended = true;
+		mutex_unlock(&bq->lock);
+
 		if (!bq->m86_secondary)
 			cancel_delayed_work_sync(&bq->m86_work);
 
 		mutex_lock(&bq->lock);
-		bq->m86_suspended = true;
 		ret = bq25890_field_write(bq, F_CONV_RATE, 0);
 		if (!ret)
 			ret = bq25890_m86_sync_watchdog(bq, false);
-		if (ret)
+		if (ret) {
 			bq->m86_suspended = false;
+			if (!bq->m86_secondary)
+				queue_delayed_work(system_power_efficient_wq,
+						   &bq->m86_work, 0);
+		}
 		mutex_unlock(&bq->lock);
-		if (ret && !bq->m86_secondary)
-			queue_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
 		return ret;
 	}
 

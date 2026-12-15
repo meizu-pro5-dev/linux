@@ -859,8 +859,7 @@ static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 exit:
 	spin_unlock_irqrestore(&pm->lock, flags);
 
-	if (check_early_wakeup && pm->active &&
-	    gpio_get_value(pm->gpio_cp2ap_wakeup))
+	if (check_early_wakeup && gpio_get_value(pm->gpio_cp2ap_wakeup))
 		run_pm_fsm(pm, PM_EVENT_CP2AP_WAKEUP_HIGH);
 }
 

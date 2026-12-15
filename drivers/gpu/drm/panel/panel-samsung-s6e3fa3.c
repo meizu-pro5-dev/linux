@@ -254,9 +254,6 @@ static int m86_enable(struct drm_panel *panel)
 
 	mutex_unlock(&p->lock);
 
-	if (panel->backlight)
-		backlight_update_status(panel->backlight);
-
 	return 0;
 }
 

@@ -838,15 +838,15 @@ static int modem_resume(struct device *pdev)
 	}
 #endif
 
+	if (mc->phone_state != STATE_OFFLINE)
+		gpio_set_value(mc->gpio_pda_active, 1);
+
 #ifdef CONFIG_LINK_DEVICE_LLI
 	mipi_lli_resume();
 #if !defined(CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM)
 	print_status(mc);
 #endif
 #endif
-
-	if (mc->phone_state != STATE_OFFLINE)
-		gpio_set_value(mc->gpio_pda_active, 1);
 	//if ((mipi_lli_get_link_status() == LLI_UNMOUNTED) ||
 	//	(gpio_get_value(mc->gpio_ap_wakeup) == 0))
 	//	mipi_lli_reload();

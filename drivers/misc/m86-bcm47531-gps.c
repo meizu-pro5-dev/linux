@@ -103,6 +103,9 @@ static int m86_gps_set_power_locked(struct m86_gps_dev *gps, bool enable)
 			ret = regulator_enable(gps->vdd);
 			if (ret) {
 				dev_err(gps->dev, "failed to enable vdd: %d\n", ret);
+				if (gps->pinctrl && gps->pins_sleep_off)
+					pinctrl_select_state(gps->pinctrl,
+							     gps->pins_sleep_off);
 				return ret;
 			}
 		}
@@ -231,20 +234,20 @@ static int m86_gps_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(gps->pinctrl),
 				     "failed to get pinctrl\n");
 
-	gps->pins_active = pinctrl_lookup_state(gps->pinctrl,
-						PINCTRL_STATE_DEFAULT);
-	if (IS_ERR(gps->pins_active))
-		return dev_err_probe(dev, PTR_ERR(gps->pins_active),
-				     "failed to lookup default pinctrl state\n");
-
-	gps->pins_sleep_off = pinctrl_lookup_state(gps->pinctrl, "sleep_off");
+	gps->pins_sleep_off = pinctrl_lookup_state(gps->pinctrl,
+						   PINCTRL_STATE_DEFAULT);
 	if (IS_ERR(gps->pins_sleep_off))
 		return dev_err_probe(dev, PTR_ERR(gps->pins_sleep_off),
-				     "failed to lookup sleep_off pinctrl state\n");
+				     "failed to lookup default pinctrl state\n");
+
+	gps->pins_active = pinctrl_lookup_state(gps->pinctrl, "active");
+	if (IS_ERR(gps->pins_active))
+		return dev_err_probe(dev, PTR_ERR(gps->pins_active),
+				     "failed to lookup active pinctrl state\n");
 
 	ret = pinctrl_select_state(gps->pinctrl, gps->pins_sleep_off);
 	if (ret)
-		dev_warn(dev, "failed to select initial sleep_off pinctrl: %d\n",
+		dev_warn(dev, "failed to select initial default (sleep_off) pinctrl: %d\n",
 			 ret);
 
 	gps->host_wake_gpio = devm_gpiod_get_optional(dev, "host-wake", GPIOD_IN);

@@ -241,6 +241,8 @@ static int exynos_lli_debug_info(struct mipi_lli *lli)
 static void exynos_lli_sys_init(struct work_struct *work)
 {
 	struct mipi_lli *lli = container_of(work, struct mipi_lli, wq_sys_init);
+	enum mipi_lli_event pending_event;
+	unsigned long flags;
 
 	mutex_lock(&lli_mutex_lock);
 
@@ -253,7 +255,10 @@ static void exynos_lli_sys_init(struct work_struct *work)
 	if (!lli->is_clk_enabled) {
 		exynos_lli_clock_gating(lli, false);
 		dev_err(lli->dev, "Clock is enabled\n");
-		lli->is_clk_enabled = true;
+		spin_lock_irqsave(&lli->lock, flags);
+		wmb();
+		WRITE_ONCE(lli->is_clk_enabled, true);
+		spin_unlock_irqrestore(&lli->lock, flags);
 	}
 	/* Set clk divider to provide 100Mhz clk for cfg-clk of mipi-lli. */
 	exynos_lli_clock_div(lli);
@@ -262,7 +267,13 @@ static void exynos_lli_sys_init(struct work_struct *work)
 	exynos_mphy_block_powerdown(lli->mphy, false);
 #endif
 
+	spin_lock_irqsave(&lli->lock, flags);
 	lli->is_suspended = false;
+	pending_event = lli->event;
+	if (pending_event == LLI_EVENT_RESUME)
+		lli->event = LLI_EVENT_UNMOUNTED;
+	spin_unlock_irqrestore(&lli->lock, flags);
+
 	/* LLI Interrupt enable */
 	writel(0x3FFFF, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
 	writel(1, lli->regs + EXYNOS_DME_LLI_RESET);
@@ -276,7 +287,7 @@ static void exynos_lli_sys_init(struct work_struct *work)
 
 	mutex_unlock(&lli_mutex_lock);
 
-	if (lli->event == LLI_EVENT_RESUME)
+	if (pending_event == LLI_EVENT_RESUME)
 		mipi_lli_event_irq(lli, LLI_EVENT_RESUME);
 }
 
@@ -321,6 +332,7 @@ static int exynos_lli_setting(struct mipi_lli *lli)
 	remap_addr = exynos_lli_cal_remap(lli->phys_addr, lli->shdmem_size);
 	if (!remap_addr) {
 		dev_err(lli->dev, "remap calculation error\n");
+		atomic_set(&init_start, 0);
 		return -EINVAL;
 	}
 
@@ -501,30 +513,38 @@ static int exynos_lli_read_signal(struct mipi_lli *lli)
 
 static int exynos_lli_intr_enable(struct mipi_lli *lli)
 {
+	unsigned long flags;
 	u32 lli_intr = 0;
 
 	if (mipi_lli_suspended())
 		return -1;
 
-	if ((atomic_read(&lli->state) != LLI_UNMOUNTED) && lli->is_clk_enabled) {
+	spin_lock_irqsave(&lli->lock, flags);
+	if ((atomic_read(&lli->state) != LLI_UNMOUNTED) &&
+	    READ_ONCE(lli->is_clk_enabled)) {
 		lli_intr = readl(lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
 
 		if (lli_intr != 0x3FFFF)
 			writel(0x3FFFF, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
 	}
+	spin_unlock_irqrestore(&lli->lock, flags);
 
 	return 0;
 }
 
 static int exynos_lli_intr_disable(struct mipi_lli *lli)
 {
+	unsigned long flags;
+
 	atomic_set(&init_start, 0);
 
 	if (mipi_lli_suspended())
 		return -1;
 
+	spin_lock_irqsave(&lli->lock, flags);
 	if (READ_ONCE(lli->is_clk_enabled))
 		writel(0x0, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
+	spin_unlock_irqrestore(&lli->lock, flags);
 
 	return 0;
 }
@@ -568,6 +588,8 @@ static int exynos_lli_mask_sb_intr(struct mipi_lli *lli, bool flag)
 /* exynos_lli_suspend must call by modem_if */
 static int exynos_lli_suspend(struct mipi_lli *lli)
 {
+	unsigned long flags;
+
 	mutex_lock(&lli_mutex_lock);
 	if (lli->is_suspended) {
 		mutex_unlock(&lli_mutex_lock);
@@ -582,14 +604,25 @@ static int exynos_lli_suspend(struct mipi_lli *lli)
 
 		exynos_mphy_block_powerdown(lli->mphy, true);
 
+		/*
+		 * Clear is_clk_enabled under lli->lock + barrier BEFORE
+		 * gating clocks so concurrent intr_disable/enable cannot
+		 * touch clock-gated MMIO and trigger an SError.
+		 */
+		spin_lock_irqsave(&lli->lock, flags);
+		WRITE_ONCE(lli->is_clk_enabled, false);
+		wmb();
+		spin_unlock_irqrestore(&lli->lock, flags);
+
 		exynos_lli_clock_gating(lli, true);
-		lli->is_clk_enabled = false;
 	}
 	/* disable LLI_PHY_CONTROL */
 	writel(0, lli->pmu_regs);
 
 	atomic_set(&init_start, 0);
+	spin_lock_irqsave(&lli->lock, flags);
 	lli->is_suspended = true;
+	spin_unlock_irqrestore(&lli->lock, flags);
 	lli->is_debug_possible = false;
 	mutex_unlock(&lli_mutex_lock);
 
@@ -601,10 +634,14 @@ static int exynos_lli_suspend(struct mipi_lli *lli)
 /* exynos_lli_resume must call by modem_if */
 static int exynos_lli_resume(struct mipi_lli *lli)
 {
-	spin_lock(&lli->lock);
+	unsigned long flags;
+
+	mutex_lock(&lli_mutex_lock);
+	spin_lock_irqsave(&lli->lock, flags);
 
 	if (!lli->is_suspended) {
-		spin_unlock(&lli->lock);
+		spin_unlock_irqrestore(&lli->lock, flags);
+		mutex_unlock(&lli_mutex_lock);
 		return 0;
 	}
 
@@ -612,11 +649,15 @@ static int exynos_lli_resume(struct mipi_lli *lli)
 	 * Clear suspend state and notify link PM (SUSPEND -> UNMOUNTED)
 	 * without queueing wq_sys_init, so idle AP wakeups leave LLI
 	 * unmounted and clocks off until traffic triggers lli_link_reset().
+	 * Keep lli->event cleared (LLI_EVENT_UNMOUNTED) because we dispatch
+	 * LLI_EVENT_RESUME directly below, avoiding a duplicate RESUME on
+	 * the next exynos_lli_sys_init().
 	 */
 	lli->is_suspended = false;
-	lli->event = LLI_EVENT_RESUME;
+	lli->event = LLI_EVENT_UNMOUNTED;
 	atomic_set(&lli->state, LLI_UNMOUNTED);
-	spin_unlock(&lli->lock);
+	spin_unlock_irqrestore(&lli->lock, flags);
+	mutex_unlock(&lli_mutex_lock);
 
 	mipi_lli_event_irq(lli, LLI_EVENT_RESUME);
 
@@ -735,9 +776,15 @@ static irqreturn_t exynos_mipi_lli_thread(int irq, void *_dev)
 
 		atomic_set(&init_start, 0);
 		if (lli->is_clk_enabled) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&lli->lock, flags);
+			WRITE_ONCE(lli->is_clk_enabled, false);
+			wmb();
+			spin_unlock_irqrestore(&lli->lock, flags);
+
 			exynos_lli_clock_gating(lli, true);
 			dev_err(dev, "Clock is gated\n");
-			lli->is_clk_enabled = false;
 		}
 
 		mipi_lli_event_irq(lli, LLI_EVENT_UNMOUNTED);

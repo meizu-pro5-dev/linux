@@ -143,8 +143,9 @@ struct lli_link_device {
 	struct std_dload_info dl_info;
 
 	/* for CP crash dump */
-	bool forced_cp_crash;
+	atomic_t forced_cp_crash;
 	struct timer_list crash_ack_timer;
+	struct work_struct crash_ack_work;
 
 	/* for CP crash dump */
 	bool silent_cp_reset;

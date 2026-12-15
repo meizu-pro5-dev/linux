@@ -201,11 +201,11 @@
 	m86_gps: bcm47531-gps {
 		compatible = "meizu,m86-bcm47531-gps", "broadcom,bcm47531-gps",
 			     "broadcom,bcm47531_gps";
-		pinctrl-names = "default", "sleep_off";
+		pinctrl-names = "default", "active";
 		pinctrl-0 = <&m86_gps_en &m86_gps_hostwake
-			     &m86_gps_uart_sleep_on>;
-		pinctrl-1 = <&m86_gps_en &m86_gps_hostwake
 			     &m86_gps_uart_sleep_off>;
+		pinctrl-1 = <&m86_gps_en &m86_gps_hostwake
+			     &m86_gps_uart_sleep_on>;
 		enable-gpios = <&gpj1 2 GPIO_ACTIVE_HIGH>;
 		host-wake-gpios = <&gpa2 7 GPIO_ACTIVE_HIGH>;
 		wakeup-source;
@@ -3096,10 +3096,10 @@
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
 		};
 
-		/* Keep spi4_cs (gpv7-1) deasserted HIGH across SYS_SLEEP so FPC1150B stays awake cleanly. */
-		ese-prev-up {
+		/* Force spi4_cs (gpv7-1) HIGH across SYS_SLEEP (FUNC_2 SPI4_CSn cannot use PDN_PREV). */
+		ese-out1-up {
 			samsung,pins = "gpv7-1";
-			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
 		};
 
@@ -3221,7 +3221,7 @@
 	m86_gps_en: gps-en-pins {
 		samsung,pins = "gpj1-2";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
-		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
 		samsung,pin-val = <0>;
 	};

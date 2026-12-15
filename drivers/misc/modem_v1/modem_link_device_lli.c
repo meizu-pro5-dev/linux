@@ -415,11 +415,12 @@ static void lli_link_ready(struct link_device *ld)
 {
 	struct lli_link_device *mld = container_of(ld, struct lli_link_device, ld);
 
-    mif_err("%s: PM %s <%pf>\n", ld->name, __func__, CALLER);
-    stop_pm(mld);
+	mif_err("%s: PM %s <%pf>\n", ld->name, __func__, CALLER);
+	stop_pm(mld);
 
-	if (mld->forced_cp_crash)
-		mld->forced_cp_crash = false;
+	atomic_set(&mld->forced_cp_crash, 0);
+	del_timer_sync(&mld->crash_ack_timer);
+	cancel_work_sync(&mld->crash_ack_work);
 }
 
 static void lli_link_reset(struct link_device *ld)
@@ -434,6 +435,9 @@ static void lli_link_off(struct link_device *ld)
 	struct lli_link_device *mld = container_of(ld, struct lli_link_device, ld);
 
 	mif_err("%s: PM %s <%pf>\n", ld->name, __func__, CALLER);
+	atomic_set(&mld->forced_cp_crash, 0);
+	del_timer_sync(&mld->crash_ack_timer);
+	cancel_work_sync(&mld->crash_ack_work);
 	stop_pm(mld);
 	mipi_lli_intr_disable();
 	mipi_lli_suspend();
@@ -799,8 +803,8 @@ static void handle_cp_crash(struct lli_link_device *mld)
 	int i;
 	unsigned long flags;
 
-	if (mld->forced_cp_crash)
-		mld->forced_cp_crash = false;
+	atomic_set(&mld->forced_cp_crash, 0);
+	del_timer(&mld->crash_ack_timer);
 
 	ld->mode = LINK_MODE_ULOAD;
 
@@ -832,15 +836,26 @@ static void handle_cp_crash(struct lli_link_device *mld)
 	spin_unlock_irqrestore(&mc->lock, flags);
 }
 
-static void crash_ack_timer_handler(struct timer_list *t)
+static void crash_ack_work_fn(struct work_struct *work)
 {
-	struct lli_link_device *mld = from_timer(mld, t, crash_ack_timer);
+	struct lli_link_device *mld =
+		container_of(work, struct lli_link_device, crash_ack_work);
 
-	if (!mld->forced_cp_crash)
+	if (atomic_cmpxchg(&mld->forced_cp_crash, 1, 0) != 1)
 		return;
 
 	mif_err("%s: ERR! CP crash ack timeout\n", mld->ld.name);
 	handle_cp_crash(mld);
+}
+
+static void crash_ack_timer_handler(struct timer_list *t)
+{
+	struct lli_link_device *mld = from_timer(mld, t, crash_ack_timer);
+
+	if (!atomic_read(&mld->forced_cp_crash))
+		return;
+
+	schedule_work(&mld->crash_ack_work);
 }
 
 /**
@@ -854,11 +869,10 @@ static void trigger_forced_cp_crash(struct lli_link_device *mld)
 	struct link_device *ld = &mld->ld;
 	struct utc_time t;
 
-	if (mld->forced_cp_crash) {
+	if (atomic_cmpxchg(&mld->forced_cp_crash, 0, 1) != 0) {
 		mif_err("%s: <by %pf> ALREADY in progress\n", ld->name, CALLER);
 		return;
 	}
-	mld->forced_cp_crash = true;
 
 	get_utc_time(&t);
 	mif_err("%s: [%02d:%02d:%02d.%03d] <by %pf>\n",
@@ -895,6 +909,10 @@ static void cmd_crash_reset_handler(struct lli_link_device *mld)
 	unsigned long flags;
 
 	ld->mode = LINK_MODE_ULOAD;
+
+	atomic_set(&mld->forced_cp_crash, 0);
+	del_timer(&mld->crash_ack_timer);
+	cancel_work(&mld->crash_ack_work);
 
 	if (!wake_lock_active(&mld->wlock))
 		wake_lock(&mld->wlock);
@@ -949,7 +967,9 @@ static void cmd_crash_exit_handler(struct lli_link_device *mld)
 
 	ld->mode = LINK_MODE_ULOAD;
 
+	atomic_set(&mld->forced_cp_crash, 0);
 	del_timer(&mld->crash_ack_timer);
+	cancel_work(&mld->crash_ack_work);
 
 	if (!wake_lock_active(&mld->wlock))
 		wake_lock(&mld->wlock);
@@ -2218,7 +2238,7 @@ static int shmem_send(struct link_device *ld, struct io_device *iod,
 	case IPC_FMT:
 	case IPC_RAW:
 		if (likely(ld->mode == LINK_MODE_IPC)) {
-			if (unlikely(mld->forced_cp_crash)) {
+			if (unlikely(atomic_read(&mld->forced_cp_crash))) {
 				mif_err("%s:%s->%s: ERR! Forced CP Crash ...\n",
 					ld->name, iod->name, mc->name);
 				dev_kfree_skb_any(skb);
@@ -2864,6 +2884,8 @@ struct link_device *lli_create_link_device(struct platform_device *pdev)
 	mld->attr = modem->attr;
 
 	mld->cmd_handler = cmd_handler;
+	atomic_set(&mld->forced_cp_crash, 0);
+	INIT_WORK(&mld->crash_ack_work, crash_ack_work_fn);
 	timer_setup(&mld->crash_ack_timer, crash_ack_timer_handler, 0);
 
 	err = init_pm(mld);
