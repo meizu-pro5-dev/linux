@@ -1613,6 +1613,30 @@ static const struct snd_pcm_hw_constraint_list arizona_constraint = {
 	.list	= arizona_sr_vals,
 };
 
+static bool arizona_dai_is_c2c_only(struct snd_soc_component *component,
+				    struct snd_soc_dai *dai)
+{
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *rtd_dai;
+	bool found_c2c = false;
+	int i;
+
+	if (!component->card)
+		return false;
+
+	for_each_card_rtds(component->card, rtd) {
+		for_each_rtd_dais(rtd, i, rtd_dai) {
+			if (rtd_dai != dai)
+				continue;
+			if (!rtd->dai_link->c2c_params)
+				return false;
+			found_c2c = true;
+		}
+	}
+
+	return found_c2c;
+}
+
 static int arizona_startup(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
@@ -1627,6 +1651,19 @@ static int arizona_startup(struct snd_pcm_substream *substream,
 		return 0;
 
 	for_each_component_dais(component, other_dai) {
+		if (other_dai != dai) {
+			if (other_dai->id >= 1 &&
+			    other_dai->id <= ARIZONA_MAX_DAI &&
+			    priv->dai[other_dai->id - 1].clk != dai_priv->clk)
+				continue;
+			/*
+			 * Internal codec-to-codec follower links (e.g. AIF3
+			 * speaker amp kept powered during pmdown_time) follow
+			 * SYSCLK rather than locking userspace PCM rate family.
+			 */
+			if (arizona_dai_is_c2c_only(component, other_dai))
+				continue;
+		}
 		if (snd_soc_dai_active(other_dai)) {
 			active = true;
 			break;
@@ -1807,7 +1844,8 @@ static int arizona_hw_params(struct snd_pcm_substream *substream,
 	int tdm_slots = arizona->tdm_slots[dai->id - 1];
 	int bclk, lrclk, wl, frame, bclk_target;
 	bool reconfig;
-	unsigned int aif_tx_state, aif_rx_state;
+	unsigned int aif_tx_state = 0, aif_rx_state = 0;
+	unsigned int aif_bclk_frc = 0, aif_tx_lrclk_frc = 0, aif_rx_lrclk_frc = 0;
 
 	if (params_rate(params) % 4000)
 		rates = &arizona_44k1_bclk_rates[0];
@@ -1864,17 +1902,39 @@ static int arizona_hw_params(struct snd_pcm_substream *substream,
 	reconfig = arizona_aif_cfg_changed(component, base, bclk, lrclk, frame);
 
 	if (reconfig) {
-		/* Save AIF TX/RX state */
+		/* Save AIF TX/RX and forced-clock state */
 		aif_tx_state = snd_soc_component_read(component,
 					    base + ARIZONA_AIF_TX_ENABLES);
 		aif_rx_state = snd_soc_component_read(component,
 					    base + ARIZONA_AIF_RX_ENABLES);
-		/* Disable AIF TX/RX before reconfiguring it */
-		regmap_update_bits_async(arizona->regmap,
-					 base + ARIZONA_AIF_TX_ENABLES,
-					 0xff, 0x0);
+		aif_bclk_frc = snd_soc_component_read(component,
+					    base + ARIZONA_AIF_BCLK_CTRL) &
+					    ARIZONA_AIF1_BCLK_FRC;
+		aif_tx_lrclk_frc = snd_soc_component_read(component,
+					    base + ARIZONA_AIF_TX_PIN_CTRL) &
+					    ARIZONA_AIF1TX_LRCLK_FRC;
+		aif_rx_lrclk_frc = snd_soc_component_read(component,
+					    base + ARIZONA_AIF_RX_PIN_CTRL) &
+					    ARIZONA_AIF1RX_LRCLK_FRC;
+		/*
+		 * Disable AIF TX/RX and synchronously clear BCLK/LRCLK FRC
+		 * before reconfiguring. On WM8998 rev B silicon, asserting
+		 * AIFnTX_LRCLK_FRC or AIFnRX_LRCLK_FRC hardware write-locks
+		 * AIFn_BCLK_CTRL[5:0].
+		 */
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_TX_ENABLES, 0xff, 0x0);
 		regmap_update_bits(arizona->regmap,
 				   base + ARIZONA_AIF_RX_ENABLES, 0xff, 0x0);
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_TX_PIN_CTRL,
+				   ARIZONA_AIF1TX_LRCLK_FRC, 0);
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_RX_PIN_CTRL,
+				   ARIZONA_AIF1RX_LRCLK_FRC, 0);
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_BCLK_CTRL,
+				   ARIZONA_AIF1_BCLK_FRC, 0);
 	}
 
 	ret = arizona_hw_params_rate(substream, params, dai);
@@ -1882,19 +1942,20 @@ static int arizona_hw_params(struct snd_pcm_substream *substream,
 		goto restore_aif;
 
 	if (reconfig) {
-		regmap_update_bits_async(arizona->regmap,
-					 base + ARIZONA_AIF_BCLK_CTRL,
-					 ARIZONA_AIF1_BCLK_FREQ_MASK, bclk);
+		/* Write BCLK_CTRL synchronously while LRCLK_FRC is cleared */
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_BCLK_CTRL,
+				   ARIZONA_AIF1_BCLK_FREQ_MASK, bclk);
 		regmap_update_bits_async(arizona->regmap,
 					 base + ARIZONA_AIF_TX_BCLK_RATE,
 					 ARIZONA_AIF1TX_BCPF_MASK, lrclk);
-		regmap_update_bits_async(arizona->regmap,
-					 base + ARIZONA_AIF_RX_BCLK_RATE,
-					 ARIZONA_AIF1RX_BCPF_MASK, lrclk);
-		regmap_update_bits_async(arizona->regmap,
-					 base + ARIZONA_AIF_FRAME_CTRL_1,
-					 ARIZONA_AIF1TX_WL_MASK |
-					 ARIZONA_AIF1TX_SLOT_LEN_MASK, frame);
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_RX_BCLK_RATE,
+				   ARIZONA_AIF1RX_BCPF_MASK, lrclk);
+		regmap_update_bits(arizona->regmap,
+				   base + ARIZONA_AIF_FRAME_CTRL_1,
+				   ARIZONA_AIF1TX_WL_MASK |
+				   ARIZONA_AIF1TX_SLOT_LEN_MASK, frame);
 		regmap_update_bits(arizona->regmap,
 				   base + ARIZONA_AIF_FRAME_CTRL_2,
 				   ARIZONA_AIF1RX_WL_MASK |
@@ -1903,7 +1964,22 @@ static int arizona_hw_params(struct snd_pcm_substream *substream,
 
 restore_aif:
 	if (reconfig) {
-		/* Restore AIF TX/RX state */
+		/* Restore AIF FRC and TX/RX state */
+		if (aif_bclk_frc)
+			regmap_update_bits(arizona->regmap,
+					   base + ARIZONA_AIF_BCLK_CTRL,
+					   ARIZONA_AIF1_BCLK_FRC,
+					   aif_bclk_frc);
+		if (aif_tx_lrclk_frc)
+			regmap_update_bits(arizona->regmap,
+					   base + ARIZONA_AIF_TX_PIN_CTRL,
+					   ARIZONA_AIF1TX_LRCLK_FRC,
+					   aif_tx_lrclk_frc);
+		if (aif_rx_lrclk_frc)
+			regmap_update_bits(arizona->regmap,
+					   base + ARIZONA_AIF_RX_PIN_CTRL,
+					   ARIZONA_AIF1RX_LRCLK_FRC,
+					   aif_rx_lrclk_frc);
 		regmap_update_bits_async(arizona->regmap,
 					 base + ARIZONA_AIF_TX_ENABLES,
 					 0xff, aif_tx_state);

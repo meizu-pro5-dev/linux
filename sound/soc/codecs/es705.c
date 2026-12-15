@@ -145,7 +145,9 @@ struct es705_priv {
 	int active_route;
 	unsigned int stream_rate[2];
 	unsigned int voice_stream_rate[2];
+	unsigned int dhwpt_active;
 	unsigned int voice_active;
+	unsigned int porta_active;
 };
 
 static int es705_set_clocks(struct es705_priv *es705, bool on)
@@ -485,36 +487,36 @@ static const u32 es705_route_voice_nb_bt_nrec_off_cmds[] = {
 static const u32 es705_route_voice_wb_handset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x80310534, /* Preset 1332: CT 2-Mic NB/WB */
-	0x9031022b, /* Preset 555: CT 2-Mic WB algo */
+	0x90310534, /* Preset 1332: CT 2-Mic NB/WB */
+	0x8031022b, /* Preset 555: CT 2-Mic WB algo */
 };
 
 static const u32 es705_route_voice_wb_speaker_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x80310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
-	0x9031039e, /* Preset 926: FT 2-Mic WB algo */
+	0x90310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
+	0x8031039e, /* Preset 926: FT 2-Mic WB algo */
 };
 
 static const u32 es705_route_voice_wb_headphone_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x80310521, /* Preset 1313: 3-segment headphone NB/WB */
-	0x90310251, /* Preset 593: 3-segment headphone WB algo */
+	0x90310521, /* Preset 1313: 3-segment headphone NB/WB */
+	0x80310251, /* Preset 593: 3-segment headphone WB algo */
 };
 
 static const u32 es705_route_voice_wb_headset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x80310523, /* Preset 1315: BT/WHS NB/WB */
-	0x9031024f, /* Preset 591: BT/WHS WB algo (NREC on) */
+	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x8031024f, /* Preset 591: BT/WHS WB algo (NREC on) */
 };
 
 static const u32 es705_route_voice_wb_bt_nrec_off_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x80310523, /* Preset 1315: BT/WHS NB/WB */
-	0x90310253, /* Preset 595: BT/WHS WB algo (NREC off) */
+	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310253, /* Preset 595: BT/WHS WB algo (NREC off) */
 };
 
 static const struct es705_route_desc es705_routes[ES705_ROUTE_MAX] = {
@@ -846,7 +848,8 @@ static bool es705_primary_active_locked(struct es705_priv *es705)
 {
 	lockdep_assert_held(&es705->lock);
 
-	return es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK] ||
+	return es705->dhwpt_active > 0 ||
+	       es705->stream_rate[SNDRV_PCM_STREAM_PLAYBACK] ||
 	       es705->stream_rate[SNDRV_PCM_STREAM_CAPTURE];
 }
 
@@ -894,10 +897,18 @@ static int es705_route_put(struct snd_kcontrol *kcontrol,
 
 	mutex_lock(&es705->lock);
 
-	if (es705_is_48k_route(route)) {
-		if (es705->voice_active) {
+	if (route == ES705_ROUTE_DHWPT) {
+		if (es705->voice_active || es705->porta_active) {
 			dev_warn(es705->dev,
-				 "Cannot select 48 kHz ES705 route '%s' while voice call is active\n",
+				 "Cannot select DHWPT while voice/Port A stream is active (voice=%u porta=%u)\n",
+				 es705->voice_active, es705->porta_active);
+			mutex_unlock(&es705->lock);
+			return -EBUSY;
+		}
+	} else if (es705_is_48k_route(route)) {
+		if (es705->voice_active || es705->porta_active) {
+			dev_warn(es705->dev,
+				 "Cannot select 48 kHz ES705 route '%s' while voice/Port A is active\n",
 				 es705_route_texts[route]);
 			mutex_unlock(&es705->lock);
 			return -EBUSY;
@@ -953,6 +964,21 @@ static const struct snd_kcontrol_new es705_snd_controls[] = {
 		     es705_route_get, es705_route_put),
 };
 
+static int es705_dai_startup(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	if (es705->voice_active || es705->porta_active) {
+		mutex_unlock(&es705->lock);
+		return -EBUSY;
+	}
+	es705->dhwpt_active++;
+	mutex_unlock(&es705->lock);
+	return 0;
+}
+
 static int es705_dai_hw_params(struct snd_pcm_substream *substream,
 			       struct snd_pcm_hw_params *params,
 			       struct snd_soc_dai *dai)
@@ -962,7 +988,8 @@ static int es705_dai_hw_params(struct snd_pcm_substream *substream,
 	int ret = 0;
 
 	mutex_lock(&es705->lock);
-	if (es705->voice_active || es705_is_voice_route(es705->desired_route)) {
+	if (es705->voice_active || es705->porta_active ||
+	    es705_is_voice_route(es705->desired_route)) {
 		dev_err(es705->dev,
 			"Primary PCM unavailable while ES705 voice route '%s' is active\n",
 			es705_route_texts[es705->desired_route]);
@@ -1001,6 +1028,8 @@ static void es705_dai_shutdown(struct snd_pcm_substream *substream,
 
 	mutex_lock(&es705->lock);
 	es705->stream_rate[substream->stream] = 0;
+	if (es705->dhwpt_active > 0)
+		es705->dhwpt_active--;
 	mutex_unlock(&es705->lock);
 }
 
@@ -1031,11 +1060,31 @@ out:
 }
 
 static const struct snd_soc_dai_ops es705_dai_ops = {
+	.startup	= es705_dai_startup,
 	.hw_params	= es705_dai_hw_params,
 	.hw_free	= es705_dai_hw_free,
 	.shutdown	= es705_dai_shutdown,
 	.prepare	= es705_dai_prepare,
 };
+
+static void es705_maybe_restore_dhwpt_locked(struct es705_priv *es705)
+{
+	lockdep_assert_held(&es705->lock);
+
+	/*
+	 * Restore DHWPT only once BOTH voice (hw:0,2) and Port A voice-mix
+	 * (hw:0,4) substreams have closed so Port A clocks are never torn down
+	 * underneath an active voice-mix stream.
+	 */
+	if (es705->voice_active == 0 && es705->porta_active == 0 &&
+	    (es705_is_voice_route(es705->desired_route) ||
+	     (es705->active_route >= 0 &&
+	      es705_is_voice_route((enum es705_route)es705->active_route)))) {
+		es705->desired_route = ES705_ROUTE_DHWPT;
+		if (es705->booted)
+			es705_apply_route_locked(es705, ES705_ROUTE_DHWPT, true);
+	}
+}
 
 static int es705_voice_dai_startup(struct snd_pcm_substream *substream,
 				   struct snd_soc_dai *dai)
@@ -1096,20 +1145,7 @@ static void es705_voice_dai_shutdown(struct snd_pcm_substream *substream,
 	es705->voice_stream_rate[substream->stream] = 0;
 	if (es705->voice_active > 0)
 		es705->voice_active--;
-
-	/*
-	 * If all voice substreams have closed while a cellular voice route is
-	 * still active (e.g. HAL exited without resetting), restore DHWPT so
-	 * Port D returns to slave mode and primary audio is never stranded.
-	 */
-	if (es705->voice_active == 0 &&
-	    (es705_is_voice_route(es705->desired_route) ||
-	     (es705->active_route >= 0 &&
-	      es705_is_voice_route((enum es705_route)es705->active_route)))) {
-		es705->desired_route = ES705_ROUTE_DHWPT;
-		if (es705->booted)
-			es705_apply_route_locked(es705, ES705_ROUTE_DHWPT, true);
-	}
+	es705_maybe_restore_dhwpt_locked(es705);
 	mutex_unlock(&es705->lock);
 }
 
@@ -1120,6 +1156,21 @@ static const struct snd_soc_dai_ops es705_voice_dai_ops = {
 	.shutdown	= es705_voice_dai_shutdown,
 	.prepare	= es705_dai_prepare,
 };
+
+static int es705_porta_dai_startup(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	if (!es705->voice_active || es705->dhwpt_active) {
+		mutex_unlock(&es705->lock);
+		return -EBUSY;
+	}
+	es705->porta_active++;
+	mutex_unlock(&es705->lock);
+	return 0;
+}
 
 static int es705_porta_dai_hw_params(struct snd_pcm_substream *substream,
 				     struct snd_pcm_hw_params *params,
@@ -1146,8 +1197,23 @@ static int es705_porta_dai_hw_params(struct snd_pcm_substream *substream,
 	return ret;
 }
 
+static void es705_porta_dai_shutdown(struct snd_pcm_substream *substream,
+				     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&es705->lock);
+	if (es705->porta_active > 0)
+		es705->porta_active--;
+	es705_maybe_restore_dhwpt_locked(es705);
+	mutex_unlock(&es705->lock);
+}
+
 static const struct snd_soc_dai_ops es705_porta_dai_ops = {
+	.startup	= es705_porta_dai_startup,
 	.hw_params	= es705_porta_dai_hw_params,
+	.shutdown	= es705_porta_dai_shutdown,
+	.prepare	= es705_dai_prepare,
 };
 
 static struct snd_soc_dai_driver es705_dais[] = {
@@ -1221,7 +1287,41 @@ static const struct snd_soc_dapm_route es705_dapm_routes[] = {
 	{ "Voice Capture", NULL, "ES705 DMIC" },
 };
 
+/*
+ * Reject conflicting hw:0,0 (es705-dhwpt) vs hw:0,4 (es705-porta) opens before
+ * dmaengine_pcm_open() runs on the shared Samsung I2S1 / pdma0 TX channel.
+ */
+static int es705_component_open(struct snd_soc_component *component,
+				struct snd_pcm_substream *substream)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(component);
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct snd_soc_dai *codec_dai;
+	int i, ret = 0;
+
+	mutex_lock(&es705->lock);
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		if (codec_dai->component != component)
+			continue;
+		if (codec_dai->id == 0) {
+			if (es705->voice_active || es705->porta_active) {
+				ret = -EBUSY;
+				break;
+			}
+		} else if (codec_dai->id == 2) {
+			if (!es705->voice_active || es705->dhwpt_active) {
+				ret = -EBUSY;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&es705->lock);
+
+	return ret;
+}
+
 static const struct snd_soc_component_driver es705_component_driver = {
+	.open			= es705_component_open,
 	.controls		= es705_snd_controls,
 	.num_controls		= ARRAY_SIZE(es705_snd_controls),
 	.dapm_widgets		= es705_dapm_widgets,
@@ -1298,7 +1398,7 @@ static int es705_pm_prepare(struct device *dev)
 	struct es705_priv *es705 = dev_get_drvdata(dev);
 
 	mutex_lock(&es705->lock);
-	if (es705->voice_active) {
+	if (es705->voice_active || es705->porta_active) {
 		dev_info(dev, "ES705 staying active across suspend (voice call active)\n");
 		mutex_unlock(&es705->lock);
 		return 0;

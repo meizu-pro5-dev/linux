@@ -22,6 +22,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 #include <linux/soc/samsung/exynos7420-bus-qos.h>
 #include <sound/control.h>
 #include <sound/jack.h>
@@ -38,6 +39,10 @@
 #define MCLK_RATE		24000000U
 #define M86_MAX_DAI_LINKS	6
 #define M86_HP_IMPEDANCE_MAX	10000
+#define M86_SR_48K		0x0003
+#define M86_SR_44K1		0x000b
+#define M86_BCLK_1536K		0x000b
+#define M86_BCPF_32		0x0020
 
 struct m86_machine_priv {
 	struct snd_soc_card card;
@@ -61,10 +66,12 @@ struct m86_machine_priv {
 	struct snd_soc_component *component;
 	struct snd_soc_component *hifi_component;
 	struct snd_soc_dai *aif1_dai;
+	struct snd_soc_pcm_runtime *speaker_rtd;
 	struct arizona *arizona;
 	struct mutex clk_lock; /* Protects FLL1/SYSCLK/AIF clock transitions */
 	unsigned int sysclk_rate;
 	unsigned int fll_rate; /* FLL1 output currently programmed, 0 = off */
+	bool codec_bias_off;   /* Tracks WM8998 DAPM BIAS_OFF under clk_lock */
 	atomic_t aif1_active;  /* Active primary hw:0,0 substreams */
 	atomic_t voice_active; /* Active cellular voice hw:0,2 substreams */
 	atomic_t bt_active;    /* Active BT-SCO hw:0,3 substreams */
@@ -118,11 +125,137 @@ static struct snd_soc_jack_pin m86_jack_pins[] = {
 	{ .pin = "Headset Mic",	.mask = SND_JACK_MICROPHONE },
 };
 
+static void m86_set_aif1_frc_locked(struct m86_machine_priv *priv, bool enable)
+{
+	struct snd_soc_component *component = priv->component;
+
+	lockdep_assert_held(&priv->clk_lock);
+
+	if (!component)
+		return;
+
+	/*
+	 * On WM8998 rev B silicon, asserting AIF1TX_LRCLK_FRC or
+	 * AIF1RX_LRCLK_FRC hardware write-locks AIF1_BCLK_CTRL[5:0].
+	 * Clear LRCLK_FRC before clearing BCLK_FRC; when enabling, assert
+	 * BCLK_FRC then RX_LRCLK_FRC only (POR AIF1TX_LRCLK_SRC=1 shares
+	 * RX LRCLK, matching vendor arizona.c).
+	 */
+	if (enable) {
+		regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
+				   ARIZONA_AIF1_BCLK_FRC,
+				   ARIZONA_AIF1_BCLK_FRC);
+		regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
+				   ARIZONA_AIF1RX_LRCLK_FRC,
+				   ARIZONA_AIF1RX_LRCLK_FRC);
+	} else {
+		regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
+				   ARIZONA_AIF1TX_LRCLK_FRC, 0);
+		regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
+				   ARIZONA_AIF1RX_LRCLK_FRC, 0);
+		regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
+				   ARIZONA_AIF1_BCLK_FRC, 0);
+	}
+}
+
+static void m86_set_aif1_frc(struct m86_machine_priv *priv, bool enable)
+{
+	mutex_lock(&priv->clk_lock);
+	m86_set_aif1_frc_locked(priv, enable);
+	mutex_unlock(&priv->clk_lock);
+}
+
+static void m86_set_aif2_frc_locked(struct m86_machine_priv *priv, bool enable)
+{
+	struct snd_soc_component *component = priv->component;
+
+	lockdep_assert_held(&priv->clk_lock);
+
+	if (!component)
+		return;
+
+	/* POR AIF2TX_LRCLK_SRC=1 shares RX LRCLK; keep TX_LRCLK_FRC cleared. */
+	if (enable) {
+		regmap_update_bits(component->regmap, ARIZONA_AIF2_BCLK_CTRL,
+				   ARIZONA_AIF2_BCLK_FRC,
+				   ARIZONA_AIF2_BCLK_FRC);
+		regmap_update_bits(component->regmap, ARIZONA_AIF2_RX_PIN_CTRL,
+				   ARIZONA_AIF2RX_LRCLK_FRC,
+				   ARIZONA_AIF2RX_LRCLK_FRC);
+	} else {
+		regmap_update_bits(component->regmap, ARIZONA_AIF2_TX_PIN_CTRL,
+				   ARIZONA_AIF2TX_LRCLK_FRC, 0);
+		regmap_update_bits(component->regmap, ARIZONA_AIF2_RX_PIN_CTRL,
+				   ARIZONA_AIF2RX_LRCLK_FRC, 0);
+		regmap_update_bits(component->regmap, ARIZONA_AIF2_BCLK_CTRL,
+				   ARIZONA_AIF2_BCLK_FRC, 0);
+	}
+}
+
+static void m86_sync_speaker_rate_locked(struct m86_machine_priv *priv,
+					 unsigned int sysclk_rate,
+					 bool fll_changed)
+{
+	struct snd_soc_component *component = priv->component;
+	bool is_44k1 = (sysclk_rate == 22579200);
+	unsigned int spk_rate = is_44k1 ? 44100 : 48000;
+	unsigned int sr_val = is_44k1 ? M86_SR_44K1 : M86_SR_48K;
+
+	lockdep_assert_held(&priv->clk_lock);
+
+	/*
+	 * C2C links do not invoke dai_link->ops->startup in soc-dapm.c, so
+	 * keep speaker_params and SR2 synchronized directly with SYSCLK.
+	 */
+	priv->speaker_params.rate_min = spk_rate;
+	priv->speaker_params.rate_max = spk_rate;
+
+	if (!component)
+		return;
+
+	regmap_update_bits(component->regmap, ARIZONA_SAMPLE_RATE_2,
+			   ARIZONA_SAMPLE_RATE_2_MASK, sr_val);
+
+	if (atomic_read(&priv->bt_active) == 0)
+		regmap_update_bits(component->regmap, ARIZONA_SAMPLE_RATE_3,
+				   ARIZONA_SAMPLE_RATE_3_MASK, sr_val);
+
+	/*
+	 * If the C2C speaker link stayed active across pmdown_time while
+	 * SYSCLK switched 48 kHz <-> 44.1 kHz, update TFA9890 I2SSR live
+	 * (WM8998 AIF3 BCLK_CTRL=0x0b / RX_BCPF=0x20 are identical in both
+	 * families and SR2 was updated above).
+	 */
+	if (fll_changed && priv->speaker_rtd) {
+		struct snd_soc_dai *aif3_dai = asoc_rtd_to_cpu(priv->speaker_rtd, 0);
+		struct snd_soc_dai *tfa_dai = asoc_rtd_to_codec(priv->speaker_rtd, 0);
+
+		if (snd_soc_dai_active(aif3_dai) &&
+		    tfa_dai->driver->ops && tfa_dai->driver->ops->hw_params) {
+			struct snd_pcm_hw_params *params;
+
+			params = kzalloc(sizeof(*params), GFP_KERNEL);
+			if (params) {
+				snd_mask_set(hw_param_mask(params,
+							   SNDRV_PCM_HW_PARAM_FORMAT),
+					     (__force unsigned int)SNDRV_PCM_FORMAT_S16_LE);
+				hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->min = spk_rate;
+				hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->max = spk_rate;
+				hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 2;
+				hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 2;
+				tfa_dai->driver->ops->hw_params(NULL, params, tfa_dai);
+				kfree(params);
+			}
+		}
+	}
+}
+
 static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 				   unsigned int target_rate)
 {
 	struct snd_soc_component *component = priv->component;
 	unsigned int desired_rate;
+	bool fll_changed;
 	int ret;
 
 	lockdep_assert_held(&priv->clk_lock);
@@ -131,11 +264,22 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 		return -EAGAIN;
 
 	desired_rate = target_rate ? target_rate : READ_ONCE(priv->sysclk_rate);
+	fll_changed = (priv->fll_rate != desired_rate);
 
 	/* Reprogramming FLL1 unchanged would glitch a running stream. */
-	if (priv->fll_rate != desired_rate) {
+	if (fll_changed) {
 		if (priv->fll_rate) {
-			/* Stop FLL1 before reprogramming to a new output rate. */
+			/*
+			 * Clear forced AIF clocks and gate SYSCLK before
+			 * stopping FLL1 to avoid glitching active digital
+			 * blocks during 48 kHz <-> 44.1 kHz transitions.
+			 */
+			m86_set_aif1_frc_locked(priv, false);
+			m86_set_aif2_frc_locked(priv, false);
+			regmap_update_bits(component->regmap,
+					   ARIZONA_SYSTEM_CLOCK_1,
+					   ARIZONA_SYSCLK_ENA, 0);
+
 			ret = snd_soc_component_set_pll(component, WM8998_FLL1,
 							ARIZONA_FLL_SRC_NONE,
 							0, 0);
@@ -177,25 +321,10 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 	if (target_rate)
 		WRITE_ONCE(priv->sysclk_rate, desired_rate);
 
+	m86_sync_speaker_rate_locked(priv, desired_rate, fll_changed);
+
 	regmap_update_bits(component->regmap, ARIZONA_SYSTEM_CLOCK_1,
 			   ARIZONA_SYSCLK_ENA, ARIZONA_SYSCLK_ENA);
-
-	/*
-	 * Force continuous BCLK/LRCLK on AIF1 in Master mode for ES705 DHWPT,
-	 * 48 kHz VoIP/capture, and 16 kHz cellular voice calls. Flyme 8
-	 * audio.primary.m86.so opens Media Back End (hw:0,2 @ 16 kHz) with
-	 * WM8998 AIF1 as I2S master (CBM_CFM) clocking ES705 Port D slave;
-	 * leaving AIF1 in slave mode or clearing FRC starves Port D and
-	 * triggers continuous ES705 0x0008 route recovery loops.
-	 */
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
-			   ARIZONA_AIF1_BCLK_FRC, ARIZONA_AIF1_BCLK_FRC);
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
-			   ARIZONA_AIF1TX_LRCLK_FRC,
-			   ARIZONA_AIF1TX_LRCLK_FRC);
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
-			   ARIZONA_AIF1RX_LRCLK_FRC,
-			   ARIZONA_AIF1RX_LRCLK_FRC);
 
 	return 0;
 }
@@ -213,54 +342,18 @@ static int m86_start_sysclk_rate(struct snd_soc_card *card,
 	return ret;
 }
 
-static int m86_start_sysclk(struct snd_soc_card *card)
+static int m86_stop_sysclk_locked(struct m86_machine_priv *priv)
 {
-	return m86_start_sysclk_rate(card, 0);
-}
-
-static void m86_set_aif2_frc(struct m86_machine_priv *priv, bool enable)
-{
-	struct snd_soc_component *component = priv->component;
-
-	if (!component)
-		return;
-
-	mutex_lock(&priv->clk_lock);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_BCLK_CTRL,
-			   ARIZONA_AIF2_BCLK_FRC,
-			   enable ? ARIZONA_AIF2_BCLK_FRC : 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_TX_PIN_CTRL,
-			   ARIZONA_AIF2TX_LRCLK_FRC,
-			   enable ? ARIZONA_AIF2TX_LRCLK_FRC : 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_RX_PIN_CTRL,
-			   ARIZONA_AIF2RX_LRCLK_FRC,
-			   enable ? ARIZONA_AIF2RX_LRCLK_FRC : 0);
-	mutex_unlock(&priv->clk_lock);
-}
-
-static int m86_stop_sysclk(struct snd_soc_card *card)
-{
-	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_component *component = priv->component;
 	int ret;
+
+	lockdep_assert_held(&priv->clk_lock);
 
 	if (!component)
 		return 0;
 
-	mutex_lock(&priv->clk_lock);
-
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
-			   ARIZONA_AIF1_BCLK_FRC, 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
-			   ARIZONA_AIF1TX_LRCLK_FRC, 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
-			   ARIZONA_AIF1RX_LRCLK_FRC, 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_BCLK_CTRL,
-			   ARIZONA_AIF2_BCLK_FRC, 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_TX_PIN_CTRL,
-			   ARIZONA_AIF2TX_LRCLK_FRC, 0);
-	regmap_update_bits(component->regmap, ARIZONA_AIF2_RX_PIN_CTRL,
-			   ARIZONA_AIF2RX_LRCLK_FRC, 0);
+	m86_set_aif1_frc_locked(priv, false);
+	m86_set_aif2_frc_locked(priv, false);
 	regmap_update_bits(component->regmap, ARIZONA_SYSTEM_CLOCK_1,
 			   ARIZONA_SYSCLK_ENA, 0);
 
@@ -275,9 +368,21 @@ static int m86_stop_sysclk(struct snd_soc_card *card)
 
 	priv->fll_rate = 0;
 
-	mutex_unlock(&priv->clk_lock);
-
 	return 0;
+}
+
+static void m86_maybe_stop_sysclk_locked(struct m86_machine_priv *priv)
+{
+	lockdep_assert_held(&priv->clk_lock);
+
+	if (!priv->codec_bias_off)
+		return;
+
+	if (atomic_read(&priv->aif1_active) == 0 &&
+	    atomic_read(&priv->voice_active) == 0 &&
+	    atomic_read(&priv->bt_active) == 0 &&
+	    atomic_read(&priv->voice_mix_active) == 0)
+		m86_stop_sysclk_locked(priv);
 }
 
 static int m86_set_bias_level(struct snd_soc_card *card,
@@ -286,6 +391,7 @@ static int m86_set_bias_level(struct snd_soc_card *card,
 {
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_pcm_runtime *rtd;
+	int ret = 0;
 
 	rtd = snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
 
@@ -294,14 +400,20 @@ static int m86_set_bias_level(struct snd_soc_card *card,
 
 	switch (level) {
 	case SND_SOC_BIAS_STANDBY:
-		if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF)
-			return m86_start_sysclk(card);
-		break;
+		mutex_lock(&priv->clk_lock);
+		priv->codec_bias_off = false;
+		if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF) {
+			ret = m86_start_sysclk_locked(priv, 0);
+			if (ret < 0)
+				priv->codec_bias_off = true;
+		}
+		mutex_unlock(&priv->clk_lock);
+		return ret;
 	case SND_SOC_BIAS_OFF:
-		if (atomic_read(&priv->aif1_active) == 0 &&
-		    atomic_read(&priv->voice_active) == 0 &&
-		    atomic_read(&priv->bt_active) == 0)
-			m86_stop_sysclk(card);
+		mutex_lock(&priv->clk_lock);
+		priv->codec_bias_off = true;
+		m86_maybe_stop_sysclk_locked(priv);
+		mutex_unlock(&priv->clk_lock);
 		break;
 	default:
 		break;
@@ -384,8 +496,15 @@ static void m86_aif1_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 
+	mutex_lock(&priv->clk_lock);
 	if (atomic_dec_return(&priv->aif1_active) < 0)
 		atomic_set(&priv->aif1_active, 0);
+	if (atomic_read(&priv->aif1_active) == 0 &&
+	    atomic_read(&priv->voice_active) == 0)
+		m86_set_aif1_frc_locked(priv, false);
+	m86_maybe_stop_sysclk_locked(priv);
+	mutex_unlock(&priv->clk_lock);
+
 	m86_audio_pm_qos_stop(priv);
 }
 
@@ -399,10 +518,6 @@ static int m86_aif1_hw_params(struct snd_pcm_substream *substream,
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	unsigned int target_rate;
 	int ret;
-
-	if (atomic_read(&priv->voice_active) > 0 ||
-	    atomic_read(&priv->voice_mix_active) > 0)
-		return -EBUSY;
 
 	switch (params_rate(params)) {
 	case 8000:
@@ -421,11 +536,6 @@ static int m86_aif1_hw_params(struct snd_pcm_substream *substream,
 	case 44100:
 	case 88200:
 	case 176400:
-		if (atomic_read(&priv->bt_active) > 0) {
-			dev_warn(component->dev,
-				 "Cannot switch SYSCLK to 44.1 kHz family while BT-SCO is active\n");
-			return -EBUSY;
-		}
 		target_rate = 22579200;
 		break;
 	default:
@@ -433,6 +543,22 @@ static int m86_aif1_hw_params(struct snd_pcm_substream *substream,
 			params_rate(params));
 		return -EINVAL;
 	}
+
+	mutex_lock(&priv->clk_lock);
+	if (atomic_read(&priv->voice_active) > 0 ||
+	    atomic_read(&priv->voice_mix_active) > 0) {
+		mutex_unlock(&priv->clk_lock);
+		return -EBUSY;
+	}
+	if (target_rate == 22579200 && atomic_read(&priv->bt_active) > 0) {
+		mutex_unlock(&priv->clk_lock);
+		dev_warn(component->dev,
+			 "Cannot switch SYSCLK to 44.1 kHz family while BT-SCO is active\n");
+		return -EBUSY;
+	}
+	/* Unlock AIF1_BCLK_CTRL before set_fmt() and arizona_hw_params(). */
+	m86_set_aif1_frc_locked(priv, false);
+	mutex_unlock(&priv->clk_lock);
 
 	/* Configure Samsung I2S1 CPU DAI in slave mode */
 	ret = snd_soc_dai_set_sysclk(cpu_dai, SAMSUNG_I2S_CDCLK,
@@ -461,14 +587,36 @@ static int m86_aif1_hw_params(struct snd_pcm_substream *substream,
 	if (ret < 0)
 		dev_warn(codec_dai->dev, "Failed to set AIF1 rate selector: %d\n", ret);
 
-	return m86_start_sysclk_rate(rtd->card, target_rate);
+	mutex_lock(&priv->clk_lock);
+	if (target_rate == 22579200 && atomic_read(&priv->bt_active) > 0) {
+		mutex_unlock(&priv->clk_lock);
+		dev_warn(component->dev,
+			 "Cannot switch SYSCLK to 44.1 kHz family while BT-SCO is active\n");
+		return -EBUSY;
+	}
+	ret = m86_start_sysclk_locked(priv, target_rate);
+	mutex_unlock(&priv->clk_lock);
+
+	return ret;
 }
 
 static int m86_aif1_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	int ret;
 
-	return m86_start_sysclk(rtd->card);
+	/*
+	 * Assert continuous AIF1 BCLK/RX_LRCLK only after arizona_hw_params()
+	 * has committed AIF1_BCLK_CTRL to WM8998 silicon.
+	 */
+	mutex_lock(&priv->clk_lock);
+	ret = m86_start_sysclk_locked(priv, 0);
+	if (ret == 0)
+		m86_set_aif1_frc_locked(priv, true);
+	mutex_unlock(&priv->clk_lock);
+
+	return ret;
 }
 
 static const struct snd_soc_ops m86_aif1_ops = {
@@ -584,8 +732,12 @@ static void m86_voice_mix_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 
+	mutex_lock(&priv->clk_lock);
 	if (atomic_dec_return(&priv->voice_mix_active) < 0)
 		atomic_set(&priv->voice_mix_active, 0);
+	m86_maybe_stop_sysclk_locked(priv);
+	mutex_unlock(&priv->clk_lock);
+
 	m86_audio_pm_qos_stop(priv);
 }
 
@@ -597,9 +749,13 @@ static int m86_voice_mix_hw_params(struct snd_pcm_substream *substream,
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	int ret;
 
+	mutex_lock(&priv->clk_lock);
 	if (atomic_read(&priv->voice_active) == 0 ||
-	    atomic_read(&priv->aif1_active) > 0)
+	    atomic_read(&priv->aif1_active) > 0) {
+		mutex_unlock(&priv->clk_lock);
 		return -EBUSY;
+	}
+	mutex_unlock(&priv->clk_lock);
 
 	if (params_rate(params) != 16000) {
 		dev_err(cpu_dai->dev,
@@ -678,27 +834,34 @@ static void m86_voice_shutdown(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	bool last_voice = false;
 
-	if (atomic_dec_and_test(&priv->voice_active)) {
-		if (priv->aif1_dai)
-			snd_soc_dai_set_fmt(priv->aif1_dai,
-					    SND_SOC_DAIFMT_I2S |
-					    SND_SOC_DAIFMT_NB_NF |
-					    SND_SOC_DAIFMT_CBM_CFM);
-
-		/*
-		 * If DAPM already dropped to BIAS_OFF while voice_active was
-		 * elevated, power down SYSCLK/FLL1 now so idle S2R stays clean.
-		 */
-		if (atomic_read(&priv->aif1_active) == 0 &&
-		    atomic_read(&priv->voice_active) == 0 &&
-		    atomic_read(&priv->bt_active) == 0 && priv->component) {
-			struct snd_soc_dapm_context *dapm =
-				snd_soc_component_get_dapm(priv->component);
-
-			if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF)
-				m86_stop_sysclk(rtd->card);
+	mutex_lock(&priv->clk_lock);
+	if (atomic_read(&priv->voice_active) > 0 &&
+	    atomic_dec_and_test(&priv->voice_active)) {
+		last_voice = true;
+		if (atomic_read(&priv->aif1_active) == 0) {
+			m86_set_aif1_frc_locked(priv, false);
+			/* Restore SR1 to 48 kHz so idle DSP/ISRC paths never stay at 16 kHz. */
+			if (priv->component)
+				regmap_update_bits(priv->component->regmap,
+						   ARIZONA_SAMPLE_RATE_1,
+						   ARIZONA_SAMPLE_RATE_1_MASK,
+						   M86_SR_48K);
 		}
+	}
+	mutex_unlock(&priv->clk_lock);
+
+	if (last_voice && priv->aif1_dai)
+		snd_soc_dai_set_fmt(priv->aif1_dai,
+				    SND_SOC_DAIFMT_I2S |
+				    SND_SOC_DAIFMT_NB_NF |
+				    SND_SOC_DAIFMT_CBM_CFM);
+
+	if (last_voice) {
+		mutex_lock(&priv->clk_lock);
+		m86_maybe_stop_sysclk_locked(priv);
+		mutex_unlock(&priv->clk_lock);
 	}
 }
 
@@ -707,6 +870,7 @@ static int m86_voice_hw_params(struct snd_pcm_substream *substream,
 {
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
 	struct snd_soc_dai *aif1_dai = asoc_rtd_to_codec(rtd, 0);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	unsigned int rate = params_rate(params);
 	int ret;
 
@@ -714,6 +878,9 @@ static int m86_voice_hw_params(struct snd_pcm_substream *substream,
 		dev_err(aif1_dai->dev, "Unsupported voice rate: %u\n", rate);
 		return -EINVAL;
 	}
+
+	/* Unlock AIF1_BCLK_CTRL before set_fmt() and arizona_hw_params(). */
+	m86_set_aif1_frc(priv, false);
 
 	/*
 	 * In Flyme 8 audio.primary.m86.so + kernel Media Back End (0x1001),
@@ -741,8 +908,17 @@ static int m86_voice_hw_params(struct snd_pcm_substream *substream,
 static int m86_voice_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	int ret;
 
-	return m86_start_sysclk(rtd->card);
+	/* Assert AIF1 BCLK/RX_LRCLK only after arizona_hw_params() finishes. */
+	mutex_lock(&priv->clk_lock);
+	ret = m86_start_sysclk_locked(priv, 0);
+	if (ret == 0)
+		m86_set_aif1_frc_locked(priv, true);
+	mutex_unlock(&priv->clk_lock);
+
+	return ret;
 }
 
 static const struct snd_soc_ops m86_voice_ops = {
@@ -809,19 +985,30 @@ static void m86_bt_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 
-	if (atomic_dec_and_test(&priv->bt_active)) {
-		m86_set_aif2_frc(priv, false);
+	mutex_lock(&priv->clk_lock);
+	if (atomic_read(&priv->bt_active) > 0 &&
+	    atomic_dec_and_test(&priv->bt_active)) {
+		m86_set_aif2_frc_locked(priv, false);
+		if (priv->component) {
+			unsigned int sr_val =
+				(READ_ONCE(priv->sysclk_rate) == 22579200) ?
+				M86_SR_44K1 : M86_SR_48K;
 
-		if (atomic_read(&priv->aif1_active) == 0 &&
-		    atomic_read(&priv->voice_active) == 0 &&
-		    atomic_read(&priv->bt_active) == 0 && priv->component) {
-			struct snd_soc_dapm_context *dapm =
-				snd_soc_component_get_dapm(priv->component);
-
-			if (snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF)
-				m86_stop_sysclk(rtd->card);
+			regmap_update_bits(priv->component->regmap,
+					   ARIZONA_SAMPLE_RATE_3,
+					   ARIZONA_SAMPLE_RATE_3_MASK, sr_val);
+			regmap_update_bits(priv->component->regmap,
+					   ARIZONA_AIF2_BCLK_CTRL,
+					   ARIZONA_AIF2_BCLK_FREQ_MASK,
+					   M86_BCLK_1536K);
+			regmap_update_bits(priv->component->regmap,
+					   ARIZONA_AIF2_RX_BCLK_RATE,
+					   ARIZONA_AIF2RX_BCPF_MASK,
+					   M86_BCPF_32);
 		}
+		m86_maybe_stop_sysclk_locked(priv);
 	}
+	mutex_unlock(&priv->clk_lock);
 }
 
 static int m86_bt_hw_params(struct snd_pcm_substream *substream,
@@ -843,6 +1030,8 @@ static int m86_bt_hw_params(struct snd_pcm_substream *substream,
 		mutex_unlock(&priv->clk_lock);
 		return -EBUSY;
 	}
+	/* Unlock AIF2_BCLK_CTRL before set_fmt() and arizona_hw_params(). */
+	m86_set_aif2_frc_locked(priv, false);
 	mutex_unlock(&priv->clk_lock);
 
 	/*
@@ -874,12 +1063,13 @@ static int m86_bt_prepare(struct snd_pcm_substream *substream)
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	int ret;
 
-	ret = m86_start_sysclk(rtd->card);
-	if (ret < 0)
-		return ret;
+	mutex_lock(&priv->clk_lock);
+	ret = m86_start_sysclk_locked(priv, 0);
+	if (ret == 0)
+		m86_set_aif2_frc_locked(priv, true);
+	mutex_unlock(&priv->clk_lock);
 
-	m86_set_aif2_frc(priv, true);
-	return 0;
+	return ret;
 }
 
 static const struct snd_soc_ops m86_bt_ops = {
@@ -891,8 +1081,11 @@ static const struct snd_soc_ops m86_bt_ops = {
 
 static int m86_speaker_init(struct snd_soc_pcm_runtime *rtd)
 {
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *aif3_dai = asoc_rtd_to_cpu(rtd, 0);
 	int ret;
+
+	priv->speaker_rtd = rtd;
 
 	ret = snd_soc_dai_set_sysclk(aif3_dai, ARIZONA_CLK_SYSCLK, 0, 0);
 	if (ret < 0)
@@ -901,24 +1094,6 @@ static int m86_speaker_init(struct snd_soc_pcm_runtime *rtd)
 	return snd_soc_dai_set_clkdiv(aif3_dai, ARIZONA_AIF_RATE_SEL,
 				      ARIZONA_SAMPLE_RATE_SEL_2);
 }
-
-static int m86_speaker_startup(struct snd_pcm_substream *substream)
-{
-	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
-	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
-	unsigned int rate = (READ_ONCE(priv->sysclk_rate) == 22579200) ?
-			    44100 : 48000;
-
-	/* Match active SYSCLK family (48 kHz vs 44.1 kHz) before C2C hw_params */
-	priv->speaker_params.rate_min = rate;
-	priv->speaker_params.rate_max = rate;
-
-	return 0;
-}
-
-static const struct snd_soc_ops m86_speaker_ops = {
-	.startup = m86_speaker_startup,
-};
 
 static int m86_hp_impedance_info(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_info *uinfo)
@@ -1037,6 +1212,22 @@ static int m86_late_probe(struct snd_soc_card *card)
 		dev_err(aif1_dai->dev, "Failed to set AIF1 rate selector: %d\n", ret);
 		return ret;
 	}
+
+	/*
+	 * Initialize SR1/SR2/SR3 to 48 kHz and match idle AIF2 BCLK/BCPF to
+	 * SR3 so ISRC1/ISRC2/AIF2 never trip configuration error status bits
+	 * (0x0D22: ISRC1_CFG_ERR_STS / AIF2_ERR_STS / MIXER_DROPPED_SAMPLE).
+	 */
+	regmap_update_bits(priv->component->regmap, ARIZONA_SAMPLE_RATE_1,
+			   ARIZONA_SAMPLE_RATE_1_MASK, M86_SR_48K);
+	regmap_update_bits(priv->component->regmap, ARIZONA_SAMPLE_RATE_2,
+			   ARIZONA_SAMPLE_RATE_2_MASK, M86_SR_48K);
+	regmap_update_bits(priv->component->regmap, ARIZONA_SAMPLE_RATE_3,
+			   ARIZONA_SAMPLE_RATE_3_MASK, M86_SR_48K);
+	regmap_update_bits(priv->component->regmap, ARIZONA_AIF2_BCLK_CTRL,
+			   ARIZONA_AIF2_BCLK_FREQ_MASK, M86_BCLK_1536K);
+	regmap_update_bits(priv->component->regmap, ARIZONA_AIF2_RX_BCLK_RATE,
+			   ARIZONA_AIF2RX_BCPF_MASK, M86_BCPF_32);
 
 	/*
 	 * Pre-configure WM8998 ISRC1/ISRC2 sample rate domains to match the
@@ -1271,6 +1462,11 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 	};
 	idx++;
 
+	/*
+	 * dai_links[0] (hw:0,0) and dai_links[4] (hw:0,4) share I2S1/pdma0;
+	 * es705_component_open() rejects conflicting opens before
+	 * dmaengine_pcm_open() runs, backed by clk_lock checks in startup.
+	 */
 	if (priv->dsp_np) {
 		priv->voice_mix_cpus[0].dai_name = SAMSUNG_I2S_DAI;
 		priv->voice_mix_cpus[0].of_node = priv->cpu_np;
@@ -1314,7 +1510,6 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 			.name		= "WM8998 AIF3-TFA9890",
 			.stream_name	= "Speaker Amp",
 			.init		= m86_speaker_init,
-			.ops		= &m86_speaker_ops,
 			.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 					  SND_SOC_DAIFMT_CBS_CFS,
 			.c2c_params	= &priv->speaker_params,
@@ -1345,6 +1540,7 @@ static int m86_audio_probe(struct platform_device *pdev)
 
 	mutex_init(&priv->clk_lock);
 	mutex_init(&priv->qos_lock);
+	priv->codec_bias_off = true;
 	atomic_set(&priv->active_streams, 0);
 	atomic_set(&priv->aif1_active, 0);
 	atomic_set(&priv->voice_active, 0);
@@ -1419,13 +1615,17 @@ static int m86_pm_prepare(struct device *dev)
 {
 	struct snd_soc_card *card = dev_get_drvdata(dev);
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(card);
+	int ret = 0;
 
 	/* Keep WM8998 FLL1/SYSCLK active across AP suspend during calls. */
-	if (atomic_read(&priv->voice_active) > 0 ||
-	    atomic_read(&priv->bt_active) > 0)
-		return 0;
+	mutex_lock(&priv->clk_lock);
+	if (atomic_read(&priv->voice_active) == 0 &&
+	    atomic_read(&priv->bt_active) == 0 &&
+	    atomic_read(&priv->voice_mix_active) == 0)
+		ret = m86_stop_sysclk_locked(priv);
+	mutex_unlock(&priv->clk_lock);
 
-	return m86_stop_sysclk(card);
+	return ret;
 }
 
 /*
