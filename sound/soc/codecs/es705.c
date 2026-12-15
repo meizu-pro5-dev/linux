@@ -443,8 +443,9 @@ static const u32 es705_route_voip_bt_nrec_off_cmds[] = {
  * Cellular Voice Call routes (NB = stock 30..35, WB = stock 40..45).
  * Verified byte-for-byte against Flyme 5.1.5.0/8.0.5.0 bno:65152 firmware:
  * Port A is set to 16 kHz (#502), and the route presets (#1332/#1363/#1313/#1315)
- * bring up Port B (Shannon 333 CP PCM) and Port D (16 kHz I2S master to WM8998
- * AIF1 slave). Returning to DHWPT sends #503/#512 to restore Port A/D slave.
+ * bridge Port B (Shannon 333 CP PCM) to Port D (16 kHz I2S slave clocked by
+ * WM8998 AIF1 master, matching Flyme 8 Media Back End). Returning to DHWPT
+ * sends #503/#512 to restore Port A/D slave pass-through.
  */
 static const u32 es705_route_voice_nb_handset_cmds[] = {
 	0x90520000, /* DHWPT disable */

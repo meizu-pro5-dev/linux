@@ -161,28 +161,21 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 			   ARIZONA_SYSCLK_ENA, ARIZONA_SYSCLK_ENA);
 
 	/*
-	 * Force continuous BCLK/LRCLK on AIF1 in Master mode for ES705 DHWPT
-	 * and 48 kHz VoIP/capture routes. During cellular voice calls, ES705
-	 * Port D is I2S master and WM8998 AIF1 is slave (CBS_CFS), so AIF1
-	 * clock forcing must remain cleared to avoid bus contention.
+	 * Force continuous BCLK/LRCLK on AIF1 in Master mode for ES705 DHWPT,
+	 * 48 kHz VoIP/capture, and 16 kHz cellular voice calls. Flyme 8
+	 * audio.primary.m86.so opens Media Back End (hw:0,2 @ 16 kHz) with
+	 * WM8998 AIF1 as I2S master (CBM_CFM) clocking ES705 Port D slave;
+	 * leaving AIF1 in slave mode or clearing FRC starves Port D and
+	 * triggers continuous ES705 0x0008 route recovery loops.
 	 */
-	if (atomic_read(&priv->voice_active) == 0) {
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
-				   ARIZONA_AIF1_BCLK_FRC, ARIZONA_AIF1_BCLK_FRC);
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
-				   ARIZONA_AIF1TX_LRCLK_FRC,
-				   ARIZONA_AIF1TX_LRCLK_FRC);
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
-				   ARIZONA_AIF1RX_LRCLK_FRC,
-				   ARIZONA_AIF1RX_LRCLK_FRC);
-	} else {
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
-				   ARIZONA_AIF1_BCLK_FRC, 0);
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
-				   ARIZONA_AIF1TX_LRCLK_FRC, 0);
-		regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
-				   ARIZONA_AIF1RX_LRCLK_FRC, 0);
-	}
+	regmap_update_bits(component->regmap, ARIZONA_AIF1_BCLK_CTRL,
+			   ARIZONA_AIF1_BCLK_FRC, ARIZONA_AIF1_BCLK_FRC);
+	regmap_update_bits(component->regmap, ARIZONA_AIF1_TX_PIN_CTRL,
+			   ARIZONA_AIF1TX_LRCLK_FRC,
+			   ARIZONA_AIF1TX_LRCLK_FRC);
+	regmap_update_bits(component->regmap, ARIZONA_AIF1_RX_PIN_CTRL,
+			   ARIZONA_AIF1RX_LRCLK_FRC,
+			   ARIZONA_AIF1RX_LRCLK_FRC);
 
 	return 0;
 }
@@ -631,13 +624,13 @@ static int m86_voice_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	/*
-	 * In Flyme bno:65152 cellular voice routes (30..35 / 40..45), ES705
-	 * Port D runs as 16 kHz I2S master; put WM8998 AIF1 in I2S slave mode
-	 * (CBS_CFS) on SYSCLK SAMPLE_RATE_1.
+	 * In Flyme 8 audio.primary.m86.so + kernel Media Back End (0x1001),
+	 * cellular voice calls keep ES705 Port D as I2S slave (#512) and run
+	 * WM8998 AIF1 as 16 kHz I2S master (CBM_CFM) on SYSCLK SAMPLE_RATE_1.
 	 */
 	ret = snd_soc_dai_set_fmt(aif1_dai,
 				  SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
-				  SND_SOC_DAIFMT_CBS_CFS);
+				  SND_SOC_DAIFMT_CBM_CFM);
 	if (ret < 0)
 		return ret;
 
@@ -1141,15 +1134,15 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 		priv->voice_codecs[1].of_node = priv->dsp_np;
 
 		/*
-		 * Leave dai_fmt = 0 here so soc_link_init() does not clobber
-		 * dai_links[0]'s CBM_CFM at card registration; m86_voice_ops
-		 * dynamically switches wm8998-aif1 to CBS_CFS for calls and
-		 * restores CBM_CFM on shutdown.
+		 * Keep dai_fmt aligned with dai_links[0] (WM8998 AIF1 I2S master,
+		 * CBM_CFM) so ES705 Port D receives steady 16 kHz clocks during calls.
 		 */
 		priv->dai_links[idx] = (struct snd_soc_dai_link){
 			.name		= "Voice Call",
 			.stream_name	= "Baseband Voice",
 			.ops		= &m86_voice_ops,
+			.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+					  SND_SOC_DAIFMT_CBM_CFM,
 			.symmetric_rate	= 1,
 			.ignore_suspend	= 1,
 			.cpus		= &snd_soc_dummy_dlc,
