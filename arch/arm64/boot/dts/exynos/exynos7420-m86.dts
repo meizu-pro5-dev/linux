@@ -3091,9 +3091,16 @@
 
 	m86_ese_sleep: m86-ese-sleep {
 		ese-input-down {
-			samsung,pins = "gpv7-0", "gpv7-1", "gpv7-2", "gpv7-3";
+			samsung,pins = "gpv7-0", "gpv7-2", "gpv7-3";
 			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* Keep spi4_cs (gpv7-1) deasserted HIGH across SYS_SLEEP so FPC1150B stays awake cleanly. */
+		ese-prev-up {
+			samsung,pins = "gpv7-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
 		};
 
 		/* FPC1150B fingerprint reset (gpv7-4): keep sensor alive for wake/unlock. */

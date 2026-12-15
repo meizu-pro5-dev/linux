@@ -1121,6 +1121,35 @@ static const struct snd_soc_dai_ops es705_voice_dai_ops = {
 	.prepare	= es705_dai_prepare,
 };
 
+static int es705_porta_dai_hw_params(struct snd_pcm_substream *substream,
+				     struct snd_pcm_hw_params *params,
+				     struct snd_soc_dai *dai)
+{
+	struct es705_priv *es705 = snd_soc_component_get_drvdata(dai->component);
+	unsigned int rate = params_rate(params);
+	int ret = 0;
+
+	if (rate != 16000) {
+		dev_err(es705->dev,
+			"ES705 Port A voice mix requires 16000 Hz (got %u Hz)\n",
+			rate);
+		return -EINVAL;
+	}
+
+	mutex_lock(&es705->lock);
+	if (!es705->voice_active || !es705_is_voice_route(es705->desired_route)) {
+		dev_err(es705->dev,
+			"ES705 Port A voice mix requires an active cellular voice route\n");
+		ret = -EBUSY;
+	}
+	mutex_unlock(&es705->lock);
+	return ret;
+}
+
+static const struct snd_soc_dai_ops es705_porta_dai_ops = {
+	.hw_params	= es705_porta_dai_hw_params,
+};
+
 static struct snd_soc_dai_driver es705_dais[] = {
 	{
 		.name = "es705-dhwpt",
@@ -1160,6 +1189,18 @@ static struct snd_soc_dai_driver es705_dais[] = {
 		},
 		.ops = &es705_voice_dai_ops,
 	},
+	{
+		.name = "es705-porta",
+		.id = 2,
+		.playback = {
+			.stream_name = "Voice Mix Playback",
+			.channels_min = 2,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &es705_porta_dai_ops,
+	},
 };
 
 static const struct snd_soc_dapm_widget es705_dapm_widgets[] = {
@@ -1172,6 +1213,7 @@ static const struct snd_soc_dapm_widget es705_dapm_widgets[] = {
 
 static const struct snd_soc_dapm_route es705_dapm_routes[] = {
 	{ "PORTA OUT", NULL, "DHWPT Playback" },
+	{ "PORTA OUT", NULL, "Voice Mix Playback" },
 	{ "DHWPT Capture", NULL, "PORTA IN" },
 	{ "DHWPT Capture", NULL, "ES705 DMIC" },
 	{ "PORTB OUT", NULL, "Voice Playback" },

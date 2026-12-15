@@ -10,6 +10,7 @@
  *   - Hi-Fi PCM (hw:x,1):   AP I2S0 <-> ES9018K2M Hi-Fi DAC
  *   - Voice PCM (hw:x,2):   Shannon 333 <-> ES705 Port B/D <-> WM8998 AIF1
  *   - BT-SCO PCM (hw:x,3):  BCM43455 PCM <-> WM8998 AIF2 (ISRC1 <-> AIF1)
+ *   - Voice Mix (hw:x,4):   AP I2S1 <-> ES705 Port A (16 kHz in-call AP tone mix)
  *   - Speaker C2C link:     WM8998 AIF3 <-> TFA9890 smart amplifier
  */
 
@@ -35,7 +36,7 @@
 #include "../codecs/es9018k2m.h"
 
 #define MCLK_RATE		24000000U
-#define M86_MAX_DAI_LINKS	5
+#define M86_MAX_DAI_LINKS	6
 #define M86_HP_IMPEDANCE_MAX	10000
 
 struct m86_machine_priv {
@@ -51,6 +52,9 @@ struct m86_machine_priv {
 	struct snd_soc_dai_link_component voice_codecs[2];
 	struct snd_soc_dai_link_component bt_plats[1];
 	struct snd_soc_dai_link_component bt_codecs[1];
+	struct snd_soc_dai_link_component voice_mix_cpus[1];
+	struct snd_soc_dai_link_component voice_mix_plats[1];
+	struct snd_soc_dai_link_component voice_mix_codecs[1];
 	struct snd_soc_dai_link_component spk_cpus[1];
 	struct snd_soc_dai_link_component spk_codecs[1];
 	struct snd_soc_pcm_stream speaker_params;
@@ -64,6 +68,7 @@ struct m86_machine_priv {
 	atomic_t aif1_active;  /* Active primary hw:0,0 substreams */
 	atomic_t voice_active; /* Active cellular voice hw:0,2 substreams */
 	atomic_t bt_active;    /* Active BT-SCO hw:0,3 substreams */
+	atomic_t voice_mix_active; /* Active in-call AP tone mix hw:0,4 substreams */
 	struct device_node *cpu_np;
 	struct device_node *codec_np;
 	struct device_node *dsp_np;
@@ -362,7 +367,8 @@ static int m86_aif1_startup(struct snd_pcm_substream *substream)
 	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 
 	mutex_lock(&priv->clk_lock);
-	if (atomic_read(&priv->voice_active) > 0) {
+	if (atomic_read(&priv->voice_active) > 0 ||
+	    atomic_read(&priv->voice_mix_active) > 0) {
 		mutex_unlock(&priv->clk_lock);
 		return -EBUSY;
 	}
@@ -394,7 +400,8 @@ static int m86_aif1_hw_params(struct snd_pcm_substream *substream,
 	unsigned int target_rate;
 	int ret;
 
-	if (atomic_read(&priv->voice_active) > 0)
+	if (atomic_read(&priv->voice_active) > 0 ||
+	    atomic_read(&priv->voice_mix_active) > 0)
 		return -EBUSY;
 
 	switch (params_rate(params)) {
@@ -552,6 +559,73 @@ static const struct snd_soc_ops m86_hifi_ops = {
 	.startup   = m86_hifi_startup,
 	.shutdown  = m86_hifi_shutdown,
 	.hw_params = m86_hifi_hw_params,
+};
+
+static int m86_voice_mix_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+
+	mutex_lock(&priv->clk_lock);
+	if (atomic_read(&priv->voice_active) == 0 ||
+	    atomic_read(&priv->aif1_active) > 0) {
+		mutex_unlock(&priv->clk_lock);
+		return -EBUSY;
+	}
+	atomic_inc(&priv->voice_mix_active);
+	mutex_unlock(&priv->clk_lock);
+
+	m86_audio_pm_qos_start(priv);
+	return 0;
+}
+
+static void m86_voice_mix_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+
+	if (atomic_dec_return(&priv->voice_mix_active) < 0)
+		atomic_set(&priv->voice_mix_active, 0);
+	m86_audio_pm_qos_stop(priv);
+}
+
+static int m86_voice_mix_hw_params(struct snd_pcm_substream *substream,
+				   struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = asoc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = asoc_rtd_to_cpu(rtd, 0);
+	struct m86_machine_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+	int ret;
+
+	if (atomic_read(&priv->voice_active) == 0 ||
+	    atomic_read(&priv->aif1_active) > 0)
+		return -EBUSY;
+
+	if (params_rate(params) != 16000) {
+		dev_err(cpu_dai->dev,
+			"ES705 Voice Mix requires 16000 Hz (got %u Hz)\n",
+			params_rate(params));
+		return -EINVAL;
+	}
+
+	/* Configure Samsung I2S1 CPU DAI as slave clocked by ES705 Port A (#502). */
+	ret = snd_soc_dai_set_sysclk(cpu_dai, SAMSUNG_I2S_CDCLK,
+				     0, SND_SOC_CLOCK_IN);
+	if (ret < 0)
+		dev_warn(cpu_dai->dev, "Failed to set I2S_CDCLK: %d\n", ret);
+
+	ret = snd_soc_dai_set_sysclk(cpu_dai, SAMSUNG_I2S_OPCLK,
+				     0, SAMSUNG_I2S_OPCLK_PCLK);
+	if (ret < 0)
+		dev_warn(cpu_dai->dev, "Failed to set I2S_OPCLK: %d\n", ret);
+
+	return 0;
+}
+
+static const struct snd_soc_ops m86_voice_mix_ops = {
+	.startup   = m86_voice_mix_startup,
+	.shutdown  = m86_voice_mix_shutdown,
+	.hw_params = m86_voice_mix_hw_params,
 };
 
 static int m86_voice_startup(struct snd_pcm_substream *substream)
@@ -1197,7 +1271,31 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 	};
 	idx++;
 
-	/* Keep internal C2C link last so userspace PCM indices stay 0..3. */
+	if (priv->dsp_np) {
+		priv->voice_mix_cpus[0].dai_name = SAMSUNG_I2S_DAI;
+		priv->voice_mix_cpus[0].of_node = priv->cpu_np;
+		priv->voice_mix_plats[0].of_node = priv->cpu_np;
+		priv->voice_mix_codecs[0].dai_name = "es705-porta";
+		priv->voice_mix_codecs[0].of_node = priv->dsp_np;
+
+		priv->dai_links[idx] = (struct snd_soc_dai_link){
+			.name		= "ES705 Voice Mix",
+			.stream_name	= "Voice Mix Playback",
+			.ops		= &m86_voice_mix_ops,
+			.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+					  SND_SOC_DAIFMT_CBM_CFM,
+			.playback_only	= 1,
+			.cpus		= priv->voice_mix_cpus,
+			.num_cpus	= ARRAY_SIZE(priv->voice_mix_cpus),
+			.platforms	= priv->voice_mix_plats,
+			.num_platforms	= ARRAY_SIZE(priv->voice_mix_plats),
+			.codecs		= priv->voice_mix_codecs,
+			.num_codecs	= ARRAY_SIZE(priv->voice_mix_codecs),
+		};
+		idx++;
+	}
+
+	/* Keep internal C2C link last so userspace PCM indices stay 0..4. */
 	if (priv->amp_np) {
 		priv->speaker_params = (struct snd_soc_pcm_stream){
 			.formats	= SNDRV_PCM_FMTBIT_S16_LE,
@@ -1251,6 +1349,7 @@ static int m86_audio_probe(struct platform_device *pdev)
 	atomic_set(&priv->aif1_active, 0);
 	atomic_set(&priv->voice_active, 0);
 	atomic_set(&priv->bt_active, 0);
+	atomic_set(&priv->voice_mix_active, 0);
 	priv->bus_dev = exynos_bus_get_dev("bus-mif");
 	if (!priv->bus_dev)
 		priv->bus_dev = exynos_bus_get_dev(NULL);
