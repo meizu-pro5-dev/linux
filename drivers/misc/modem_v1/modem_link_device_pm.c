@@ -812,6 +812,7 @@ static bool link_mounted(struct modem_link_pm *pm)
 static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 {
 	enum pm_state state;
+	bool check_early_wakeup = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&pm->lock, flags);
@@ -829,6 +830,7 @@ static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 		assert_ap2cp_status(pm);
 	} else if (event == PM_EVENT_CP_BOOTING) {
 		state = PM_STATE_CP_BOOTING;
+		check_early_wakeup = true;
 		assert_ap2cp_wakeup(pm);
 		assert_ap2cp_status(pm);
 	} else {
@@ -837,18 +839,18 @@ static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 		release_ap2cp_status(pm);
 	}
 
-	/*
-	 * Enable CP-to-AP IRQs (both-edge wake-capable, no irq_set_irq_type
-	 * from atomic context).
-	 */
-	mif_enable_irq(&pm->cp2ap_wakeup_irq);
-	mif_enable_irq(&pm->cp2ap_status_irq);
-
 	set_pm_fsm(pm, PM_STATE_UNMOUNTED, state, event);
 
 	pm->hold_requested = false;
 
 	pm->active = true;
+
+	/*
+	 * Enable CP-to-AP IRQs (both-edge wake-capable, no irq_set_irq_type
+	 * from atomic context) only after PM state and active flag are visible.
+	 */
+	mif_enable_irq(&pm->cp2ap_wakeup_irq);
+	mif_enable_irq(&pm->cp2ap_status_irq);
 
 #ifdef DEBUG_MODEM_IF
 	print_pm_fsm(pm);
@@ -856,6 +858,10 @@ static void start_link_pm(struct modem_link_pm *pm, enum pm_event event)
 
 exit:
 	spin_unlock_irqrestore(&pm->lock, flags);
+
+	if (check_early_wakeup && pm->active &&
+	    gpio_get_value(pm->gpio_cp2ap_wakeup))
+		run_pm_fsm(pm, PM_EVENT_CP2AP_WAKEUP_HIGH);
 }
 
 static void stop_link_pm(struct modem_link_pm *pm)

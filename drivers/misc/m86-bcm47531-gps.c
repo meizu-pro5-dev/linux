@@ -24,6 +24,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
@@ -31,11 +32,14 @@
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
 
-#define M86_GPS_HOST_WAKE_TIMEOUT_MS	50
+#define M86_GPS_HOST_WAKE_TIMEOUT_MS	200
 
 struct m86_gps_dev {
 	struct device *dev;
 	struct miscdevice miscdev;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_active;
+	struct pinctrl_state *pins_sleep_off;
 	struct gpio_desc *en_gpio;
 	struct gpio_desc *host_wake_gpio;
 	struct regulator *vdd;
@@ -66,15 +70,8 @@ static irqreturn_t m86_gps_host_wake_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	if (asserted) {
-		if (!gps->host_wake_asserted) {
-			gps->host_wake_asserted = true;
-			pm_stay_awake(gps->dev);
-		}
-	} else if (gps->host_wake_asserted) {
-		gps->host_wake_asserted = false;
-		pm_wakeup_event(gps->dev, M86_GPS_HOST_WAKE_TIMEOUT_MS);
-	}
+	gps->host_wake_asserted = !!asserted;
+	pm_wakeup_event(gps->dev, M86_GPS_HOST_WAKE_TIMEOUT_MS);
 	spin_unlock_irqrestore(&gps->wake_lock, flags);
 
 	return IRQ_HANDLED;
@@ -93,6 +90,15 @@ static int m86_gps_set_power_locked(struct m86_gps_dev *gps, bool enable)
 	}
 
 	if (enable) {
+		if (gps->pinctrl && gps->pins_active) {
+			ret = pinctrl_select_state(gps->pinctrl,
+						   gps->pins_active);
+			if (ret)
+				dev_warn(gps->dev,
+					 "failed to select active pinctrl: %d\n",
+					 ret);
+		}
+
 		if (gps->vdd) {
 			ret = regulator_enable(gps->vdd);
 			if (ret) {
@@ -134,6 +140,15 @@ static int m86_gps_set_power_locked(struct m86_gps_dev *gps, bool enable)
 			ret = regulator_disable(gps->vdd);
 			if (ret)
 				dev_warn(gps->dev, "failed to disable vdd: %d\n", ret);
+		}
+
+		if (gps->pinctrl && gps->pins_sleep_off) {
+			ret = pinctrl_select_state(gps->pinctrl,
+						   gps->pins_sleep_off);
+			if (ret)
+				dev_warn(gps->dev,
+					 "failed to select sleep_off pinctrl: %d\n",
+					 ret);
 		}
 
 		gps->powered = false;
@@ -210,6 +225,27 @@ static int m86_gps_probe(struct platform_device *pdev)
 	if (IS_ERR(gps->en_gpio))
 		return dev_err_probe(dev, PTR_ERR(gps->en_gpio),
 				     "failed to get enable GPIO\n");
+
+	gps->pinctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(gps->pinctrl))
+		return dev_err_probe(dev, PTR_ERR(gps->pinctrl),
+				     "failed to get pinctrl\n");
+
+	gps->pins_active = pinctrl_lookup_state(gps->pinctrl,
+						PINCTRL_STATE_DEFAULT);
+	if (IS_ERR(gps->pins_active))
+		return dev_err_probe(dev, PTR_ERR(gps->pins_active),
+				     "failed to lookup default pinctrl state\n");
+
+	gps->pins_sleep_off = pinctrl_lookup_state(gps->pinctrl, "sleep_off");
+	if (IS_ERR(gps->pins_sleep_off))
+		return dev_err_probe(dev, PTR_ERR(gps->pins_sleep_off),
+				     "failed to lookup sleep_off pinctrl state\n");
+
+	ret = pinctrl_select_state(gps->pinctrl, gps->pins_sleep_off);
+	if (ret)
+		dev_warn(dev, "failed to select initial sleep_off pinctrl: %d\n",
+			 ret);
 
 	gps->host_wake_gpio = devm_gpiod_get_optional(dev, "host-wake", GPIOD_IN);
 	if (IS_ERR(gps->host_wake_gpio))

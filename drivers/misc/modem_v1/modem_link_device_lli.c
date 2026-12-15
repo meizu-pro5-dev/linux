@@ -433,9 +433,11 @@ static void lli_link_off(struct link_device *ld)
 {
 	struct lli_link_device *mld = container_of(ld, struct lli_link_device, ld);
 
-    mif_err("%s: PM %s <%pf>\n", ld->name, __func__, CALLER);
-    mipi_lli_intr_disable();
-    stop_pm(mld);
+	mif_err("%s: PM %s <%pf>\n", ld->name, __func__, CALLER);
+	stop_pm(mld);
+	mipi_lli_intr_disable();
+	mipi_lli_suspend();
+	mipi_lli_set_link_status(LLI_UNMOUNTED);
 }
 
 static bool lli_link_unmounted(struct link_device *ld)
@@ -816,13 +818,29 @@ static void handle_cp_crash(struct lli_link_device *mld)
 		iod->modem_state_changed(iod, STATE_CRASH_EXIT);
 
 	/* time margin for taking state changes by rild */
-	mdelay(100);
+	spin_unlock_irqrestore(&mc->lock, flags);
+	if (!in_atomic() && !irqs_disabled())
+		msleep(100);
+	else
+		mdelay(100);
+	spin_lock_irqsave(&mc->lock, flags);
 
 	/* Change the modem state to STATE_CRASH_EXIT for the BOOT IO device */
 	iod = link_get_iod_with_format(ld, IPC_BOOT);
 	if (iod)
 		iod->modem_state_changed(iod, STATE_CRASH_EXIT);
 	spin_unlock_irqrestore(&mc->lock, flags);
+}
+
+static void crash_ack_timer_handler(struct timer_list *t)
+{
+	struct lli_link_device *mld = from_timer(mld, t, crash_ack_timer);
+
+	if (!mld->forced_cp_crash)
+		return;
+
+	mif_err("%s: ERR! CP crash ack timeout\n", mld->ld.name);
+	handle_cp_crash(mld);
 }
 
 /**
@@ -856,6 +874,7 @@ static void trigger_forced_cp_crash(struct lli_link_device *mld)
 		save_mem_dump(mld);
 #endif
 	gpio_set_value(mld->gpio_dump_noti, 1);
+	mod_timer(&mld->crash_ack_timer, jiffies + msecs_to_jiffies(2000));
 
 	return;
 }
@@ -903,7 +922,12 @@ static void cmd_crash_reset_handler(struct lli_link_device *mld)
 		iod->modem_state_changed(iod, STATE_CRASH_RESET);
 
 	/* time margin for taking state changes by rild */
-	mdelay(100);
+	spin_unlock_irqrestore(&mc->lock, flags);
+	if (!in_atomic() && !irqs_disabled())
+		msleep(100);
+	else
+		mdelay(100);
+	spin_lock_irqsave(&mc->lock, flags);
 
 	/* Change the modem state to STATE_CRASH_RESET for the BOOT IO device */
 	iod = link_get_iod_with_format(ld, IPC_BOOT);
@@ -2840,6 +2864,7 @@ struct link_device *lli_create_link_device(struct platform_device *pdev)
 	mld->attr = modem->attr;
 
 	mld->cmd_handler = cmd_handler;
+	timer_setup(&mld->crash_ack_timer, crash_ack_timer_handler, 0);
 
 	err = init_pm(mld);
 	if (err)

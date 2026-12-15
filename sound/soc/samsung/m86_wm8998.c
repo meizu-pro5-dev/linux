@@ -117,6 +117,7 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 				   unsigned int target_rate)
 {
 	struct snd_soc_component *component = priv->component;
+	unsigned int desired_rate;
 	int ret;
 
 	lockdep_assert_held(&priv->clk_lock);
@@ -124,11 +125,23 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 	if (!component)
 		return -EAGAIN;
 
-	if (target_rate)
-		WRITE_ONCE(priv->sysclk_rate, target_rate);
+	desired_rate = target_rate ? target_rate : READ_ONCE(priv->sysclk_rate);
 
 	/* Reprogramming FLL1 unchanged would glitch a running stream. */
-	if (priv->fll_rate != priv->sysclk_rate) {
+	if (priv->fll_rate != desired_rate) {
+		if (priv->fll_rate) {
+			/* Stop FLL1 before reprogramming to a new output rate. */
+			ret = snd_soc_component_set_pll(component, WM8998_FLL1,
+							ARIZONA_FLL_SRC_NONE,
+							0, 0);
+			if (ret < 0) {
+				dev_err(component->dev,
+					"Failed to stop FLL1: %d\n", ret);
+				return ret;
+			}
+			priv->fll_rate = 0;
+		}
+
 		/* Disable FLL1 REFCLK synchroniser per vendor driver */
 		ret = snd_soc_component_set_pll(component, WM8998_FLL1_REFCLK,
 						ARIZONA_FLL_SRC_NONE, 0, 0);
@@ -140,7 +153,7 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 		/* FLL1: MCLK1 24 MHz -> 24.576 MHz (48k) or 22.5792 MHz (44.1k) */
 		ret = snd_soc_component_set_pll(component, WM8998_FLL1,
 						ARIZONA_FLL_SRC_MCLK1,
-						MCLK_RATE, priv->sysclk_rate);
+						MCLK_RATE, desired_rate);
 		if (ret < 0) {
 			dev_err(component->dev, "Failed to start FLL1: %d\n", ret);
 			return ret;
@@ -148,14 +161,16 @@ static int m86_start_sysclk_locked(struct m86_machine_priv *priv,
 
 		ret = snd_soc_component_set_sysclk(component, ARIZONA_CLK_SYSCLK,
 						   ARIZONA_CLK_SRC_FLL1,
-						   priv->sysclk_rate,
+						   desired_rate,
 						   SND_SOC_CLOCK_IN);
 		if (ret < 0) {
 			dev_err(component->dev, "Failed to set SYSCLK source: %d\n", ret);
 			return ret;
 		}
-		priv->fll_rate = priv->sysclk_rate;
+		priv->fll_rate = desired_rate;
 	}
+	if (target_rate)
+		WRITE_ONCE(priv->sysclk_rate, desired_rate);
 
 	regmap_update_bits(component->regmap, ARIZONA_SYSTEM_CLOCK_1,
 			   ARIZONA_SYSCLK_ENA, ARIZONA_SYSCLK_ENA);
@@ -278,7 +293,8 @@ static int m86_set_bias_level(struct snd_soc_card *card,
 			return m86_start_sysclk(card);
 		break;
 	case SND_SOC_BIAS_OFF:
-		if (atomic_read(&priv->voice_active) == 0 &&
+		if (atomic_read(&priv->aif1_active) == 0 &&
+		    atomic_read(&priv->voice_active) == 0 &&
 		    atomic_read(&priv->bt_active) == 0)
 			m86_stop_sysclk(card);
 		break;
@@ -600,7 +616,9 @@ static void m86_voice_shutdown(struct snd_pcm_substream *substream)
 		 * If DAPM already dropped to BIAS_OFF while voice_active was
 		 * elevated, power down SYSCLK/FLL1 now so idle S2R stays clean.
 		 */
-		if (atomic_read(&priv->bt_active) == 0 && priv->component) {
+		if (atomic_read(&priv->aif1_active) == 0 &&
+		    atomic_read(&priv->voice_active) == 0 &&
+		    atomic_read(&priv->bt_active) == 0 && priv->component) {
 			struct snd_soc_dapm_context *dapm =
 				snd_soc_component_get_dapm(priv->component);
 
@@ -720,7 +738,9 @@ static void m86_bt_shutdown(struct snd_pcm_substream *substream)
 	if (atomic_dec_and_test(&priv->bt_active)) {
 		m86_set_aif2_frc(priv, false);
 
-		if (atomic_read(&priv->voice_active) == 0 && priv->component) {
+		if (atomic_read(&priv->aif1_active) == 0 &&
+		    atomic_read(&priv->voice_active) == 0 &&
+		    atomic_read(&priv->bt_active) == 0 && priv->component) {
 			struct snd_soc_dapm_context *dapm =
 				snd_soc_component_get_dapm(priv->component);
 

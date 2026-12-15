@@ -808,12 +808,12 @@ static int modem_suspend(struct device *pdev)
 	}
 #endif
 
-#if defined(CONFIG_LINK_DEVICE_LLI) &&\
-		!defined(CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM)
+#ifdef CONFIG_LINK_DEVICE_LLI
 	mipi_lli_suspend();
 	mipi_lli_set_link_status(LLI_UNMOUNTED);
-	gpio_set_value(mc->gpio_pda_active, 0);
+#if !defined(CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM)
 	print_status(mc);
+#endif
 #endif
 
 	gpio_set_value(mc->gpio_pda_active, 0);
@@ -838,11 +838,11 @@ static int modem_resume(struct device *pdev)
 	}
 #endif
 
-#if defined(CONFIG_LINK_DEVICE_LLI) &&\
-		!defined(CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM)
+#ifdef CONFIG_LINK_DEVICE_LLI
 	mipi_lli_resume();
-	gpio_set_value(mc->gpio_pda_active, 1);
+#if !defined(CONFIG_LINK_POWER_MANAGEMENT_WITH_FSM)
 	print_status(mc);
+#endif
 #endif
 
 	if (mc->phone_state != STATE_OFFLINE)

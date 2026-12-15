@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/soc/samsung/exynos7420-bus-qos.h>
@@ -1011,12 +1012,31 @@ static const struct of_device_id fimc_bns_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, fimc_bns_of_match);
 
+static int fimc_bns_suspend(struct device *dev)
+{
+	struct fimc_bns *bns = dev_get_drvdata(dev);
+
+	if (bns && vb2_is_streaming(&bns->queue))
+		return -EBUSY;
+
+	return 0;
+}
+
+static int fimc_bns_resume(struct device *dev)
+{
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(fimc_bns_pm_ops, fimc_bns_suspend,
+				  fimc_bns_resume);
+
 static struct platform_driver fimc_bns_driver = {
 	.probe = fimc_bns_probe,
 	.remove_new = fimc_bns_remove,
 	.driver = {
 		.name = FIMC_BNS_DRV_NAME,
 		.of_match_table = fimc_bns_of_match,
+		.pm = pm_sleep_ptr(&fimc_bns_pm_ops),
 	},
 };
 module_platform_driver(fimc_bns_driver);

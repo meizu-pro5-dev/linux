@@ -306,6 +306,7 @@ static int exynos_lli_setting(struct mipi_lli *lli)
 	phy = dev_get_drvdata(lli->mphy);
 	if (!phy || !phy->driver) {
 		dev_err(lli->dev, "mphy configuration driver isn't exist\n");
+		atomic_set(&init_start, 0);
 		return -EINVAL;
 	}
 	driver = phy->driver;
@@ -522,7 +523,7 @@ static int exynos_lli_intr_disable(struct mipi_lli *lli)
 	if (mipi_lli_suspended())
 		return -1;
 
-	if ((atomic_read(&lli->state) != LLI_UNMOUNTED) && lli->is_clk_enabled)
+	if (READ_ONCE(lli->is_clk_enabled))
 		writel(0x0, lli->regs + EXYNOS_DME_LLI_INTR_ENABLE);
 
 	return 0;
@@ -607,10 +608,17 @@ static int exynos_lli_resume(struct mipi_lli *lli)
 		return 0;
 	}
 
-	/* re-init all of lli resource */
+	/*
+	 * Clear suspend state and notify link PM (SUSPEND -> UNMOUNTED)
+	 * without queueing wq_sys_init, so idle AP wakeups leave LLI
+	 * unmounted and clocks off until traffic triggers lli_link_reset().
+	 */
+	lli->is_suspended = false;
 	lli->event = LLI_EVENT_RESUME;
-	queue_work(lli->wq, &lli->wq_sys_init);
+	atomic_set(&lli->state, LLI_UNMOUNTED);
 	spin_unlock(&lli->lock);
+
+	mipi_lli_event_irq(lli, LLI_EVENT_RESUME);
 
 	return 0;
 }
@@ -725,7 +733,8 @@ static irqreturn_t exynos_mipi_lli_thread(int irq, void *_dev)
 	if (lli->event == LLI_EVENT_UNMOUNTED) {
 		mutex_lock(&lli_mutex_lock);
 
-		if (lli->is_clk_enabled && (atomic_read(&init_start) == 0)) {
+		atomic_set(&init_start, 0);
+		if (lli->is_clk_enabled) {
 			exynos_lli_clock_gating(lli, true);
 			dev_err(dev, "Clock is gated\n");
 			lli->is_clk_enabled = false;

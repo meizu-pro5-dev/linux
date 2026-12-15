@@ -1619,17 +1619,26 @@ static int arizona_startup(struct snd_pcm_substream *substream,
 	struct snd_soc_component *component = dai->component;
 	struct arizona_priv *priv = snd_soc_component_get_drvdata(component);
 	struct arizona_dai_priv *dai_priv = &priv->dai[dai->id - 1];
+	struct snd_soc_dai *other_dai;
 	unsigned int base_rate;
+	bool active = false;
 
 	if (!substream->runtime)
 		return 0;
 
+	for_each_component_dais(component, other_dai) {
+		if (snd_soc_dai_active(other_dai)) {
+			active = true;
+			break;
+		}
+	}
+
 	switch (dai_priv->clk) {
 	case ARIZONA_CLK_SYSCLK:
-		base_rate = priv->sysclk;
+		base_rate = active ? priv->sysclk : 0;
 		break;
 	case ARIZONA_CLK_ASYNCCLK:
-		base_rate = priv->asyncclk;
+		base_rate = active ? priv->asyncclk : 0;
 		break;
 	default:
 		return 0;

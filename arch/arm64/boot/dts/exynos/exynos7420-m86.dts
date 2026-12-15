@@ -201,8 +201,11 @@
 	m86_gps: bcm47531-gps {
 		compatible = "meizu,m86-bcm47531-gps", "broadcom,bcm47531-gps",
 			     "broadcom,bcm47531_gps";
-		pinctrl-names = "default";
-		pinctrl-0 = <&m86_gps_en &m86_gps_hostwake>;
+		pinctrl-names = "default", "sleep_off";
+		pinctrl-0 = <&m86_gps_en &m86_gps_hostwake
+			     &m86_gps_uart_sleep_on>;
+		pinctrl-1 = <&m86_gps_en &m86_gps_hostwake
+			     &m86_gps_uart_sleep_off>;
 		enable-gpios = <&gpj1 2 GPIO_ACTIVE_HIGH>;
 		host-wake-gpios = <&gpa2 7 GPIO_ACTIVE_HIGH>;
 		wakeup-source;
@@ -2880,8 +2883,9 @@
 
 	m86_ap_dump_noti: ap-dump-noti-pins {
 		samsung,pins = "gpc1-0";
-		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
-		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-val = <0>;
 	};
 
 	/* CP_ON and CP_RESET stay low until the modem driver powers the CP. */
@@ -2973,8 +2977,8 @@
 		bus0-input-down {
 			samsung,pins = "gpc0-0", "gpc0-1", "gpc0-2", "gpc0-3",
 				       "gpc0-5", "gpc0-6", "gpc1-0", "gpc3-1",
-				       "gpc3-5", "gpd0-0", "gpd1-0", "gpd1-1",
-				       "gpd1-2", "gpd1-3", "gpd2-4", "gpd2-5",
+				       "gpc3-5", "gpd0-0",
+				       "gpd2-4", "gpd2-5",
 				       "gpd4-0", "gpd4-1", "gpd4-2", "gpd4-3",
 				       "gpd4-4", "gpd6-0", "gpd6-1", "gpd6-2",
 				       "gpd6-3", "gpd6-4", "gpd6-5", "gpd7-0",
@@ -3000,6 +3004,30 @@
 		bus0-prev-up {
 			samsung,pins = "gpg0-0";
 			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
+		};
+	};
+
+	m86_gps_uart_sleep_off: gps-uart-sleep-off {
+		uart-off-input-down {
+			samsung,pins = "gpd1-0", "gpd1-1", "gpd1-2", "gpd1-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+	};
+
+	m86_gps_uart_sleep_on: gps-uart-sleep-on {
+		/* Hold TXD (gpd1-1) HIGH (idle mark) and RTSn (gpd1-3) HIGH (flow-stop) in SYS_SLEEP */
+		uart-on-out1-none {
+			samsung,pins = "gpd1-1", "gpd1-3";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+		};
+
+		/* Keep RXD (gpd1-0) and CTSn (gpd1-2) pulled up while BCM47531 is powered */
+		uart-on-input-up {
+			samsung,pins = "gpd1-0", "gpd1-2";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
 		};
 	};
@@ -3083,9 +3111,16 @@
 
 	m86_ff_sleep: m86-ff-sleep {
 		ff-input-down {
-			samsung,pins = "gpg4-0", "gpg4-1", "gpg4-2", "gpg4-3";
+			samsung,pins = "gpg4-0", "gpg4-2", "gpg4-3";
 			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
 			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+		};
+
+		/* Keep spi3_cs (gpg4-1) deasserted HIGH across SYS_SLEEP. */
+		ff-prev-up {
+			samsung,pins = "gpg4-1";
+			samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+			samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_UP>;
 		};
 	};
 };

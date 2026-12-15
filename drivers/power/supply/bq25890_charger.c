@@ -1185,6 +1185,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 	mutex_lock(&bq->lock);
 	mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
 	if (bq->otg_vbus_enabled) {
+		bq25890_m86_apply(aux, false, 100000, 450000, false);
 		bq25890_m86_sync_watchdog(aux, false);
 		if (bq25890_field_read(bq, F_OTG_CFG) <= 0)
 			bq25890_set_otg_cfg(bq, 1);
@@ -1754,8 +1755,11 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 		bq->otg_vbus_enabled = true;
 		bq->m86_applied = false;
 		ret = bq25890_set_otg_cfg(bq, 1);
-		if (!ret && !bq->m86_suspended)
+		if (!ret && !bq->m86_suspended) {
 			bq25890_m86_sync_watchdog(bq, true);
+			mod_delayed_work(system_power_efficient_wq,
+					 &bq->m86_work, 0);
+		}
 		mutex_unlock(&bq->lock);
 		return ret;
 	}
@@ -1787,6 +1791,7 @@ static int bq25890_vbus_disable(struct regulator_dev *rdev)
 		bq->m86_applied = false;
 		ret = bq25890_set_otg_cfg(bq, 0);
 		bq25890_m86_sync_watchdog(bq, false);
+		mod_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
 		mutex_unlock(&bq->lock);
 		return ret;
 	}
@@ -2081,7 +2086,7 @@ static int bq25890_probe(struct i2c_client *client)
 
 	mutex_init(&bq->lock);
 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
-	INIT_DEFERRABLE_WORK(&bq->m86_work, bq25890_m86_poll);
+	INIT_DELAYED_WORK(&bq->m86_work, bq25890_m86_poll);
 	bq->m86 = of_device_is_compatible(dev->of_node, "meizu,m86-bq25892");
 	bq->m86_secondary = device_property_read_bool(dev, "meizu,secondary-charger");
 	bq->force_hiz = bq->m86_secondary;
