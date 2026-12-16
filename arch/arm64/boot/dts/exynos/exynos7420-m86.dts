@@ -1388,8 +1388,8 @@
 			};
 			m86_touch_3v3: LDO21 {
 				regulator-name = "vdd33_touch";
-				regulator-min-microvolt = <2900000>;
-				regulator-max-microvolt = <2900000>;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
 				regulator-state-mem {
 					regulator-on-in-suspend;

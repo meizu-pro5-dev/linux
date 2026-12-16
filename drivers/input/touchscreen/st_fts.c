@@ -2,6 +2,7 @@
 /* Meizu PRO 5 ST FTS 0x3980 protocol, from pinned m576 vendor evidence.
  * Keep existing firmware and bootloader supply state; no firmware writes.
  */
+#include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input/mt.h>
@@ -38,6 +39,7 @@ struct m86_fts {
 	struct touchscreen_properties prop;
 	struct mutex lock;
 	struct work_struct esd_work;
+	struct work_struct resume_work;
 	struct drm_panel_follower panel_follower;
 	enum m86_fts_power_state power_state;
 	unsigned int i2c_err_count;
@@ -82,7 +84,7 @@ static int m86_fts_wait_ready(struct m86_fts *fts, u8 expected)
 	u8 event[FTS_EVENT_SIZE];
 	int ret, attempt;
 
-	for (attempt = 0; attempt < 100; attempt++) {
+	for (attempt = 0; attempt < 200; attempt++) {
 		ret = m86_fts_read(fts, &cmd, 1, event, sizeof(event));
 		if (ret)
 			return ret;
@@ -90,7 +92,7 @@ static int m86_fts_wait_ready(struct m86_fts *fts, u8 expected)
 			return 0;
 		if (event[0] == 0x0f)
 			return -EIO;
-		usleep_range(10000, 11000);
+		usleep_range(5000, 6000);
 	}
 	return -ETIMEDOUT;
 }
@@ -105,7 +107,20 @@ static void m86_fts_release_all(struct m86_fts *fts)
 	}
 }
 
-static void m86_fts_event(struct m86_fts *fts, const u8 *event, bool *esd_fault)
+static void m86_fts_flush_frame(struct m86_fts *fts, unsigned long *slot_dirty,
+				bool *frame_dirty)
+{
+	if (!*frame_dirty)
+		return;
+	input_mt_sync_frame(fts->input);
+	input_sync(fts->input);
+	*slot_dirty = 0;
+	*frame_dirty = false;
+}
+
+static void m86_fts_event(struct m86_fts *fts, const u8 *event,
+			  unsigned long *slot_dirty, bool *frame_dirty,
+			  bool *esd_fault)
 {
 	unsigned int slot = event[1] & 0x0f;
 	unsigned int x, y, pressure;
@@ -119,6 +134,13 @@ static void m86_fts_event(struct m86_fts *fts, const u8 *event, bool *esd_fault)
 		y = (event[3] << 4) | (event[4] & 0x0f);
 		if (x > 1080 || y > 1920)
 			return;
+		/*
+		 * Flush before overwriting a slot already updated in this FIFO
+		 * batch so fast ENTER+LEAVE taps or queued motions are never
+		 * collapsed into a single EV_SYN frame.
+		 */
+		if (test_bit(slot, slot_dirty))
+			m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
 		/* Vendor treats the inclusive panel endpoint as its last pixel. */
 		x = min(x, 1079U);
 		y = min(y, 1919U);
@@ -128,12 +150,18 @@ static void m86_fts_event(struct m86_fts *fts, const u8 *event, bool *esd_fault)
 		touchscreen_report_pos(fts->input, &fts->prop, x, y, true);
 		input_report_abs(fts->input, ABS_MT_TOUCH_MAJOR, pressure);
 		input_report_abs(fts->input, ABS_MT_TOUCH_MINOR, pressure);
+		__set_bit(slot, slot_dirty);
+		*frame_dirty = true;
 		break;
 	case 0x04:
 		if (slot >= FTS_FINGERS)
 			return;
+		if (test_bit(slot, slot_dirty))
+			m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
 		input_mt_slot(fts->input, slot);
 		input_mt_report_slot_state(fts->input, MT_TOOL_FINGER, false);
+		__set_bit(slot, slot_dirty);
+		*frame_dirty = true;
 		break;
 	case 0x20:
 		/* Stock 3.10 stm/fts.c EVENTID_GESTURE (0x20), event[1]=0x01: DOUBLE_TAP */
@@ -148,6 +176,8 @@ static void m86_fts_event(struct m86_fts *fts, const u8 *event, bool *esd_fault)
 		break;
 	case 0x0f:
 		m86_fts_release_all(fts);
+		*frame_dirty = true;
+		m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
 		dev_warn_ratelimited(&fts->client->dev,
 			"controller error event %#x/%#x; touch state released\n",
 			event[0], event[1]);
@@ -157,6 +187,8 @@ static void m86_fts_event(struct m86_fts *fts, const u8 *event, bool *esd_fault)
 		break;
 	case 0x10:
 		m86_fts_release_all(fts);
+		*frame_dirty = true;
+		m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
 		dev_warn_ratelimited(&fts->client->dev,
 			"controller event %#x; touch state released\n", event[0]);
 		break;
@@ -169,6 +201,8 @@ static irqreturn_t m86_fts_irq(int irq, void *data)
 	u8 events[FTS_EVENT_SIZE * FTS_FIFO_SIZE];
 	u8 cmd = 0x85;
 	unsigned int count, index;
+	unsigned long slot_dirty = 0;
+	bool frame_dirty = false;
 	bool esd_fault = false;
 	int ret;
 
@@ -185,9 +219,9 @@ static irqreturn_t m86_fts_irq(int irq, void *data)
 	}
 	fts->i2c_err_count = 0;
 	for (index = 0; index <= count; index++)
-		m86_fts_event(fts, events + index * FTS_EVENT_SIZE, &esd_fault);
-	input_mt_sync_frame(fts->input);
-	input_sync(fts->input);
+		m86_fts_event(fts, events + index * FTS_EVENT_SIZE,
+			      &slot_dirty, &frame_dirty, &esd_fault);
+	m86_fts_flush_frame(fts, &slot_dirty, &frame_dirty);
 	if (esd_fault)
 		schedule_work(&fts->esd_work);
 	return IRQ_HANDLED;
@@ -589,28 +623,51 @@ static const struct attribute_group m86_fts_attr_group = {
 	.attrs = m86_fts_attrs,
 };
 
-static void m86_fts_set_dpms_blank(struct m86_fts *fts, bool blank)
+static void m86_fts_resume_work(struct work_struct *work)
 {
+	struct m86_fts *fts = container_of(work, struct m86_fts, resume_work);
+
 	mutex_lock(&fts->lock);
-	if (fts->dpms_blanked != blank) {
-		fts->dpms_blanked = blank;
+	if (!fts->removing && !fts->pm_suspended)
 		m86_fts_update_power_locked(fts);
-	}
 	mutex_unlock(&fts->lock);
 }
 
-/* Sleep before the panel powers down, wake after it is up. */
+/*
+ * Offload display unblank resume onto system_highpri_wq so DT2W exit
+ * (SLEEPIN + 200 ms + SLEEPOUT) runs in parallel with panel enable and first
+ * frame scanout instead of stalling drm_panel_prepare / SurfaceFlinger.
+ * Blanking remains synchronous so touch enters DT2W/OFF before panel shutdown
+ * or system suspend.
+ */
 static int m86_fts_panel_prepared(struct drm_panel_follower *follower)
 {
-	m86_fts_set_dpms_blank(container_of(follower, struct m86_fts,
-					    panel_follower), false);
+	struct m86_fts *fts = container_of(follower, struct m86_fts,
+					   panel_follower);
+
+	mutex_lock(&fts->lock);
+	fts->dpms_blanked = false;
+	if (!fts->removing && !fts->pm_suspended)
+		queue_work(system_highpri_wq, &fts->resume_work);
+	mutex_unlock(&fts->lock);
 	return 0;
 }
 
 static int m86_fts_panel_unpreparing(struct drm_panel_follower *follower)
 {
-	m86_fts_set_dpms_blank(container_of(follower, struct m86_fts,
-					    panel_follower), true);
+	struct m86_fts *fts = container_of(follower, struct m86_fts,
+					   panel_follower);
+
+	mutex_lock(&fts->lock);
+	fts->dpms_blanked = true;
+	mutex_unlock(&fts->lock);
+
+	cancel_work_sync(&fts->resume_work);
+
+	mutex_lock(&fts->lock);
+	if (!fts->removing)
+		m86_fts_update_power_locked(fts);
+	mutex_unlock(&fts->lock);
 	return 0;
 }
 
@@ -630,6 +687,7 @@ static int m86_fts_pm_suspend(struct device *dev)
 	fts->pm_suspended = true;
 	mutex_unlock(&fts->lock);
 
+	cancel_work_sync(&fts->resume_work);
 	cancel_work_sync(&fts->esd_work);
 
 	mutex_lock(&fts->lock);
@@ -647,7 +705,12 @@ static int m86_fts_pm_resume(struct device *dev)
 
 	mutex_lock(&fts->lock);
 	fts->pm_suspended = false;
-	m86_fts_update_power_locked(fts);
+	if (!fts->removing) {
+		if (!fts->dpms_blanked)
+			queue_work(system_highpri_wq, &fts->resume_work);
+		else
+			m86_fts_update_power_locked(fts);
+	}
 	mutex_unlock(&fts->lock);
 	return 0;
 }
@@ -669,6 +732,7 @@ static void m86_fts_disable(void *data)
 	m86_fts_irq_disable_locked(fts);
 	mutex_unlock(&fts->lock);
 
+	cancel_work_sync(&fts->resume_work);
 	cancel_work_sync(&fts->esd_work);
 
 	mutex_lock(&fts->lock);
@@ -700,6 +764,7 @@ static int m86_fts_probe(struct i2c_client *client)
 	fts->client = client;
 	mutex_init(&fts->lock);
 	INIT_WORK(&fts->esd_work, m86_fts_esd_work);
+	INIT_WORK(&fts->resume_work, m86_fts_resume_work);
 
 	fts->vdd = devm_regulator_get(&client->dev, "vdd");
 	if (IS_ERR(fts->vdd))
