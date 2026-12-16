@@ -3,6 +3,7 @@
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 
 #include <linux/clk.h>
+#include <linux/devfreq.h>
 #include <linux/export.h>
 #include <linux/of.h>
 #include <linux/pm_opp.h>
@@ -426,11 +427,17 @@ static int panfrost_device_resume(struct device *dev)
 		return ret;
 	}
 
-	panfrost_device_reset(pfdev);
-
 	if (pfdev->pfdevfreq.opp_of_table_added) {
 		unsigned long rate = clk_get_rate(pfdev->clock);
+		struct devfreq *df = pfdev->pfdevfreq.devfreq;
 
+		if (df && df->scaling_min_freq > rate)
+			rate = df->scaling_min_freq;
+
+		/*
+		 * Restore GPU regulator voltage and bus interconnect votes
+		 * before powering up L2/shader cores and resetting MMU.
+		 */
 		if (rate) {
 			ret = dev_pm_opp_set_rate(dev, rate);
 			if (ret)
@@ -440,6 +447,8 @@ static int panfrost_device_resume(struct device *dev)
 				pfdev->pfdevfreq.current_frequency = rate;
 		}
 	}
+
+	panfrost_device_reset(pfdev);
 
 	panfrost_devfreq_resume(pfdev);
 

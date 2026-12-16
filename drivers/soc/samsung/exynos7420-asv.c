@@ -117,6 +117,14 @@ int exynos7420_asv_adjust_g3d_opps(struct device *dev)
 					       m86_g3d_asv_volt_v15[lvl - 1]);
 		int ret;
 
+		/*
+		 * Keep a 700 mV G3D floor (matching the Exynos 7420 G3D SRAM
+		 * EMA threshold) so aged Mali-T760 silicon does not hang its
+		 * first post-SYS_SLEEP fragment job at ~656 mV.
+		 */
+		if (volt < 700000U)
+			volt = 700000U;
+
 		ret = dev_pm_opp_adjust_voltage(dev, g3d_levels[i].hz,
 						volt, volt, volt);
 		if (ret == -ENODEV)
