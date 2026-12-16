@@ -158,10 +158,21 @@ static void m86_fts_event(struct m86_fts *fts, const u8 *event,
 			return;
 		if (test_bit(slot, slot_dirty))
 			m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
-		input_mt_slot(fts->input, slot);
-		input_mt_report_slot_state(fts->input, MT_TOOL_FINGER, false);
-		__set_bit(slot, slot_dirty);
-		*frame_dirty = true;
+		/*
+		 * Stock stm/fts.c: event[1] high nibble reports remaining active
+		 * touchcount. When 0, release all slots to clear any orphaned
+		 * ghost pointer whose LEAVE event was missed.
+		 */
+		if (((event[1] & 0xf0) >> 4) == 0) {
+			m86_fts_release_all(fts);
+			*frame_dirty = true;
+			m86_fts_flush_frame(fts, slot_dirty, frame_dirty);
+		} else {
+			input_mt_slot(fts->input, slot);
+			input_mt_report_slot_state(fts->input, MT_TOOL_FINGER, false);
+			__set_bit(slot, slot_dirty);
+			*frame_dirty = true;
+		}
 		break;
 	case 0x20:
 		/* Stock 3.10 stm/fts.c EVENTID_GESTURE (0x20), event[1]=0x01: DOUBLE_TAP */
