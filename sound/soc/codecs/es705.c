@@ -452,70 +452,70 @@ static const u32 es705_route_voip_bt_nrec_off_cmds[] = {
 static const u32 es705_route_voice_nb_handset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310534, /* Preset 1332: CT 2-Mic NB/WB */
+	0x80310534, /* Preset 1332: CT 2-Mic NB/WB (wait for route ACK) */
 	0x8031022a, /* Preset 554: CT 2-Mic NB algo */
 };
 
 static const u32 es705_route_voice_nb_speaker_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
+	0x80310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC (wait for route ACK) */
 	0x8031039d, /* Preset 925: FT 2-Mic NB algo */
 };
 
 static const u32 es705_route_voice_nb_headphone_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310521, /* Preset 1313: 3-segment headphone NB/WB */
+	0x80310521, /* Preset 1313: 3-segment headphone NB/WB (wait for route ACK) */
 	0x80310250, /* Preset 592: 3-segment headphone NB algo */
 };
 
 static const u32 es705_route_voice_nb_headset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB (wait for route ACK) */
 	0x8031024e, /* Preset 590: BT/WHS NB algo (NREC on) */
 };
 
 static const u32 es705_route_voice_nb_bt_nrec_off_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB (wait for route ACK) */
 	0x80310252, /* Preset 594: BT/WHS NB algo (NREC off) */
 };
 
 static const u32 es705_route_voice_wb_handset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310534, /* Preset 1332: CT 2-Mic NB/WB */
+	0x80310534, /* Preset 1332: CT 2-Mic NB/WB (wait for route ACK) */
 	0x8031022b, /* Preset 555: CT 2-Mic WB algo */
 };
 
 static const u32 es705_route_voice_wb_speaker_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC */
+	0x80310553, /* Preset 1363: FT 2-Mic NB/WB w/ AEC (wait for route ACK) */
 	0x8031039e, /* Preset 926: FT 2-Mic WB algo */
 };
 
 static const u32 es705_route_voice_wb_headphone_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310521, /* Preset 1313: 3-segment headphone NB/WB */
+	0x80310521, /* Preset 1313: 3-segment headphone NB/WB (wait for route ACK) */
 	0x80310251, /* Preset 593: 3-segment headphone WB algo */
 };
 
 static const u32 es705_route_voice_wb_headset_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB (wait for route ACK) */
 	0x8031024f, /* Preset 591: BT/WHS WB algo (NREC on) */
 };
 
 static const u32 es705_route_voice_wb_bt_nrec_off_cmds[] = {
 	0x90520000, /* DHWPT disable */
 	0x903101f6, /* Preset 502: Port A master 16 kHz */
-	0x90310523, /* Preset 1315: BT/WHS NB/WB */
+	0x80310523, /* Preset 1315: BT/WHS NB/WB (wait for route ACK) */
 	0x80310253, /* Preset 595: BT/WHS WB algo (NREC off) */
 };
 

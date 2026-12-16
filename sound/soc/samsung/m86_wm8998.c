@@ -1378,6 +1378,13 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 				  SND_SOC_DAIFMT_CBM_CFM,
 		.symmetric_rate	= 1,
+		/*
+		 * dai_links[0] (Primary Audio) and dai_links[2] (Voice Call)
+		 * share codec DAI wm8998-aif1. Disabling delayed pmdown_time
+		 * stops a closed hw:0,0 stream's 5s close_delayed_work() from
+		 * clearing AIF1 Playback active=0 underneath an active call.
+		 */
+		.ignore_pmdown_time = 1,
 		.cpus		= priv->aif1_cpus,
 		.num_cpus	= ARRAY_SIZE(priv->aif1_cpus),
 		.platforms	= priv->aif1_plats,
@@ -1429,6 +1436,7 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 			.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 					  SND_SOC_DAIFMT_CBM_CFM,
 			.symmetric_rate	= 1,
+			.ignore_pmdown_time = 1,
 			.ignore_suspend	= 1,
 			.cpus		= &snd_soc_dummy_dlc,
 			.num_cpus	= 1,
@@ -1452,6 +1460,7 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 		.dai_fmt	= SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF |
 				  SND_SOC_DAIFMT_CBM_CFM,
 		.symmetric_rate	= 1,
+		.ignore_pmdown_time = 1,
 		.ignore_suspend	= 1,
 		.cpus		= &snd_soc_dummy_dlc,
 		.num_cpus	= 1,
@@ -1481,6 +1490,7 @@ static void m86_setup_dai_links(struct m86_machine_priv *priv)
 			.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 					  SND_SOC_DAIFMT_CBM_CFM,
 			.playback_only	= 1,
+			.ignore_pmdown_time = 1,
 			.cpus		= priv->voice_mix_cpus,
 			.num_cpus	= ARRAY_SIZE(priv->voice_mix_cpus),
 			.platforms	= priv->voice_mix_plats,
