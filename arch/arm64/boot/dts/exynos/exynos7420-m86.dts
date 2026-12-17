@@ -1685,12 +1685,17 @@
 	status = "okay";
 };
 
+/*
+ * Keep s5p-jpeg / sysmmu_mscl0 disabled until Exynos 7420 IP_VER_JPEG_5H
+ * AXI/clock bring-up is verified standalone; SoftIsp falls back cleanly
+ * to libjpeg-turbo with zero camera HAL hang.
+ */
 &sysmmu_mscl0 {
-	status = "okay";
+	status = "disabled";
 };
 
 &jpeg {
-	status = "okay";
+	status = "disabled";
 };
 
 &mmc_2 {
