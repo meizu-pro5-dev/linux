@@ -1068,6 +1068,19 @@
 			power-domains = <&pd_mscl>;
 		};
 
+		sysmmu_mscl0: sysmmu@15040000 {
+			compatible = "samsung,exynos7420-sysmmu", "samsung,exynos-sysmmu";
+			reg = <0x15040000 0x1000>;
+			interrupts = <GIC_SPI 428 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clock_mscl ACLK_SMMU_MSCL0>,
+				 <&clock_mscl PCLK_SMMU_MSCL0>,
+				 <&clock_mscl ACLK_JPEG>;
+			clock-names = "aclk", "pclk", "master";
+			power-domains = <&pd_mscl>;
+			#iommu-cells = <0>;
+			status = "disabled";
+		};
+
 		jpeg: jpeg@15020000 {
 			compatible = "samsung,exynos7420-jpeg";
 			reg = <0x15020000 0x10000>;
@@ -1078,6 +1091,7 @@
 				 <&clock_mscl PCLK_QE_JPEG>;
 			clock-names = "aclk", "pclk", "aclk_qe", "pclk_qe";
 			power-domains = <&pd_mscl>;
+			iommus = <&sysmmu_mscl0>;
 			status = "disabled";
 		};
 

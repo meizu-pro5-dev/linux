@@ -1981,7 +1981,9 @@ CLK_OF_DECLARE(exynos7_clk_fsys1, "samsung,exynos7-clock-fsys1",
 #define MUX_SEL_MSCL			0x0200
 #define DIV_MSCL			0x0600
 #define ENABLE_ACLK_MSCL		0x0800
+#define ENABLE_ACLK_MSCL_SMMU0		0x0804
 #define ENABLE_PCLK_MSCL		0x0900
+#define ENABLE_PCLK_MSCL_SMMU0		0x0904
 
 /* List of parent clocks for Muxes in CMU_MSCL */
 PNAME(mout_aclk_mscl_532_user_p)	= { "fin_pll", "aclk_mscl_532" };
@@ -1990,7 +1992,9 @@ static const unsigned long mscl_clk_regs[] __initconst = {
 	MUX_SEL_MSCL,
 	DIV_MSCL,
 	ENABLE_ACLK_MSCL,
+	ENABLE_ACLK_MSCL_SMMU0,
 	ENABLE_PCLK_MSCL,
+	ENABLE_PCLK_MSCL_SMMU0,
 };
 
 static const struct samsung_mux_clock mscl_mux_clks[] __initconst = {
@@ -2075,6 +2079,10 @@ static const struct samsung_gate_clock mscl_gate_clks[] __initconst = {
 			ENABLE_PCLK_MSCL, 21, CLK_IGNORE_UNUSED, 0),
 	GATE(PCLK_PMU_MSCL, "pclk_pmu_mscl", "dout_pclk_mscl",
 			ENABLE_PCLK_MSCL, 20, CLK_IGNORE_UNUSED, 0),
+	GATE(ACLK_SMMU_MSCL0, "aclk_smmu_mscl0", "aclk_xiu_msclx_0",
+			ENABLE_ACLK_MSCL_SMMU0, 0, 0, 0),
+	GATE(PCLK_SMMU_MSCL0, "pclk_smmu_mscl0", "dout_pclk_mscl",
+			ENABLE_PCLK_MSCL_SMMU0, 0, 0, 0),
 };
 
 static const struct samsung_cmu_info mscl_cmu_info = {

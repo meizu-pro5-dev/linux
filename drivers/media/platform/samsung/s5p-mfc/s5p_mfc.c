@@ -1274,7 +1274,7 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 		mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
 						       &mfc_dev->mem_base,
 						       GFP_KERNEL);
-		dev->bus_dma_limit = S5P_MFC_IOMMU_FW_BASE + SZ_256M - 1;
+		dev->bus_dma_limit = S5P_MFC_IOMMU_FW_BASE + SZ_2G - 1;
 	} else {
 		mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
 						       &mfc_dev->mem_base,

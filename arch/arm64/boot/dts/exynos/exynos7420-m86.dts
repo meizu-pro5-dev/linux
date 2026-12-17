@@ -1685,6 +1685,10 @@
 	status = "okay";
 };
 
+&sysmmu_mscl0 {
+	status = "okay";
+};
+
 &jpeg {
 	status = "okay";
 };

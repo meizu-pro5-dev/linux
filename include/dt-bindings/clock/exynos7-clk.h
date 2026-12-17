@@ -322,7 +322,9 @@
 #define PCLK_PPMU_MSCL_1		30
 #define PCLK_AXI2ACEL_BRIDGE		31
 #define PCLK_PMU_MSCL			32
-#define MSCL_NR_CLK			33
+#define ACLK_SMMU_MSCL0			33
+#define PCLK_SMMU_MSCL0			34
+#define MSCL_NR_CLK			35
 
 /* AUD */
 #define SCLK_I2S			1
