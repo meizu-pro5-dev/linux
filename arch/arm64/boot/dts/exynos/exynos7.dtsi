@@ -1065,6 +1065,8 @@
 			#clock-cells = <1>;
 			clocks = <&fin_pll>, <&clock_topc ACLK_MSCL_532>;
 			clock-names = "fin_pll", "aclk_mscl_532";
+			assigned-clocks = <&clock_mscl USERMUX_ACLK_MSCL_532>;
+			assigned-clock-parents = <&clock_topc ACLK_MSCL_532>;
 			power-domains = <&pd_mscl>;
 		};
 
@@ -1073,9 +1075,8 @@
 			reg = <0x15040000 0x1000>;
 			interrupts = <GIC_SPI 428 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clock_mscl ACLK_SMMU_MSCL0>,
-				 <&clock_mscl PCLK_SMMU_MSCL0>,
-				 <&clock_mscl ACLK_JPEG>;
-			clock-names = "aclk", "pclk", "master";
+				 <&clock_mscl PCLK_SMMU_MSCL0>;
+			clock-names = "aclk", "pclk";
 			power-domains = <&pd_mscl>;
 			#iommu-cells = <0>;
 			status = "disabled";

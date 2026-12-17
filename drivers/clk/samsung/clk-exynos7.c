@@ -1982,8 +1982,16 @@ CLK_OF_DECLARE(exynos7_clk_fsys1, "samsung,exynos7-clock-fsys1",
 #define DIV_MSCL			0x0600
 #define ENABLE_ACLK_MSCL		0x0800
 #define ENABLE_ACLK_MSCL_SMMU0		0x0804
+#define ENABLE_ACLK_MSCL_SFW0		0x0808
+#define ENABLE_ACLK_MSCL_SMMU1		0x080c
+#define ENABLE_ACLK_MSCL_SFW1		0x0810
+#define ENABLE_ACLK_G2D_SMMU		0x0814
 #define ENABLE_PCLK_MSCL		0x0900
 #define ENABLE_PCLK_MSCL_SMMU0		0x0904
+#define ENABLE_PCLK_MSCL_SFW0		0x0908
+#define ENABLE_PCLK_MSCL_SMMU1		0x090c
+#define ENABLE_PCLK_MSCL_SFW1		0x0910
+#define ENABLE_PCLK_G2D_SMMU		0x0914
 #define ENABLE_SCLK_MSCL		0x0a00
 
 /* List of parent clocks for Muxes in CMU_MSCL */
@@ -1994,8 +2002,16 @@ static const unsigned long mscl_clk_regs[] __initconst = {
 	DIV_MSCL,
 	ENABLE_ACLK_MSCL,
 	ENABLE_ACLK_MSCL_SMMU0,
+	ENABLE_ACLK_MSCL_SFW0,
+	ENABLE_ACLK_MSCL_SMMU1,
+	ENABLE_ACLK_MSCL_SFW1,
+	ENABLE_ACLK_G2D_SMMU,
 	ENABLE_PCLK_MSCL,
 	ENABLE_PCLK_MSCL_SMMU0,
+	ENABLE_PCLK_MSCL_SFW0,
+	ENABLE_PCLK_MSCL_SMMU1,
+	ENABLE_PCLK_MSCL_SFW1,
+	ENABLE_PCLK_G2D_SMMU,
 	ENABLE_SCLK_MSCL,
 };
 
@@ -2015,29 +2031,29 @@ static const struct samsung_gate_clock mscl_gate_clks[] __initconst = {
 	 * the CMU_MSCL registers and the next access hangs the bus.
 	 */
 
-	GATE(ACLK_MSCL_0, "aclk_mscl_0", "usermux_aclk_mscl_532",
+	GATE(ACLK_LH_ASYNC_SI_MSCL_0, "aclk_lh_async_si_mscl_0",
+			"usermux_aclk_mscl_532",
+			ENABLE_ACLK_MSCL, 27, CLK_IGNORE_UNUSED, 0),
+	GATE(ACLK_XIU_MSCLX_0, "aclk_xiu_msclx_0", "aclk_lh_async_si_mscl_0",
+			ENABLE_ACLK_MSCL, 25, CLK_IGNORE_UNUSED, 0),
+	GATE(ACLK_MSCL_0, "aclk_mscl_0", "aclk_xiu_msclx_0",
 			ENABLE_ACLK_MSCL, 31, 0, 0),
-	GATE(ACLK_MSCL_1, "aclk_mscl_1", "usermux_aclk_mscl_532",
-			ENABLE_ACLK_MSCL, 30, 0, 0),
 	GATE(SCLK_JPEG, "sclk_jpeg", "aclk_xiu_msclx_0",
 			ENABLE_SCLK_MSCL, 28, 0, 0),
 	GATE(ACLK_JPEG, "aclk_jpeg", "sclk_jpeg",
 			ENABLE_ACLK_MSCL, 29, 0, 0),
-	GATE(ACLK_G2D, "aclk_g2d", "usermux_aclk_mscl_532",
-			ENABLE_ACLK_MSCL, 28, 0, 0),
-	GATE(ACLK_LH_ASYNC_SI_MSCL_0, "aclk_lh_async_si_mscl_0",
-			"usermux_aclk_mscl_532",
-			ENABLE_ACLK_MSCL, 27, CLK_IGNORE_UNUSED, 0),
 	GATE(ACLK_LH_ASYNC_SI_MSCL_1, "aclk_lh_async_si_mscl_1",
 			"usermux_aclk_mscl_532",
 			ENABLE_ACLK_MSCL, 26, CLK_IGNORE_UNUSED, 0),
-	GATE(ACLK_XIU_MSCLX_0, "aclk_xiu_msclx_0", "usermux_aclk_mscl_532",
-			ENABLE_ACLK_MSCL, 25, CLK_IGNORE_UNUSED, 0),
-	GATE(ACLK_XIU_MSCLX_1, "aclk_xiu_msclx_1", "usermux_aclk_mscl_532",
-			ENABLE_ACLK_MSCL, 24, CLK_IGNORE_UNUSED, 0),
 	GATE(ACLK_AXI2ACEL_BRIDGE, "aclk_axi2acel_bridge",
-			"usermux_aclk_mscl_532",
+			"aclk_lh_async_si_mscl_1",
 			ENABLE_ACLK_MSCL, 23, CLK_IGNORE_UNUSED, 0),
+	GATE(ACLK_XIU_MSCLX_1, "aclk_xiu_msclx_1", "aclk_axi2acel_bridge",
+			ENABLE_ACLK_MSCL, 24, CLK_IGNORE_UNUSED, 0),
+	GATE(ACLK_MSCL_1, "aclk_mscl_1", "aclk_xiu_msclx_1",
+			ENABLE_ACLK_MSCL, 30, 0, 0),
+	GATE(ACLK_G2D, "aclk_g2d", "aclk_xiu_msclx_1",
+			ENABLE_ACLK_MSCL, 28, 0, 0),
 	GATE(ACLK_QE_MSCL_0, "aclk_qe_mscl_0", "usermux_aclk_mscl_532",
 			ENABLE_ACLK_MSCL, 22, 0, 0),
 	GATE(ACLK_QE_MSCL_1, "aclk_qe_mscl_1", "usermux_aclk_mscl_532",

@@ -87,6 +87,10 @@ static const struct exynos7420_reg_bits exynos7420_sys_pwr_mfc[] = {
 static const struct exynos7420_reg_bits exynos7420_local_clks_mscl[] = {
 	{ 0x150d0800, BIT(31) | BIT(30) | BIT(29) | BIT(28) | BIT(27) | BIT(26) },
 };
+static const struct exynos7420_reg_bits exynos7420_async_clks_mscl[] = {
+	/* CMU_BUS1 aclk_lh_mscl0 (bit 23) & aclk_lh_mscl1 (bit 22) */
+	{ 0x14800800, BIT(23) | BIT(22) },
+};
 static const struct exynos7420_reg_bits exynos7420_sys_pwr_mscl[] = {
 	{ 0x105c1474, BIT(0) },
 	{ 0x105c14b4, BIT(0) },
@@ -341,6 +345,9 @@ static const struct exynos7420_pd_cfg exynos7420_pds[] = {
 		.pmu_off = 0x41c0,
 		.local_clks = exynos7420_local_clks_mscl,
 		.num_local_clks = ARRAY_SIZE(exynos7420_local_clks_mscl),
+		.async_clks = exynos7420_async_clks_mscl,
+		.num_async_clks = ARRAY_SIZE(exynos7420_async_clks_mscl),
+		.async_before_on = true,
 		.sys_pwr_regs = exynos7420_sys_pwr_mscl,
 		.num_sys_pwr_regs = ARRAY_SIZE(exynos7420_sys_pwr_mscl),
 	},

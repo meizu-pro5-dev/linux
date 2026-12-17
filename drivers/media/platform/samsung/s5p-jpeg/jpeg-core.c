@@ -2265,6 +2265,9 @@ static void exynos4_jpeg_device_run(void *priv)
 		exynos4_jpeg_set_dec_bitstream_size(jpeg->regs, bitstream_size);
 	}
 
+	exynos4_jpeg_set_timer_count(jpeg->regs,
+				     max_t(u32, ctx->cap_q.w * ctx->cap_q.h * 8 + 0xff,
+					   0x100000));
 	exynos4_jpeg_set_sys_int_enable(jpeg->regs, 1);
 	exynos4_jpeg_set_enc_dec_mode(jpeg->regs, ctx->mode);
 
@@ -2850,6 +2853,12 @@ static void *jpeg_get_drv_data(struct device *dev);
  * ============================================================================
  */
 
+#if IS_ENABLED(CONFIG_EXYNOS_IOMMU)
+void exynos_iommu_master_ready(struct device *master);
+#else
+static inline void exynos_iommu_master_ready(struct device *master) { }
+#endif
+
 static int s5p_jpeg_probe(struct platform_device *pdev)
 {
 	struct s5p_jpeg *jpeg;
@@ -2912,6 +2921,7 @@ static int s5p_jpeg_probe(struct platform_device *pdev)
 	}
 
 	vb2_dma_contig_set_max_seg_size(&pdev->dev, DMA_BIT_MASK(32));
+	exynos_iommu_master_ready(&pdev->dev);
 
 	/* JPEG encoder /dev/videoX node */
 	jpeg->vfd_encoder = video_device_alloc();
