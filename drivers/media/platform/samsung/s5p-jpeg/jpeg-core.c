@@ -3122,6 +3122,17 @@ static struct s5p_jpeg_variant exynos5433_jpeg_drvdata = {
 	.hw_ex4_compat	= 1,
 };
 
+static struct s5p_jpeg_variant exynos7420_jpeg_drvdata = {
+	.version	= SJPEG_EXYNOS5433,
+	.jpeg_irq	= exynos4_jpeg_irq,
+	.m2m_ops	= &exynos4_jpeg_m2m_ops,
+	.fmt_ver_flag	= SJPEG_FMT_FLAG_EXYNOS4,
+	.htbl_reinit	= 1,
+	.clk_names	= {"aclk", "pclk", "aclk_qe", "pclk_qe"},
+	.num_clocks	= 4,
+	.hw_ex4_compat	= 1,
+};
+
 static const struct of_device_id samsung_jpeg_match[] = {
 	{
 		.compatible = "samsung,s5pv210-jpeg",
@@ -3141,6 +3152,9 @@ static const struct of_device_id samsung_jpeg_match[] = {
 	}, {
 		.compatible = "samsung,exynos5433-jpeg",
 		.data = &exynos5433_jpeg_drvdata,
+	}, {
+		.compatible = "samsung,exynos7420-jpeg",
+		.data = &exynos7420_jpeg_drvdata,
 	},
 	{},
 };

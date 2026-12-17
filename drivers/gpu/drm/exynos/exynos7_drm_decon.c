@@ -604,17 +604,71 @@ static u16 decon_lut_channel(const struct drm_color_lut *entry, unsigned int ch)
 	}
 }
 
+static bool decon_parse_diag_ctm(const struct drm_color_ctm *ctm,
+				 u32 gains[3], bool *is_identity)
+{
+	static const unsigned int off_diag[6] = { 1, 2, 3, 5, 6, 7 };
+	static const unsigned int diag[3] = { 0, 4, 8 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(off_diag); i++) {
+		if (ctm->matrix[off_diag[i]] & ~BIT_ULL(63))
+			return false;
+	}
+
+	*is_identity = true;
+	for (i = 0; i < 3; i++) {
+		u64 v = ctm->matrix[diag[i]];
+		u64 mag = v & ~BIT_ULL(63);
+
+		/* Reject negative or > 1.0 gains; let HWC fall back to GPU. */
+		if ((v & BIT_ULL(63)) || mag > BIT_ULL(32))
+			return false;
+
+		gains[i] = (u32)((mag * 65535ULL + BIT_ULL(31)) >> 32);
+		if (gains[i] != 65535U)
+			*is_identity = false;
+	}
+
+	return true;
+}
+
+static u32 decon_dpu_lut_sample(const struct drm_color_lut *lut,
+				unsigned int idx, unsigned int ch, u32 gain)
+{
+	u32 base = lut ? decon_lut_channel(&lut[idx], ch) :
+		DIV_ROUND_CLOSEST(idx * 65535U, DPU_GAMMA_LUT_SIZE - 1);
+	u32 scaled = (u32)DIV_ROUND_CLOSEST_ULL((u64)base * gain, 65535ULL);
+
+	return DIV_ROUND_CLOSEST(scaled * 256U, 65535U);
+}
+
 static void decon_apply_dpu_gamma(struct decon_context *ctx,
 				  struct drm_crtc_state *crtc_state)
 {
-	const struct drm_color_lut *lut;
+	const struct drm_color_lut *lut = NULL;
+	u32 ctm_gains[3] = { 65535U, 65535U, 65535U };
+	bool ctm_active = false;
 	unsigned int c, k;
 	u32 ctrl, w, h;
 
 	if (!pm_runtime_active(ctx->dev))
 		return;
 
-	if (!crtc_state || !crtc_state->gamma_lut) {
+	if (crtc_state && crtc_state->gamma_lut &&
+	    drm_color_lut_size(crtc_state->gamma_lut) == DPU_GAMMA_LUT_SIZE)
+		lut = crtc_state->gamma_lut->data;
+
+	if (crtc_state && crtc_state->ctm &&
+	    crtc_state->ctm->length == sizeof(struct drm_color_ctm)) {
+		bool is_identity = true;
+
+		if (decon_parse_diag_ctm(crtc_state->ctm->data, ctm_gains,
+					 &is_identity))
+			ctm_active = !is_identity;
+	}
+
+	if (!lut && !ctm_active) {
 		if (ctx->dpu_enabled) {
 			ctrl = readl(ctx->regs + ENHANCER_MIC_CTRL);
 			ctrl |= ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE;
@@ -633,15 +687,10 @@ static void decon_apply_dpu_gamma(struct decon_context *ctx,
 		return;
 	}
 
-	if (drm_color_lut_size(crtc_state->gamma_lut) != DPU_GAMMA_LUT_SIZE)
-		return;
-
 	w = crtc_state->adjusted_mode.hdisplay;
 	h = crtc_state->adjusted_mode.vdisplay;
 	if (!w || !h)
 		return;
-
-	lut = crtc_state->gamma_lut->data;
 
 	ctrl = readl(ctx->regs + ENHANCER_MIC_CTRL);
 	ctrl |= ENHANCER_MIC_CTRL_DPU_APB_CLK_GATE;
@@ -662,13 +711,11 @@ static void decon_apply_dpu_gamma(struct decon_context *ctx,
 
 	for (c = 0; c < 3; c++) {
 		for (k = 0; k < 33; k++) {
-			u32 even = DIV_ROUND_CLOSEST(
-				(u32)decon_lut_channel(&lut[2 * k], c) * 256,
-				65535);
+			u32 even = decon_dpu_lut_sample(lut, 2 * k, c,
+							ctm_gains[c]);
 			u32 odd = (2 * k + 1 < DPU_GAMMA_LUT_SIZE) ?
-				DIV_ROUND_CLOSEST(
-					(u32)decon_lut_channel(&lut[2 * k + 1], c) * 256,
-					65535) : 0;
+				decon_dpu_lut_sample(lut, 2 * k + 1, c,
+						     ctm_gains[c]) : 0;
 
 			writel(DPU_GAMMA_LUT_X(odd) | DPU_GAMMA_LUT_Y(even),
 			       ctx->regs + DECON_DPU_BASE +
@@ -1792,8 +1839,32 @@ static int decon_atomic_check(struct exynos_drm_crtc *crtc,
 	struct drm_plane *plane;
 
 	if (state->gamma_lut &&
-	    drm_color_lut_size(state->gamma_lut) != DPU_GAMMA_LUT_SIZE)
+	    drm_color_lut_size(state->gamma_lut) != DPU_GAMMA_LUT_SIZE) {
+		dev_warn_ratelimited(crtc->base.dev->dev,
+				     "decon: reject gamma_lut size=%d (want %u)\n",
+				     drm_color_lut_size(state->gamma_lut),
+				     DPU_GAMMA_LUT_SIZE);
 		return -EINVAL;
+	}
+
+	if (state->ctm) {
+		u32 gains[3];
+		bool is_identity;
+
+		if (state->ctm->length != sizeof(struct drm_color_ctm) ||
+		    !decon_parse_diag_ctm(state->ctm->data, gains,
+					  &is_identity)) {
+			const struct drm_color_ctm *m = state->ctm->data;
+
+			dev_warn_ratelimited(crtc->base.dev->dev,
+					     "decon: reject ctm len=%zu [%016llx %016llx %016llx | %016llx %016llx %016llx | %016llx %016llx %016llx]\n",
+					     state->ctm->length,
+					     m->matrix[0], m->matrix[1], m->matrix[2],
+					     m->matrix[3], m->matrix[4], m->matrix[5],
+					     m->matrix[6], m->matrix[7], m->matrix[8]);
+			return -EINVAL;
+		}
+	}
 
 	drm_atomic_crtc_state_for_each_plane_state(plane, ps, state) {
 		const struct exynos_drm_plane_state *s =
@@ -2056,7 +2127,7 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
 	}
 
 	drm_mode_crtc_set_gamma_size(&ctx->crtc->base, DPU_GAMMA_LUT_SIZE);
-	drm_crtc_enable_color_mgmt(&ctx->crtc->base, 0, false,
+	drm_crtc_enable_color_mgmt(&ctx->crtc->base, 0, true,
 				   DPU_GAMMA_LUT_SIZE);
 
 	if (ctx->encoder)

@@ -1685,6 +1685,10 @@
 	status = "okay";
 };
 
+&jpeg {
+	status = "okay";
+};
+
 &mmc_2 {
 	status = "okay";
 	num-slots = <1>;
