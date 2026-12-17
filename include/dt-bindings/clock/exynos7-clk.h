@@ -324,7 +324,8 @@
 #define PCLK_PMU_MSCL			32
 #define ACLK_SMMU_MSCL0			33
 #define PCLK_SMMU_MSCL0			34
-#define MSCL_NR_CLK			35
+#define SCLK_JPEG			35
+#define MSCL_NR_CLK			36
 
 /* AUD */
 #define SCLK_I2S			1
