@@ -1847,24 +1847,18 @@ static int decon_atomic_check(struct exynos_drm_crtc *crtc,
 		return -EINVAL;
 	}
 
-	if (state->ctm) {
-		u32 gains[3];
-		bool is_identity;
-
-		if (state->ctm->length != sizeof(struct drm_color_ctm) ||
-		    !decon_parse_diag_ctm(state->ctm->data, gains,
-					  &is_identity)) {
-			const struct drm_color_ctm *m = state->ctm->data;
-
-			dev_warn_ratelimited(crtc->base.dev->dev,
-					     "decon: reject ctm len=%zu [%016llx %016llx %016llx | %016llx %016llx %016llx | %016llx %016llx %016llx]\n",
-					     state->ctm->length,
-					     m->matrix[0], m->matrix[1], m->matrix[2],
-					     m->matrix[3], m->matrix[4], m->matrix[5],
-					     m->matrix[6], m->matrix[7], m->matrix[8]);
-			return -EINVAL;
-		}
-	}
+	/*
+	 * Exynos 7420 DECON DPU only supports diagonal gains in [0, 1].
+	 * Do NOT reject non-diagonal or >1.0 CTM matrices with -EINVAL:
+	 * Android drm_hwcomposer bundles ACTIVE=1 with CTM on screen wake
+	 * and treats atomic_check -EINVAL as a fatal BAD_DISPLAY rather
+	 * than falling back to GPU composition, leaving DSI-1 permanently
+	 * off after sleep. decon_apply_dpu_gamma() safely falls back to
+	 * identity pass-through for unsupported matrices while still
+	 * accelerating diagonal Night Light matrices in hardware.
+	 */
+	if (state->ctm && state->ctm->length != sizeof(struct drm_color_ctm))
+		return -EINVAL;
 
 	drm_atomic_crtc_state_for_each_plane_state(plane, ps, state) {
 		const struct exynos_drm_plane_state *s =
