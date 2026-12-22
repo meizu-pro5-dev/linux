@@ -103,7 +103,7 @@ void panfrost_gem_shrinker_init(struct drm_device *dev)
 	struct panfrost_device *pfdev = dev->dev_private;
 	pfdev->shrinker.count_objects = panfrost_gem_shrinker_count;
 	pfdev->shrinker.scan_objects = panfrost_gem_shrinker_scan;
-	pfdev->shrinker.seeks = DEFAULT_SEEKS;
+	pfdev->shrinker.seeks = DEFAULT_SEEKS * 4;
 	WARN_ON(register_shrinker(&pfdev->shrinker, "drm-panfrost"));
 }
 

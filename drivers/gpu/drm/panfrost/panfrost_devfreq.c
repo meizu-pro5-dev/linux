@@ -61,11 +61,16 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err)
-		pfdev->pfdevfreq.current_frequency = *freq;
+		WRITE_ONCE(pfdev->pfdevfreq.current_frequency, *freq);
 
 out_put:
 	if (pmref > 0) {
-		pm_runtime_mark_last_busy(dev);
+		/*
+		 * Do not call pm_runtime_mark_last_busy() here: devfreq
+		 * polling must not extend GPU autosuspend residency, or
+		 * polling_ms < autosuspend_delay_ms keeps pd_g3d active
+		 * and holds bus-mif/bus-int interconnect votes forever.
+		 */
 		pm_runtime_put_autosuspend(dev);
 	}
 	return err;
@@ -108,11 +113,20 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
+static int panfrost_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	*freq = READ_ONCE(pfdev->pfdevfreq.current_frequency);
+	return 0;
+}
+
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 50, /* ~3 frames */
+	.polling_ms = 16, /* ~1 frame @ 60 Hz; stops on GPU runtime suspend */
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
+	.get_cur_freq = panfrost_devfreq_get_cur_freq,
 };
 
 static int panfrost_read_speedbin(struct device *dev)
@@ -207,7 +221,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	 * chance by the time someone opens the device's fdinfo file, current
 	 * frequency hasn't been updated yet, so let's just do an early set.
 	 */
-	pfdevfreq->current_frequency = cur_freq;
+	WRITE_ONCE(pfdevfreq->current_frequency, cur_freq);
 
 	/*
 	 * Set the recommend OPP this will enable and configure the regulator
@@ -230,10 +244,11 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	/*
 	 * Setup default thresholds for the simple_ondemand governor.
-	 * The values are chosen based on experiments.
+	 * Tuned for 60fps Android UI on Mali-T760 MP8 (exynos7420): ramp early
+	 * (~5.8 ms/frame) instead of waiting until 70% (11.7 ms/frame jank).
 	 */
-	pfdevfreq->gov_data.upthreshold = 70;
-	pfdevfreq->gov_data.downdifferential = 10;
+	pfdevfreq->gov_data.upthreshold = 35;
+	pfdevfreq->gov_data.downdifferential = 5;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,

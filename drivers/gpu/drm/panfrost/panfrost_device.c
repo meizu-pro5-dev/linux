@@ -10,8 +10,10 @@
 #include <linux/reset.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/units.h>
 
 #include "panfrost_device.h"
 #include "panfrost_devfreq.h"
@@ -430,21 +432,48 @@ static int panfrost_device_resume(struct device *dev)
 	if (pfdev->pfdevfreq.opp_of_table_added) {
 		unsigned long rate = clk_get_rate(pfdev->clock);
 		struct devfreq *df = pfdev->pfdevfreq.devfreq;
+		unsigned long min_rate = df ? df->scaling_min_freq : 0;
+		unsigned long max_rate = (df && df->scaling_max_freq) ?
+					 df->scaling_max_freq : ULONG_MAX;
+		s32 qos_min = dev_pm_qos_read_value(dev, DEV_PM_QOS_MIN_FREQUENCY);
+		s32 qos_max = dev_pm_qos_read_value(dev, DEV_PM_QOS_MAX_FREQUENCY);
+		bool capped = false;
+		struct dev_pm_opp *opp;
 
-		if (df && df->scaling_min_freq > rate)
-			rate = df->scaling_min_freq;
+		if (qos_min > 0)
+			min_rate = max(min_rate, (unsigned long)HZ_PER_KHZ * qos_min);
+		if (qos_max != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE && qos_max > 0)
+			max_rate = min(max_rate, (unsigned long)HZ_PER_KHZ * qos_max);
+		if (min_rate > max_rate)
+			min_rate = max_rate;
+
+		if (rate < min_rate)
+			rate = min_rate;
+		if (rate >= max_rate) {
+			rate = max_rate;
+			capped = true;
+		}
 
 		/*
 		 * Restore GPU regulator voltage and bus interconnect votes
-		 * before powering up L2/shader cores and resetting MMU.
+		 * honoring active PM QoS min/max frequency constraints before
+		 * powering up L2/shader cores and resetting MMU.
 		 */
 		if (rate) {
-			ret = dev_pm_opp_set_rate(dev, rate);
-			if (ret)
-				dev_warn(dev, "Failed to restore GPU OPP: %d\n",
-					 ret);
-			else
-				pfdev->pfdevfreq.current_frequency = rate;
+			opp = capped ? dev_pm_opp_find_freq_floor(dev, &rate) :
+				       dev_pm_opp_find_freq_ceil(dev, &rate);
+			if (IS_ERR(opp))
+				opp = capped ? dev_pm_opp_find_freq_ceil(dev, &rate) :
+					       dev_pm_opp_find_freq_floor(dev, &rate);
+			if (!IS_ERR(opp)) {
+				dev_pm_opp_put(opp);
+				ret = dev_pm_opp_set_rate(dev, rate);
+				if (ret)
+					dev_warn(dev, "Failed to restore GPU OPP: %d\n",
+						 ret);
+				else
+					WRITE_ONCE(pfdev->pfdevfreq.current_frequency, rate);
+			}
 		}
 	}
 
@@ -471,7 +500,8 @@ static int panfrost_device_suspend(struct device *dev)
 		opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
 		if (!IS_ERR(opp)) {
 			dev_pm_opp_put(opp);
-			(void)dev_pm_opp_set_rate(dev, min_freq);
+			if (!dev_pm_opp_set_rate(dev, min_freq))
+				WRITE_ONCE(pfdev->pfdevfreq.current_frequency, min_freq);
 		}
 		(void)dev_pm_opp_set_rate(dev, 0);
 	}

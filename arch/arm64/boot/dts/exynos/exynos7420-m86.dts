@@ -592,7 +592,7 @@
 		opp-544000000 {
 			opp-hz = /bits/ 64 <544000000>;
 			opp-microvolt = <812500>;
-			opp-peak-kBps = <3304000 8208000>;
+			opp-peak-kBps = <3304000 11648000>;
 		};
 		opp-600000000 {
 			opp-hz = /bits/ 64 <600000000>;
@@ -602,13 +602,13 @@
 		opp-700000000 {
 			opp-hz = /bits/ 64 <700000000>;
 			opp-microvolt = <893750>;
-			opp-peak-kBps = <3200000 12416000>;
+			opp-peak-kBps = <3304000 12416000>;
 		};
 		/* Retained for a separately validated 772 MHz experiment. */
 		opp-772000000 {
 			opp-hz = /bits/ 64 <772000000>;
 			opp-microvolt = <931250>;
-			opp-peak-kBps = <3200000 12416000>;
+			opp-peak-kBps = <3304000 12416000>;
 			status = "disabled";
 		};
 	};
