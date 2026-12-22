@@ -271,6 +271,7 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	get_task_comm(job->submitter_comm, current);
 	job->requirements = args->requirements;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
+	job->explicit_sync = (args->in_sync_count > 0 && args->out_sync > 0);
 	job->mmu = file_priv->mmu;
 	job->engine_usage = &file_priv->engine_usage;
 

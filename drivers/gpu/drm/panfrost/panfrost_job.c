@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 /* Copyright 2019 Collabora ltd. */
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -8,6 +9,9 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-resv.h>
+#include <linux/sched.h>
+#include <linux/sched/rt.h>
+#include <linux/uidgid.h>
 #include <drm/gpu_scheduler.h>
 #include <drm/panfrost_drm.h>
 
@@ -29,6 +33,7 @@
 
 struct panfrost_queue_state {
 	struct drm_gpu_scheduler sched;
+	struct drm_gpu_scheduler *sched_ptr;
 	u64 fence_context;
 	u64 emit_seqno;
 };
@@ -206,14 +211,22 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	if (ret < 0)
 		goto err_hwsubmit;
 
-	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
-		ret = -EINVAL;
-		goto err_hwsubmit;
-	}
-
 	cfg = panfrost_mmu_as_get(pfdev, job->mmu);
 
 	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
+
+	/*
+	 * Serialize _NEXT register programming with panfrost_job_handle_irq(),
+	 * panfrost_reset(), and panfrost_job_close() when 2 subslots are active.
+	 */
+	spin_lock(&pfdev->js->job_lock);
+	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
+		spin_unlock(&pfdev->js->job_lock);
+		panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+		panfrost_mmu_as_put(pfdev, job->mmu);
+		ret = -EINVAL;
+		goto err_hwsubmit;
+	}
 
 	job_write(pfdev, JS_HEAD_NEXT_LO(js), lower_32_bits(jc_head));
 	job_write(pfdev, JS_HEAD_NEXT_HI(js), upper_32_bits(jc_head));
@@ -239,8 +252,6 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
 
 	/* GO ! */
-
-	spin_lock(&pfdev->js->job_lock);
 	subslot = panfrost_enqueue_job(pfdev, js, job);
 	/* Don't queue the job if a reset is in progress */
 	if (!atomic_read(&pfdev->reset.pending)) {
@@ -267,18 +278,29 @@ err_hwsubmit:
 
 static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
 					  int bo_count,
-					  struct drm_sched_job *job)
+					  struct drm_sched_job *job,
+					  bool explicit_sync)
 {
 	int i, ret;
 
 	for (i = 0; i < bo_count; i++) {
+		bool write = !explicit_sync || bos[i]->import_attach ||
+			     READ_ONCE(bos[i]->dma_buf) ||
+			     to_panfrost_bo(bos[i])->is_heap;
+
 		ret = dma_resv_reserve_fences(bos[i]->resv, 1);
 		if (ret)
 			return ret;
 
-		/* panfrost always uses write mode in its current uapi */
+		/* Shared DMA-BUF BOs, tiler heap ring BOs, and legacy
+		 * implicit-sync submissions use write dependencies; Vulkan
+		 * explicit-sync internal BOs use read usage so JS1 tiler jobs
+		 * are not falsely serialized behind JS0 fragment jobs on shared
+		 * descriptor/varying pools while wait_bo and GEM shrinker still
+		 * track all fences.
+		 */
 		ret = drm_sched_job_add_implicit_dependencies(job, bos[i],
-							      true);
+							      write);
 		if (ret)
 			return ret;
 	}
@@ -288,12 +310,21 @@ static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
 
 static void panfrost_attach_object_fences(struct drm_gem_object **bos,
 					  int bo_count,
-					  struct dma_fence *fence)
+					  struct dma_fence *fence,
+					  bool explicit_sync)
 {
 	int i;
 
-	for (i = 0; i < bo_count; i++)
-		dma_resv_add_fence(bos[i]->resv, fence, DMA_RESV_USAGE_WRITE);
+	for (i = 0; i < bo_count; i++) {
+		enum dma_resv_usage usage =
+			(!explicit_sync || bos[i]->import_attach ||
+			 READ_ONCE(bos[i]->dma_buf) ||
+			 to_panfrost_bo(bos[i])->is_heap)
+				? DMA_RESV_USAGE_WRITE
+				: DMA_RESV_USAGE_READ;
+
+		dma_resv_add_fence(bos[i]->resv, fence, usage);
+	}
 }
 
 int panfrost_job_push(struct panfrost_job *job)
@@ -308,12 +339,13 @@ int panfrost_job_push(struct panfrost_job *job)
 		return ret;
 
 	mutex_lock(&pfdev->sched_lock);
+	job->prio = job->base.entity->priority;
 	drm_sched_job_arm(&job->base);
 
 	job->render_done_fence = dma_fence_get(&job->base.s_fence->finished);
 
 	ret = panfrost_acquire_object_fences(job->bos, job->bo_count,
-					     &job->base);
+					     &job->base, job->explicit_sync);
 	if (ret) {
 		mutex_unlock(&pfdev->sched_lock);
 		goto unlock;
@@ -326,7 +358,8 @@ int panfrost_job_push(struct panfrost_job *job)
 	mutex_unlock(&pfdev->sched_lock);
 
 	panfrost_attach_object_fences(job->bos, job->bo_count,
-				      job->render_done_fence);
+				      job->render_done_fence,
+				      job->explicit_sync);
 
 unlock:
 	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
@@ -378,6 +411,75 @@ static void panfrost_job_free(struct drm_sched_job *sched_job)
 	panfrost_job_put(job);
 }
 
+static bool panfrost_has_higher_prio_pending(struct panfrost_device *pfdev,
+					     enum drm_sched_priority prio)
+{
+	int q, p;
+
+	for (q = 0; q <= 1; q++) {
+		struct drm_gpu_scheduler *sched = &pfdev->js->queue[q].sched;
+
+		for (p = prio + 1; p < DRM_SCHED_PRIORITY_COUNT; p++) {
+			struct drm_sched_rq *rq = &sched->sched_rq[p];
+			struct drm_sched_entity *ent;
+
+			spin_lock(&rq->lock);
+			list_for_each_entry(ent, &rq->entities, list) {
+				if (!ent->stopped &&
+				    spsc_queue_peek(&ent->job_queue)) {
+					spin_unlock(&rq->lock);
+					return true;
+				}
+			}
+			spin_unlock(&rq->lock);
+		}
+	}
+
+	return false;
+}
+
+static struct dma_fence *
+panfrost_job_prepare(struct drm_sched_job *sched_job,
+		     struct drm_sched_entity *s_entity)
+{
+	struct panfrost_job *job = to_panfrost_job(sched_job);
+	struct panfrost_device *pfdev = job->pfdev;
+	struct panfrost_job *cur;
+	struct dma_fence *fence = NULL;
+	bool hi_in_js1 = false;
+	unsigned long flags;
+
+	/* Allow full 2-slot JS0_HEAD_NEXT hardware pipelining for burst passes,
+	 * unless a higher-priority compositor/UI entity is tiling or queued,
+	 * in which case hold JS0 NEXT open for immediate preemption.
+	 */
+	if (panfrost_job_get_slot(job) != 0 ||
+	    s_entity->priority > DRM_SCHED_PRIORITY_NORMAL ||
+	    atomic_read(&pfdev->reset.pending))
+		return NULL;
+
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
+	cur = pfdev->jobs[0][0];
+	if (cur && cur->done_fence && !pfdev->jobs[0][1]) {
+		hi_in_js1 = (pfdev->jobs[1][0] &&
+			     pfdev->jobs[1][0]->prio > s_entity->priority) ||
+			    (pfdev->jobs[1][1] &&
+			     pfdev->jobs[1][1]->prio > s_entity->priority);
+		fence = dma_fence_get(cur->done_fence);
+	}
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
+
+	if (!fence)
+		return NULL;
+
+	if (hi_in_js1 ||
+	    panfrost_has_higher_prio_pending(pfdev, s_entity->priority))
+		return fence;
+
+	dma_fence_put(fence);
+	return NULL;
+}
+
 static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 {
 	struct panfrost_job *job = to_panfrost_job(sched_job);
@@ -408,6 +510,8 @@ static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 
 	ret = panfrost_job_hw_submit(job, slot);
 	if (ret) {
+		dma_fence_put(job->done_fence);
+		job->done_fence = NULL;
 		dma_fence_put(fence);
 		return ERR_PTR(ret);
 	}
@@ -789,6 +893,18 @@ panfrost_reset(struct panfrost_device *pfdev,
 	spin_lock(&pfdev->js->job_lock);
 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
 		for (j = 0; j < ARRAY_SIZE(pfdev->jobs[0]) && pfdev->jobs[i][j]; j++) {
+			/*
+			 * Signal any abandoned attempt done_fence before
+			 * drm_sched_resubmit_jobs() replaces job->done_fence,
+			 * so normal-priority entities holding a prepare_job
+			 * dependency on cur->done_fence can never wedge.
+			 */
+			if (pfdev->jobs[i][j]->done_fence &&
+			    !dma_fence_is_signaled_locked(pfdev->jobs[i][j]->done_fence)) {
+				dma_fence_set_error(pfdev->jobs[i][j]->done_fence,
+						    -ECANCELED);
+				dma_fence_signal_locked(pfdev->jobs[i][j]->done_fence);
+			}
 			if (pfdev->jobs[i][j]->is_profiled)
 				panfrost_cycle_counter_put(pfdev->jobs[i][j]->pfdev);
 			pm_runtime_put_noidle(pfdev->dev);
@@ -910,6 +1026,7 @@ static void panfrost_reset_work(struct work_struct *work)
 }
 
 static const struct drm_sched_backend_ops panfrost_sched_ops = {
+	.prepare_job = panfrost_job_prepare,
 	.run_job = panfrost_job_run,
 	.timedout_job = panfrost_job_timedout,
 	.free_job = panfrost_job_free
@@ -986,11 +1103,13 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		return -ENOMEM;
 
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
+		unsigned int slot_entries = nentries;
+
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
 
 		ret = drm_sched_init(&js->queue[j].sched,
 				     &panfrost_sched_ops,
-				     nentries, 0,
+				     slot_entries, 0,
 				     msecs_to_jiffies(JOB_TIMEOUT_MS),
 				     pfdev->reset.wq,
 				     NULL, "pan_js", pfdev->dev);
@@ -998,7 +1117,18 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 			dev_err(pfdev->dev, "Failed to create scheduler: %d.", ret);
 			goto err_sched;
 		}
+
+		/* Run pan_js kthreads at low RT FIFO so GPU resubmission on
+		 * IRQ completion is not delayed by nice=-20 app threads.
+		 */
+		if (js->queue[j].sched.thread)
+			sched_set_fifo_low(js->queue[j].sched.thread);
+		js->queue[j].sched_ptr = &js->queue[j].sched;
 	}
+
+	dev_info(pfdev->dev,
+		 "panfrost: priority scheduler active (js0_slots=%u, smart_next=1, rt_pan_js=1)\n",
+		 nentries);
 
 	panfrost_job_enable_interrupts(pfdev);
 
@@ -1027,17 +1157,56 @@ void panfrost_job_fini(struct panfrost_device *pfdev)
 	destroy_workqueue(pfdev->reset.wq);
 }
 
+static enum drm_sched_priority panfrost_select_entity_priority(void)
+{
+	kuid_t uid = current_euid();
+	char leader_comm[TASK_COMM_LEN];
+
+	get_task_comm(leader_comm, current->group_leader);
+
+	/* Display compositor (SurfaceFlinger / RenderEngine) gets top tier;
+	 * SystemUI and active Home/Recents launchers share HIGH tier so
+	 * compositor/navigation updates never starve Recents transitions.
+	 * Note: Android prctl(PR_SET_NAME) keeps the trailing 15 chars of
+	 * package names > 15 chars ("org.lineageos.trebuchet" -> "ageos.trebuchet",
+	 * "com.android.launcher3" -> "droid.launcher3").
+	 */
+	if (uid_eq(uid, KUIDT_INIT(1000))) {
+		if (!strcmp(leader_comm, "surfaceflinger"))
+			return DRM_SCHED_PRIORITY_KERNEL;
+		if (!strcmp(leader_comm, "ndroid.systemui") || rt_task(current))
+			return DRM_SCHED_PRIORITY_HIGH;
+	}
+
+	if (!strcmp(leader_comm, "ageos.trebuchet") ||
+	    !strcmp(leader_comm, "droid.launcher3") ||
+	    !strcmp(leader_comm, "com.miui.home") ||
+	    !strcmp(current->comm, "1.raster"))
+		return DRM_SCHED_PRIORITY_HIGH;
+
+	return DRM_SCHED_PRIORITY_NORMAL;
+}
+
 int panfrost_job_open(struct panfrost_file_priv *panfrost_priv)
 {
 	struct panfrost_device *pfdev = panfrost_priv->pfdev;
 	struct panfrost_job_slot *js = pfdev->js;
-	struct drm_gpu_scheduler *sched;
+	enum drm_sched_priority prio = panfrost_select_entity_priority();
 	int ret, i;
 
+	if (prio > DRM_SCHED_PRIORITY_NORMAL) {
+		char leader_comm[TASK_COMM_LEN];
+
+		get_task_comm(leader_comm, current->group_leader);
+		dev_info(pfdev->dev,
+			 "panfrost: entity prio=%d for pid=%d (%s) uid=%u\n",
+			 prio, task_tgid_nr(current), leader_comm,
+			 from_kuid(&init_user_ns, current_euid()));
+	}
+
 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
-		sched = &js->queue[i].sched;
 		ret = drm_sched_entity_init(&panfrost_priv->sched_entity[i],
-					    DRM_SCHED_PRIORITY_NORMAL, &sched,
+					    prio, &js->queue[i].sched_ptr,
 					    1, NULL);
 		if (WARN_ON(ret))
 			return ret;

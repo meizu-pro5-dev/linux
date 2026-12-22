@@ -168,10 +168,10 @@ u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		u32 mask = BIT(as) | BIT(16 + as);
 
 		/*
-		 * AS can be retained by active jobs or a perfcnt context,
-		 * hence the '+ 1' here.
+		 * AS can be retained by active jobs (up to 2 subslots per
+		 * job slot) or a perfcnt context, hence 'NUM_JOB_SLOTS * 2 + 1'.
 		 */
-		WARN_ON(en >= (NUM_JOB_SLOTS + 1));
+		WARN_ON(en >= (NUM_JOB_SLOTS * 2 + 1));
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 

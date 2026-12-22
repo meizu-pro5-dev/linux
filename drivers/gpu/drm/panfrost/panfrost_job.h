@@ -31,6 +31,8 @@ struct panfrost_job {
 	__u64 jc;
 	__u32 requirements;
 	__u32 flush_id;
+	enum drm_sched_priority prio;
+	bool explicit_sync;
 
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;
