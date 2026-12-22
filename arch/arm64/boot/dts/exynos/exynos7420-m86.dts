@@ -2311,8 +2311,6 @@
 		usb-role-switch;
 		role-switch-default-mode = "peripheral";
 		maximum-speed = "high-speed";
-		snps,dis_u2_susphy_quirk;
-		snps,dis_enblslpm_quirk;
 
 		port {
 			dwc3_ep: endpoint {

@@ -15,6 +15,7 @@
 #include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
 #define DWC3_EXYNOS_MAX_CLOCKS	4
@@ -23,6 +24,7 @@ struct dwc3_exynos_driverdata {
 	const char		*clk_names[DWC3_EXYNOS_MAX_CLOCKS];
 	int			num_clks;
 	int			suspend_clk_idx;
+	bool			allow_runtime_pm;
 };
 
 struct dwc3_exynos {
@@ -36,6 +38,53 @@ struct dwc3_exynos {
 	struct regulator	*vdd33;
 	struct regulator	*vdd10;
 };
+
+static int dwc3_exynos_enable_hw(struct dwc3_exynos *exynos)
+{
+	int i, ret;
+
+	ret = regulator_enable(exynos->vdd33);
+	if (ret) {
+		dev_err(exynos->dev, "Failed to enable VDD33 supply\n");
+		return ret;
+	}
+	ret = regulator_enable(exynos->vdd10);
+	if (ret) {
+		dev_err(exynos->dev, "Failed to enable VDD10 supply\n");
+		regulator_disable(exynos->vdd33);
+		return ret;
+	}
+
+	for (i = 0; i < exynos->num_clks; i++) {
+		ret = clk_prepare_enable(exynos->clks[i]);
+		if (ret) {
+			while (i-- > 0)
+				clk_disable_unprepare(exynos->clks[i]);
+			regulator_disable(exynos->vdd10);
+			regulator_disable(exynos->vdd33);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void dwc3_exynos_disable_hw(struct dwc3_exynos *exynos)
+{
+	int i;
+
+	for (i = exynos->num_clks - 1; i >= 0; i--)
+		clk_disable_unprepare(exynos->clks[i]);
+
+	regulator_disable(exynos->vdd33);
+	regulator_disable(exynos->vdd10);
+}
+
+static int dwc3_exynos_allow_child_rpm(struct device *dev, void *data)
+{
+	pm_runtime_allow(dev);
+	return 0;
+}
 
 static int dwc3_exynos_probe(struct platform_device *pdev)
 {
@@ -100,6 +149,10 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto vdd10_err;
 	}
 
+	pm_runtime_get_noresume(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+
 	if (node) {
 		ret = of_platform_populate(node, NULL, NULL, dev);
 		if (ret) {
@@ -112,9 +165,17 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto populate_err;
 	}
 
+	if (driver_data->allow_runtime_pm)
+		device_for_each_child(dev, NULL, dwc3_exynos_allow_child_rpm);
+
+	pm_runtime_put_sync(dev);
+
 	return 0;
 
 populate_err:
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_put_noidle(dev);
 	regulator_disable(exynos->vdd10);
 vdd10_err:
 	regulator_disable(exynos->vdd33);
@@ -131,18 +192,17 @@ vdd33_err:
 static void dwc3_exynos_remove(struct platform_device *pdev)
 {
 	struct dwc3_exynos	*exynos = platform_get_drvdata(pdev);
-	int i;
 
 	of_platform_depopulate(&pdev->dev);
 
-	for (i = exynos->num_clks - 1; i >= 0; i--)
-		clk_disable_unprepare(exynos->clks[i]);
+	pm_runtime_disable(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev)) {
+		dwc3_exynos_disable_hw(exynos);
+		pm_runtime_set_suspended(&pdev->dev);
+	}
 
 	if (exynos->suspend_clk_idx >= 0)
 		clk_disable_unprepare(exynos->clks[exynos->suspend_clk_idx]);
-
-	regulator_disable(exynos->vdd33);
-	regulator_disable(exynos->vdd10);
 }
 
 static const struct dwc3_exynos_driverdata exynos5250_drvdata = {
@@ -161,6 +221,7 @@ static const struct dwc3_exynos_driverdata exynos7_drvdata = {
 	.clk_names = { "usbdrd30", "usbdrd30_susp_clk", "usbdrd30_axius_clk" },
 	.num_clks = 3,
 	.suspend_clk_idx = 1,
+	.allow_runtime_pm = true,
 };
 
 static const struct dwc3_exynos_driverdata exynos850_drvdata = {
@@ -187,17 +248,32 @@ static const struct of_device_id exynos_dwc3_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos_dwc3_match);
 
+#ifdef CONFIG_PM
+static int dwc3_exynos_runtime_suspend(struct device *dev)
+{
+	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
+
+	dwc3_exynos_disable_hw(exynos);
+	return 0;
+}
+
+static int dwc3_exynos_runtime_resume(struct device *dev)
+{
+	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
+
+	return dwc3_exynos_enable_hw(exynos);
+}
+#endif /* CONFIG_PM */
+
 #ifdef CONFIG_PM_SLEEP
 static int dwc3_exynos_suspend(struct device *dev)
 {
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
-	int i;
 
-	for (i = exynos->num_clks - 1; i >= 0; i--)
-		clk_disable_unprepare(exynos->clks[i]);
+	if (pm_runtime_suspended(dev))
+		return 0;
 
-	regulator_disable(exynos->vdd33);
-	regulator_disable(exynos->vdd10);
+	dwc3_exynos_disable_hw(exynos);
 
 	return 0;
 }
@@ -205,42 +281,31 @@ static int dwc3_exynos_suspend(struct device *dev)
 static int dwc3_exynos_resume(struct device *dev)
 {
 	struct dwc3_exynos *exynos = dev_get_drvdata(dev);
-	int i, ret;
+	int ret;
 
-	ret = regulator_enable(exynos->vdd33);
-	if (ret) {
-		dev_err(dev, "Failed to enable VDD33 supply\n");
+	ret = dwc3_exynos_enable_hw(exynos);
+	if (ret)
 		return ret;
-	}
-	ret = regulator_enable(exynos->vdd10);
-	if (ret) {
-		dev_err(dev, "Failed to enable VDD10 supply\n");
-		regulator_disable(exynos->vdd33);
-		return ret;
-	}
 
-	for (i = 0; i < exynos->num_clks; i++) {
-		ret = clk_prepare_enable(exynos->clks[i]);
-		if (ret) {
-			while (i-- > 0)
-				clk_disable_unprepare(exynos->clks[i]);
-			regulator_disable(exynos->vdd10);
-			regulator_disable(exynos->vdd33);
-			return ret;
-		}
-	}
+	pm_runtime_disable(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
 
 	return 0;
 }
+#endif /* CONFIG_PM_SLEEP */
 
+#ifdef CONFIG_PM
 static const struct dev_pm_ops dwc3_exynos_dev_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(dwc3_exynos_suspend, dwc3_exynos_resume)
+	SET_RUNTIME_PM_OPS(dwc3_exynos_runtime_suspend,
+			   dwc3_exynos_runtime_resume, NULL)
 };
 
 #define DEV_PM_OPS	(&dwc3_exynos_dev_pm_ops)
 #else
 #define DEV_PM_OPS	NULL
-#endif /* CONFIG_PM_SLEEP */
+#endif /* CONFIG_PM */
 
 static struct platform_driver dwc3_exynos_driver = {
 	.probe		= dwc3_exynos_probe,

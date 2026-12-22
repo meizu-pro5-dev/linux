@@ -828,7 +828,7 @@ static void dwc3_phy_exit(struct dwc3 *dwc)
 	usb_phy_shutdown(dwc->usb2_phy);
 }
 
-static int dwc3_phy_power_on(struct dwc3 *dwc)
+static int dwc3_phy_power_on_raw(struct dwc3 *dwc)
 {
 	int ret;
 
@@ -842,6 +842,25 @@ static int dwc3_phy_power_on(struct dwc3 *dwc)
 	ret = phy_power_on(dwc->usb3_generic_phy);
 	if (ret < 0)
 		goto err_power_off_usb2_phy;
+
+	return 0;
+
+err_power_off_usb2_phy:
+	phy_power_off(dwc->usb2_generic_phy);
+err_suspend_usb3_phy:
+	usb_phy_set_suspend(dwc->usb3_phy, 1);
+	usb_phy_set_suspend(dwc->usb2_phy, 1);
+
+	return ret;
+}
+
+static int dwc3_phy_power_on(struct dwc3 *dwc)
+{
+	int ret;
+
+	ret = dwc3_phy_power_on_raw(dwc);
+	if (ret)
+		return ret;
 
 	/*
 	 * Above DWC_usb3.0 1.94a, it is recommended to set
@@ -863,14 +882,6 @@ static int dwc3_phy_power_on(struct dwc3 *dwc)
 		dwc3_enable_susphy(dwc, true);
 
 	return 0;
-
-err_power_off_usb2_phy:
-	phy_power_off(dwc->usb2_generic_phy);
-err_suspend_usb3_phy:
-	usb_phy_set_suspend(dwc->usb3_phy, 1);
-	usb_phy_set_suspend(dwc->usb2_phy, 1);
-
-	return ret;
 }
 
 static void dwc3_phy_power_off(struct dwc3 *dwc)
@@ -917,8 +928,8 @@ static void dwc3_clk_disable(struct dwc3 *dwc)
 static void dwc3_core_exit(struct dwc3 *dwc)
 {
 	dwc3_event_buffers_cleanup(dwc);
-	dwc3_phy_power_off(dwc);
 	dwc3_phy_exit(dwc);
+	dwc3_phy_power_off(dwc);
 	dwc3_clk_disable(dwc);
 	reset_control_assert(dwc->reset);
 }
@@ -1272,14 +1283,22 @@ static void dwc3_config_threshold(struct dwc3 *dwc)
 static int dwc3_core_init(struct dwc3 *dwc)
 {
 	unsigned int		hw_mode;
+	bool			phy_powered = false;
 	u32			reg;
 	int			ret;
 
 	hw_mode = DWC3_GHWPARAMS0_MODE(dwc->hwparams.hwparams0);
 
+	if (dwc->phys_ready) {
+		ret = dwc3_phy_power_on_raw(dwc);
+		if (ret)
+			return ret;
+		phy_powered = true;
+	}
+
 	ret = dwc3_phy_setup(dwc);
 	if (ret)
-		return ret;
+		goto err_power_off_phy_only;
 
 	if (!dwc->ulpi_ready) {
 		ret = dwc3_core_ulpi_init(dwc);
@@ -1288,7 +1307,7 @@ static int dwc3_core_init(struct dwc3 *dwc)
 				dwc3_core_soft_reset(dwc);
 				ret = -EPROBE_DEFER;
 			}
-			return ret;
+			goto err_power_off_phy_only;
 		}
 		dwc->ulpi_ready = true;
 	}
@@ -1328,14 +1347,19 @@ static int dwc3_core_init(struct dwc3 *dwc)
 
 	dwc3_set_incr_burst_type(dwc);
 
-	ret = dwc3_phy_power_on(dwc);
-	if (ret)
-		goto err_exit_phy;
+	if (!phy_powered) {
+		ret = dwc3_phy_power_on(dwc);
+		if (ret)
+			goto err_exit_phy;
+		phy_powered = true;
+	} else if (!DWC3_VER_IS_WITHIN(DWC3, ANY, 194A)) {
+		dwc3_enable_susphy(dwc, true);
+	}
 
 	ret = dwc3_event_buffers_setup(dwc);
 	if (ret) {
 		dev_err(dwc->dev, "failed to setup event buffers\n");
-		goto err_power_off_phy;
+		goto err_exit_phy;
 	}
 
 	/*
@@ -1431,12 +1455,13 @@ static int dwc3_core_init(struct dwc3 *dwc)
 
 	return 0;
 
-err_power_off_phy:
-	dwc3_phy_power_off(dwc);
 err_exit_phy:
 	dwc3_phy_exit(dwc);
 err_exit_ulpi:
 	dwc3_ulpi_exit(dwc);
+err_power_off_phy_only:
+	if (phy_powered)
+		dwc3_phy_power_off(dwc);
 
 	return ret;
 }
@@ -2127,8 +2152,8 @@ static int dwc3_probe(struct platform_device *pdev)
 err_exit_debugfs:
 	dwc3_debugfs_exit(dwc);
 	dwc3_event_buffers_cleanup(dwc);
-	dwc3_phy_power_off(dwc);
 	dwc3_phy_exit(dwc);
+	dwc3_phy_power_off(dwc);
 	dwc3_ulpi_exit(dwc);
 err_free_event_buffers:
 	dwc3_free_event_buffers(dwc);
