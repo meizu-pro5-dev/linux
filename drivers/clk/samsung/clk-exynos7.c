@@ -1012,14 +1012,14 @@ static const struct samsung_gate_clock top0_gate_clks[] __initconst = {
 	GATE(CLK_ACLK_DISP_400, "top_aclk_disp_400", "dout_aclk_disp_400",
 		ENABLE_ACLK_TOP03, 28, 0, 0),
 	/*
-	 * BLK_VPP inputs. DECON scan-out depends on BLK_VPP (ADR 0004/0012) but
-	 * does not consume these yet, so keep them running as the bootloader
-	 * left them.
+	 * BLK_VPP inputs. pd_vpp in exynos7.dtsi claims both clocks and
+	 * toggles them in exynos7420_power_on_one()/exynos7420_power_off_one(),
+	 * while cmu_vpp uses runtime PM inside pd_vpp.
 	 */
 	GATE(CLK_ACLK_VPP0_400, "top_aclk_vpp0_400", "dout_aclk_vpp0_400",
-		ENABLE_ACLK_TOP03, 8, CLK_IS_CRITICAL, 0),
+		ENABLE_ACLK_TOP03, 8, 0, 0),
 	GATE(CLK_ACLK_VPP1_400, "top_aclk_vpp1_400", "dout_aclk_vpp1_400",
-		ENABLE_ACLK_TOP03, 4, CLK_IS_CRITICAL, 0),
+		ENABLE_ACLK_TOP03, 4, 0, 0),
 	GATE(CLK_SCLK_DECON_INT_ECLK, "top_sclk_decon_int_eclk",
 		"dout_sclk_decon_int_eclk", ENABLE_SCLK_TOP0_DISP, 28, 0, 0),
 	GATE(CLK_SCLK_DECON_EXT_ECLK, "top_sclk_decon_ext_eclk",
@@ -1713,7 +1713,7 @@ static const struct samsung_gate_clock fsys0_gate_clks[] __initconst = {
 			ENABLE_ACLK_FSYS00, 4, 0, 0),
 	GATE(ACLK_AXIUS_USBDRD30X_FSYS0X, "aclk_axius_usbdrd30x_fsys0x",
 		"mout_aclk_fsys0_200_user",
-		ENABLE_ACLK_FSYS00, 19, CLK_IGNORE_UNUSED, 0),
+		ENABLE_ACLK_FSYS00, 19, 0, 0),
 
 	GATE(ACLK_USBDRD300, "aclk_usbdrd300", "mout_aclk_fsys0_200_user",
 		ENABLE_ACLK_FSYS01, 29, 0, 0),
