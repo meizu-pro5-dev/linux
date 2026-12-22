@@ -193,10 +193,37 @@ static void dw_mci_exynos_set_clksel_timing(struct dw_mci *host, u32 timing)
 		set_bit(DW_MMC_CARD_NO_USE_HOLD, &host->slot->flags);
 }
 
+static void dw_mci_exynos_clear_wakeup_int(struct dw_mci *host)
+{
+	struct dw_mci_exynos_priv_data *priv = host->priv;
+	u32 clksel;
+
+	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
+	    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
+	    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
+	    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
+	    priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
+		clksel = mci_readl(host, CLKSEL64);
+	else
+		clksel = mci_readl(host, CLKSEL);
+
+	if (clksel & SDMMC_CLKSEL_WAKEUP_INT) {
+		if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
+		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
+		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
+		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
+		    priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
+			mci_writel(host, CLKSEL64, clksel);
+		else
+			mci_writel(host, CLKSEL, clksel);
+	}
+}
+
 #ifdef CONFIG_PM
 static int dw_mci_exynos_runtime_resume(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
+	struct dw_mci_exynos_priv_data *priv = host->priv;
 	int ret;
 
 	ret = dw_mci_runtime_resume(dev);
@@ -204,6 +231,9 @@ static int dw_mci_exynos_runtime_resume(struct device *dev)
 		return ret;
 
 	dw_mci_exynos_config_smu(host);
+	if (priv->ctrl_type >= DW_MCI_TYPE_EXYNOS5420)
+		mci_writel(host, HS400_DQS_EN, priv->saved_dqs_en);
+	dw_mci_exynos_clear_wakeup_int(host);
 
 	return ret;
 }
@@ -238,7 +268,6 @@ static int dw_mci_exynos_resume_noirq(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
 	struct dw_mci_exynos_priv_data *priv = host->priv;
-	u32 clksel;
 	int ret;
 
 	ret = pm_runtime_force_resume(dev);
@@ -250,30 +279,14 @@ static int dw_mci_exynos_resume_noirq(struct device *dev)
 	 * reset across SYS_SLEEP) and restore AXI_NON_BLOCKING_WR.
 	 */
 	priv->cur_speed = 0;
-	if (priv->ctrl_type >= DW_MCI_TYPE_EXYNOS5420)
-		mci_writel(host, HS400_DQS_EN, priv->saved_dqs_en);
-
-	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
-		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
-		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
-		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
-		priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
-		clksel = mci_readl(host, CLKSEL64);
-	else
-		clksel = mci_readl(host, CLKSEL);
-
-	if (clksel & SDMMC_CLKSEL_WAKEUP_INT) {
-		if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
-			priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
-			priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
-			priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
-			priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
-			mci_writel(host, CLKSEL64, clksel);
-		else
-			mci_writel(host, CLKSEL, clksel);
+	if (!pm_runtime_status_suspended(dev)) {
+		if (priv->ctrl_type >= DW_MCI_TYPE_EXYNOS5420)
+			mci_writel(host, HS400_DQS_EN, priv->saved_dqs_en);
+		dw_mci_exynos_clear_wakeup_int(host);
 	}
 
-	pm_runtime_put(dev);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 }
@@ -701,9 +714,12 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
+	pm_runtime_use_autosuspend(&pdev->dev);
 
 	ret = dw_mci_pltfm_register(pdev, drv_data);
 	if (ret) {
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
 		pm_runtime_disable(&pdev->dev);
 		pm_runtime_set_suspended(&pdev->dev);
 		pm_runtime_put_noidle(&pdev->dev);
@@ -711,13 +727,17 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
+
 	return 0;
 }
 
 static void dw_mci_exynos_remove(struct platform_device *pdev)
 {
+	pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 
 	dw_mci_pltfm_remove(pdev);
