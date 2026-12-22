@@ -1116,8 +1116,8 @@
 		enable-gpios = <&gpf1 1 GPIO_ACTIVE_HIGH>;
 		mode = <DRV260X_LRA_NO_CAL_MODE>;
 		library-sel = <DRV260X_LIB_LRA>;
-		vib-rated-mv = <1757>;
-		vib-overdrive-mv = <2900>;
+		vib-rated-mv = <1779>;
+		vib-overdrive-mv = <3602>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&motor_en_pin>;
 	};

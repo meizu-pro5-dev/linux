@@ -217,8 +217,12 @@ static void drv260x_worker(struct work_struct *work)
 	if (haptics->magnitude) {
 		if (!haptics->enabled) {
 			gpiod_set_value(haptics->enable_gpio, 1);
-			/* Data sheet says to wait 250us before trying to communicate */
-			udelay(250);
+			/*
+			 * Wait 1000 us for internal LDO stabilization before I2C
+			 * traffic (matches stock ImmVibeSPI.c when EN is pulsed
+			 * again within <10 ms of disabling).
+			 */
+			usleep_range(1000, 1100);
 			haptics->enabled = true;
 		}
 
@@ -307,6 +311,8 @@ static const struct reg_sequence drv260x_lra_init_regs[] = {
 	{ DRV260X_A_TO_V_MAX_INPUT, DRV260X_AUDIO_HAPTICS_MAX_IN_VOLT },
 	{ DRV260X_A_TO_V_MIN_OUT, DRV260X_AUDIO_HAPTICS_MIN_OUT_VOLT },
 	{ DRV260X_A_TO_V_MAX_OUT, DRV260X_AUDIO_HAPTICS_MAX_OUT_VOLT },
+	{ DRV260X_CAL_COMP, 0x06 },
+	{ DRV260X_CAL_BACK_EMF, 0xFF },
 	{ DRV260X_FEEDBACK_CTRL, DRV260X_FB_REG_LRA_MODE |
 		DRV260X_BRAKE_FACTOR_4X | DRV260X_LOOP_GAIN_MED |
 		DRV260X_BEMF_GAIN_3 },
@@ -315,7 +321,7 @@ static const struct reg_sequence drv260x_lra_init_regs[] = {
 		DRV260X_SAMP_TIME_250 | DRV260X_BLANK_TIME_150 |
 		DRV260X_IDISS_TIME_150 },
 	{ DRV260X_CTRL3, DRV260X_NG_THRESH_4 },
-	{ DRV260X_CTRL4, DRV260X_AUTOCAL_TIME_500MS },
+	{ DRV260X_CTRL4, DRV260X_AUTOCAL_TIME_1000MS },
 };
 
 static const struct reg_sequence drv260x_erm_cal_regs[] = {
@@ -363,6 +369,20 @@ static int drv260x_init(struct drv260x_data *haptics)
 			"Timed out waiting for device reset: %d\n", error);
 		return error;
 	}
+
+	/*
+	 * After DEV_RESET the chip enters standby (MODE = 0x40), where writes
+	 * to RATED_VOLT (0x16) and OD_CLAMP_VOLT (0x17) are ignored by silicon.
+	 * Exit standby first (matching stock drv2605_haptic.c and init.seq).
+	 */
+	error = regmap_write(haptics->regmap, DRV260X_MODE,
+			     DRV260X_INTERNAL_TRIGGER);
+	if (error) {
+		dev_err(&haptics->client->dev,
+			"Failed to exit standby after reset: %d\n", error);
+		return error;
+	}
+	usleep_range(2000, 3000);
 
 	error = regmap_write(haptics->regmap,
 			     DRV260X_RATED_VOLT, haptics->rated_voltage);
