@@ -1637,12 +1637,29 @@ int drm_atomic_helper_wait_for_fences(struct drm_device *dev,
 
 		/*
 		 * If waiting for fences pre-swap (ie: nonblock), userspace can
-		 * still interrupt the operation. Instead of blocking until the
-		 * timer expires, make the wait interruptible.
+		 * still interrupt the operation. Bound non-blocking post-swap
+		 * commit_tail waits to 1500 ms so a stalled userspace fence can
+		 * never permanently wedge display page flips in D-state.
 		 */
-		ret = dma_fence_wait(new_plane_state->fence, pre_swap);
-		if (ret)
-			return ret;
+		if (pre_swap) {
+			ret = dma_fence_wait(new_plane_state->fence, true);
+			if (ret)
+				return ret;
+		} else {
+			long wait_ret = dma_fence_wait_timeout(
+				new_plane_state->fence, false,
+				msecs_to_jiffies(1500));
+
+			if (wait_ret < 0)
+				return (int)wait_ret;
+			if (wait_ret == 0)
+				dev_warn_ratelimited(dev->dev,
+					"[PLANE:%d:%s] fence %s:%s seq %llu timed out after 1500ms; proceeding with flip\n",
+					plane->base.id, plane->name,
+					new_plane_state->fence->ops->get_driver_name(new_plane_state->fence),
+					new_plane_state->fence->ops->get_timeline_name(new_plane_state->fence),
+					new_plane_state->fence->seqno);
+		}
 
 		dma_fence_put(new_plane_state->fence);
 		new_plane_state->fence = NULL;

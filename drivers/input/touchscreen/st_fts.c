@@ -8,6 +8,7 @@
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
+#include <linux/m86-panel-info.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -41,15 +42,17 @@ struct m86_fts {
 	struct work_struct esd_work;
 	struct work_struct resume_work;
 	struct drm_panel_follower panel_follower;
+	struct notifier_block panel_nb;
 	enum m86_fts_power_state power_state;
 	unsigned int i2c_err_count;
+	atomic_t irq_enabled;
 	bool powered;
-	bool irq_enabled;
 	bool dpms_blanked;
 	bool pm_suspended;
 	bool dt2w_enable;
 	bool in_gesture;
 	bool irq_wake_enabled;
+	bool panel_nb_registered;
 	bool removing;
 };
 
@@ -237,6 +240,17 @@ static irqreturn_t m86_fts_irq(int irq, void *data)
 		schedule_work(&fts->esd_work);
 	return IRQ_HANDLED;
 error:
+	if (ret == -EACCES || ret == -ESHUTDOWN || READ_ONCE(fts->pm_suspended)) {
+		/*
+		 * I2C adapter is still suspended during early wakeup IRQ
+		 * replay: hold a wakeup event and mask the level IRQ until
+		 * m86_fts_pm_resume() re-enables and drains the FIFO cleanly.
+		 */
+		pm_wakeup_event(&fts->client->dev, FTS_WAKE_HOLD_MS);
+		if (atomic_xchg(&fts->irq_enabled, 0))
+			disable_irq_nosync(irq);
+		return IRQ_HANDLED;
+	}
 	m86_fts_release_all(fts);
 	input_mt_sync_frame(fts->input);
 	input_sync(fts->input);
@@ -250,18 +264,16 @@ error:
 
 static void m86_fts_irq_enable_locked(struct m86_fts *fts)
 {
-	if (!fts->irq_enabled) {
+	if (!atomic_xchg(&fts->irq_enabled, 1))
 		enable_irq(fts->client->irq);
-		fts->irq_enabled = true;
-	}
 }
 
 static void m86_fts_irq_disable_locked(struct m86_fts *fts)
 {
-	if (fts->irq_enabled) {
+	if (atomic_xchg(&fts->irq_enabled, 0))
 		disable_irq(fts->client->irq);
-		fts->irq_enabled = false;
-	}
+	else
+		synchronize_irq(fts->client->irq);
 }
 
 static int m86_fts_rails_enable_locked(struct m86_fts *fts)
@@ -559,14 +571,22 @@ static void m86_fts_update_power_locked(struct m86_fts *fts)
 			}
 			WRITE_ONCE(fts->in_gesture, false);
 			m86_fts_irq_disable_locked(fts);
-			/* Stock 3.10 fts.c: exit gesture mode cleanly via SLEEPIN + 200ms */
-			m86_fts_command(fts, 0x90);
-			msleep(200);
-			m86_fts_command(fts, 0xa1);
-			ret = m86_fts_sleep_out_locked(fts);
+			/*
+			 * Fast exit from DT2W gesture mode via soft system
+			 * reset + hardware ready handshake (~25 ms instead of
+			 * blind 200 ms SLEEPIN delay), falling back to SLEEPIN
+			 * or full power-cycle only if needed.
+			 */
+			ret = m86_fts_init_hw_locked(fts);
+			if (ret) {
+				m86_fts_command(fts, 0x90);
+				msleep(100);
+				m86_fts_command(fts, 0xa1);
+				ret = m86_fts_sleep_out_locked(fts);
+			}
 			if (ret) {
 				dev_warn(&fts->client->dev,
-					 "controller did not answer sleep-out (%d), power cycling\n",
+					 "controller did not answer gesture exit (%d), power cycling\n",
 					 ret);
 				ret = m86_fts_power_cycle_locked(fts);
 			}
@@ -651,6 +671,30 @@ static void m86_fts_resume_work(struct work_struct *work)
  * Blanking remains synchronous so touch enters DT2W/OFF before panel shutdown
  * or system suspend.
  */
+static int m86_fts_panel_early_notify(struct notifier_block *nb,
+				      unsigned long action, void *data)
+{
+	struct m86_fts *fts = container_of(nb, struct m86_fts, panel_nb);
+
+	if (action == M86_PANEL_EVENT_EARLY_PREPARE) {
+		mutex_lock(&fts->lock);
+		fts->dpms_blanked = false;
+		if (!fts->removing && !fts->pm_suspended)
+			queue_work(system_highpri_wq, &fts->resume_work);
+		mutex_unlock(&fts->lock);
+	} else if (action == M86_PANEL_EVENT_PREPARE_ABORT) {
+		mutex_lock(&fts->lock);
+		fts->dpms_blanked = true;
+		mutex_unlock(&fts->lock);
+		cancel_work_sync(&fts->resume_work);
+		mutex_lock(&fts->lock);
+		if (!fts->removing && !fts->pm_suspended)
+			m86_fts_update_power_locked(fts);
+		mutex_unlock(&fts->lock);
+	}
+	return NOTIFY_OK;
+}
+
 static int m86_fts_panel_prepared(struct drm_panel_follower *follower)
 {
 	struct m86_fts *fts = container_of(follower, struct m86_fts,
@@ -703,6 +747,13 @@ static int m86_fts_pm_suspend(struct device *dev)
 
 	mutex_lock(&fts->lock);
 	m86_fts_update_power_locked(fts);
+	/*
+	 * Always mask the level-triggered handler across system suspend while
+	 * enable_irq_wake() keeps EINT wakeup armed, so a DT2W IRQ during s2ram
+	 * wakes the SoC without firing m86_fts_irq() before parent hsi2c_18
+	 * resumes.
+	 */
+	m86_fts_irq_disable_locked(fts);
 	mutex_unlock(&fts->lock);
 	return 0;
 }
@@ -717,10 +768,13 @@ static int m86_fts_pm_resume(struct device *dev)
 	mutex_lock(&fts->lock);
 	fts->pm_suspended = false;
 	if (!fts->removing) {
-		if (!fts->dpms_blanked)
+		if (!fts->dpms_blanked) {
 			queue_work(system_highpri_wq, &fts->resume_work);
-		else
+		} else {
 			m86_fts_update_power_locked(fts);
+			if (fts->power_state == FTS_POWER_GESTURE)
+				m86_fts_irq_enable_locked(fts);
+		}
 	}
 	mutex_unlock(&fts->lock);
 	return 0;
@@ -732,6 +786,11 @@ static void m86_fts_disable(void *data)
 {
 	struct m86_fts *fts = data;
 	const u8 disable[] = { 0xb6, 0x00, 0x1c, 0x00 };
+
+	if (fts->panel_nb_registered) {
+		m86_panel_unregister_notifier(&fts->panel_nb);
+		fts->panel_nb_registered = false;
+	}
 
 	mutex_lock(&fts->lock);
 	fts->removing = true;
@@ -872,6 +931,9 @@ static int m86_fts_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, ret, "cannot add sysfs group\n");
 	if (!drm_is_panel_follower(&client->dev))
 		return 0;
+	fts->panel_nb.notifier_call = m86_fts_panel_early_notify;
+	if (!m86_panel_register_notifier(&fts->panel_nb))
+		fts->panel_nb_registered = true;
 	fts->panel_follower.funcs = &m86_fts_panel_follower_funcs;
 	ret = devm_drm_panel_add_follower(&client->dev, &fts->panel_follower);
 	if (ret)

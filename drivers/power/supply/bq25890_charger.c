@@ -1233,13 +1233,13 @@ static void bq25890_m86_poll(struct work_struct *work)
 		} else if (temp.intval > 450) {
 			bq->m86_temp_tripped = true;
 		}
+		terminate = capacity.intval >= 100;
 		enable = present.intval && online.intval && temp.intval >= 0 && !bq->m86_temp_tripped &&
 			 voltage.intval >= 2500000 && voltage.intval <= 4500000 &&
-			 capacity.intval < 100 && !terminate && !bq->m86_inhibit_charge;
+			 !bq->m86_inhibit_charge;
 		charge = bq25890_m86_charge_current(cell.strval, temp.intval, voltage.intval);
 		if (temp.intval >= 420)
 			charge = min(charge, 1000000);
-		terminate = capacity.intval == 100;
 	}
 	if (!enable) {
 		if (bq->m86_ico_stage != 0)

@@ -15,12 +15,25 @@
 #include <drm/drm_panel.h>
 
 static atomic_t m86_panel_glass_state = ATOMIC_INIT(-ENODEV);
+static BLOCKING_NOTIFIER_HEAD(m86_panel_notifier_list);
 
 int m86_panel_is_white_glass(void)
 {
 	return atomic_read(&m86_panel_glass_state);
 }
 EXPORT_SYMBOL_GPL(m86_panel_is_white_glass);
+
+int m86_panel_register_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&m86_panel_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(m86_panel_register_notifier);
+
+int m86_panel_unregister_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&m86_panel_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(m86_panel_unregister_notifier);
 
 #define S6E3FA3_NORMAL_MAX_BRIGHTNESS	255
 #define S6E3FA3_HBM_MAX_BRIGHTNESS	300
@@ -161,6 +174,9 @@ static int m86_prepare(struct drm_panel *panel)
 		mutex_unlock(&p->lock);
 		return ret;
 	}
+	/* Kick touchscreen wake in parallel with ~155 ms OLED reset + sleep-out. */
+	blocking_notifier_call_chain(&m86_panel_notifier_list,
+				     M86_PANEL_EVENT_EARLY_PREPARE, NULL);
 	gpiod_set_value_cansleep(p->reset, 0);
 	usleep_range(5000, 6000);
 	gpiod_set_value_cansleep(p->reset, 1);
@@ -218,6 +234,8 @@ fail:
 	gpiod_set_value_cansleep(p->reset, 1);
 	regulator_bulk_disable(2, p->supplies);
 	mutex_unlock(&p->lock);
+	blocking_notifier_call_chain(&m86_panel_notifier_list,
+				     M86_PANEL_EVENT_PREPARE_ABORT, NULL);
 	return ret;
 }
 
