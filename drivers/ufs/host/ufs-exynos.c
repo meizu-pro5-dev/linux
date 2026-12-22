@@ -16,6 +16,7 @@
 #include <linux/of_address.h>
 #include <linux/mfd/syscon.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-samsung-ufs.h>
 #include <linux/interconnect.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -202,6 +203,14 @@ static int exynos7_ufs_drv_init(struct device *dev, struct exynos_ufs *ufs)
 	 */
 	ufs->hba->rpm_lvl = UFS_PM_LVL_2;
 	ufs->hba->spm_lvl = UFS_PM_LVL_5;
+
+	/*
+	 * Active-mode Hibern8 during idle clock gating (without preceding SSU)
+	 * matches stock Exynos 7420 kernels and is unaffected by the post-SSU
+	 * Hibern8 timeout on KLUBG4G1BD.
+	 */
+	ufs->hba->caps |= UFSHCD_CAP_CLK_GATING |
+			  UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
 
 	return 0;
 }
@@ -856,6 +865,8 @@ static int exynos_ufs_post_pwr_mode(struct ufs_hba *hba,
 			"SLOW", gear, lanes);
 	}
 
+	ufs->dev_req_params = *pwr_req;
+
 	dev_info(hba->dev, "Power mode changed to : %s\n", pwr_str);
 
 	return 0;
@@ -976,9 +987,31 @@ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 				   enum ufs_notify_change_status status)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	int ret;
 
 	if (!ufs)
 		return 0;
+
+	if (on && status == PRE_CHANGE) {
+		if (ufs->icc && !ufs->icc_active) {
+			icc_set_bw(ufs->icc, 800000, 800000);
+			ufs->icc_active = true;
+		}
+		ret = samsung_ufs_phy_clks_ctrl(ufs->phy, true);
+		if (ret)
+			return ret;
+		return 0;
+	}
+
+	if (!on && status == POST_CHANGE) {
+		if (!ufshcd_is_link_active(hba))
+			samsung_ufs_phy_clks_ctrl(ufs->phy, false);
+		if (ufs->icc && ufs->icc_active) {
+			icc_set_bw(ufs->icc, 0, 0);
+			ufs->icc_active = false;
+		}
+		return 0;
+	}
 
 	/*
 	 * The internal clock controls live in the HCI. Touch them only while
@@ -993,10 +1026,17 @@ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 			exynos_ufs_disable_auto_ctrl_hcc(ufs);
 		exynos_ufs_ungate_clks(ufs);
 	} else if (!on && status == PRE_CHANGE) {
-		/* Access HCI registers before the core disables the APB clock. */
-		exynos_ufs_gate_clks(ufs);
-		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
-			exynos_ufs_enable_auto_ctrl_hcc(ufs);
+		/*
+		 * If the link is already in Hibern8, exynos_ufs_post_hibern8()
+		 * already gated internal clocks and enabled auto HCC control.
+		 * Skip redundant HCI MMIO while HCI_CORECLK_CTRL_EN is set.
+		 */
+		if (!ufshcd_is_link_hibern8(hba)) {
+			/* Access HCI registers before the core disables the APB clock. */
+			exynos_ufs_gate_clks(ufs);
+			if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
+				exynos_ufs_enable_auto_ctrl_hcc(ufs);
+		}
 	}
 
 	return 0;
@@ -1227,6 +1267,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 		ret = 0;
 	} else if (ufs->icc) {
 		icc_set_bw(ufs->icc, 800000, 800000);
+		ufs->icc_active = true;
 		dev_info(dev, "ICC bandwidth path registered (800000 kBps)\n");
 	}
 
@@ -1437,8 +1478,10 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (!ufshcd_is_link_active(hba))
 		phy_power_off(ufs->phy);
 
-	if (ufs->icc)
+	if (ufs->icc && ufs->icc_active) {
 		icc_set_bw(ufs->icc, 0, 0);
+		ufs->icc_active = false;
+	}
 
 	return 0;
 }
@@ -1448,8 +1491,10 @@ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 	int ret;
 
-	if (ufs->icc)
+	if (ufs->icc && !ufs->icc_active) {
 		icc_set_bw(ufs->icc, 800000, 800000);
+		ufs->icc_active = true;
+	}
 
 	if (!ufshcd_is_link_active(hba)) {
 		ret = phy_power_on(ufs->phy);
@@ -1676,6 +1721,8 @@ static int exynos_ufs_probe(struct platform_device *pdev)
 
 		hba->rpm_lvl = UFS_PM_LVL_2;
 		hba->spm_lvl = UFS_PM_LVL_5;
+		if (ufshcd_is_clkgating_allowed(hba))
+			ufshcd_clkgate_delay_set(dev, 50);
 	}
 
 	return 0;
@@ -1755,6 +1802,7 @@ static const struct exynos_ufs_drv_data exynos_ufs_drvs = {
 				  UFSHCI_QUIRK_BROKEN_HCE |
 				  UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR |
 				  UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
+				  UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8 |
 				  UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL |
 				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING |
 				  UFSHCD_QUIRK_SKIP_H8_ON_LINK_OFF,

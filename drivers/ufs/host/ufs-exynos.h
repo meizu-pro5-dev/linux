@@ -214,6 +214,7 @@ struct exynos_ufs {
 	struct regmap *sysreg;
 	u32 shareability_reg_offset;
 	struct icc_path *icc;
+	bool icc_active;
 
 	u32 opts;
 #define EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL		BIT(0)

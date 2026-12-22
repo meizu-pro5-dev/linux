@@ -125,6 +125,7 @@ struct samsung_ufs_phy {
 	u8 lane_cnt;
 	int ufs_phy_state;
 	enum phy_mode mode;
+	bool clks_enabled;
 };
 
 static inline struct samsung_ufs_phy *get_samsung_ufs_phy(struct phy *phy)

@@ -16,6 +16,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-samsung-ufs.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -161,14 +162,18 @@ static int samsung_ufs_phy_init(struct phy *phy)
 static int samsung_ufs_phy_power_on(struct phy *phy)
 {
 	struct samsung_ufs_phy *ss_phy = get_samsung_ufs_phy(phy);
-	int ret;
+	int ret = 0;
 
 	samsung_ufs_phy_ctrl_isol(ss_phy, false);
 
-	ret = clk_bulk_prepare_enable(ss_phy->drvdata->num_clks, ss_phy->clks);
-	if (ret) {
-		dev_err(ss_phy->dev, "failed to enable ufs phy clocks\n");
-		return ret;
+	if (!ss_phy->clks_enabled) {
+		ret = clk_bulk_prepare_enable(ss_phy->drvdata->num_clks,
+					      ss_phy->clks);
+		if (ret) {
+			dev_err(ss_phy->dev, "failed to enable ufs phy clocks\n");
+			return ret;
+		}
+		ss_phy->clks_enabled = true;
 	}
 
 	if (ss_phy->ufs_phy_state == CFG_PRE_INIT) {
@@ -184,7 +189,11 @@ static int samsung_ufs_phy_power_off(struct phy *phy)
 {
 	struct samsung_ufs_phy *ss_phy = get_samsung_ufs_phy(phy);
 
-	clk_bulk_disable_unprepare(ss_phy->drvdata->num_clks, ss_phy->clks);
+	if (ss_phy->clks_enabled) {
+		clk_bulk_disable_unprepare(ss_phy->drvdata->num_clks,
+					   ss_phy->clks);
+		ss_phy->clks_enabled = false;
+	}
 
 	samsung_ufs_phy_ctrl_isol(ss_phy, true);
 
@@ -222,6 +231,48 @@ static const struct phy_ops samsung_ufs_phy_ops = {
 	.set_mode	= samsung_ufs_phy_set_mode,
 	.owner          = THIS_MODULE,
 };
+
+int samsung_ufs_phy_clks_ctrl(struct phy *phy, bool enable)
+{
+	struct samsung_ufs_phy *ss_phy;
+	int ret = 0;
+
+	if (!phy)
+		return 0;
+
+	mutex_lock(&phy->mutex);
+	if (phy->ops != &samsung_ufs_phy_ops)
+		goto out;
+
+	ss_phy = get_samsung_ufs_phy(phy);
+	if (!ss_phy)
+		goto out;
+
+	if (enable) {
+		/* Never enable clocks while PMU PHY isolation is asserted. */
+		if (phy->power_count > 0 && !ss_phy->clks_enabled) {
+			ret = clk_bulk_prepare_enable(ss_phy->drvdata->num_clks,
+						      ss_phy->clks);
+			if (ret)
+				dev_err(ss_phy->dev,
+					"failed to enable ufs phy clocks: %d\n",
+					ret);
+			else
+				ss_phy->clks_enabled = true;
+		}
+	} else {
+		if (ss_phy->clks_enabled) {
+			clk_bulk_disable_unprepare(ss_phy->drvdata->num_clks,
+						   ss_phy->clks);
+			ss_phy->clks_enabled = false;
+		}
+	}
+
+out:
+	mutex_unlock(&phy->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(samsung_ufs_phy_clks_ctrl);
 
 static const struct of_device_id samsung_ufs_phy_match[];
 
