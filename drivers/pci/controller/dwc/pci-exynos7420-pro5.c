@@ -16,6 +16,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pinctrl/consumer.h>
@@ -42,6 +43,7 @@
 #define PCIE_ELBI_RDLH_LINKUP		0x074
 #define PCIE_LTSSM_STATE_MASK		0x1f
 #define PCIE_LTSSM_L0			0x0d
+#define PCIE_LTSSM_L1_IDLE		0x14
 #define PCIE_LTSSM_L2_IDLE		0x15
 #define PCIE_PM_DSTATE			0x088
 #define PCIE_PM_DSTATE_MASK		0x7
@@ -50,6 +52,23 @@
 #define PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
 #define PCIE_PCS_GLOBAL_RESET		0x130
 #define PCIE_PMA_INIT_RESET		0x134
+
+/* DesignWare Port Logic L1 substate registers (stock Exynos 7420 ch1) */
+#define PCIE_AUX_CLK_FREQ_OFF		0xB40
+#define PCIE_AUX_CLK_FREQ_24MHZ		0x18
+#define PCIE_L1_SUBSTATES_OFF		0xB44
+#define PCIE_L1_SUBSTATES_7420_CH1	0xD2
+
+/* L1 PM Substates timing & LTR parameters (PCIe r5.0 + stock BCM43455) */
+#define PRO5_L1SS_TCOMMON_32US		(0x20U << 8)
+#define PRO5_L1SS_TCOMMON_10US		(0x0AU << 8)
+#define PRO5_L1SS_TPOWERON_130US	0x69U
+#define PRO5_L1SS_LTR_TH_172US		((2U << 29) | (0xA8U << 16))
+#define PRO5_L1SS_ENABLE_ALL		(PCI_L1SS_CTL1_PCIPM_L1_2 | \
+					 PCI_L1SS_CTL1_PCIPM_L1_1 | \
+					 PCI_L1SS_CTL1_ASPM_L1_2 | \
+					 PCI_L1SS_CTL1_ASPM_L1_1)
+#define PRO5_EP_LTR_MAX_LAT		0x10031003U
 
 /* PMU channel-1 PHY isolation */
 #define PCIE_PMU_WIFI1_PHY_CONTROL	0x71c
@@ -68,6 +87,10 @@ static unsigned int retrain_tries = 10;
 module_param(retrain_tries, uint, 0644);
 MODULE_PARM_DESC(retrain_tries, "link training attempts after sleep");
 
+static bool l1ss_enable = true;
+module_param(l1ss_enable, bool, 0644);
+MODULE_PARM_DESC(l1ss_enable, "enable ASPM L1, L1.2 (L1SS), LTR and CLKPM");
+
 struct pro5_pcie {
 	struct dw_pcie pci;
 	void __iomem *elbi, *phy, *pcs;
@@ -77,11 +100,14 @@ struct pro5_pcie {
 	struct gpio_desc *perst, *reg_on;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_default, *pins_reset;
+	struct pci_dev *rc_dev, *ep_dev;
+	struct mutex l1ss_lock;
 	raw_spinlock_t l1_lock;
 	unsigned int l1_depth;
 	bool powered;
 	bool asleep;
 	bool msi_installed;
+	bool l1ss_active;
 };
 
 static const char * const pro5_clock_names[] = {
@@ -430,6 +456,214 @@ static void pro5_power_off(void *data)
 	clk_bulk_disable_unprepare(10, p->clks);
 }
 
+static void pro5_pcie_program_pl_l1ss(struct pro5_pcie *p)
+{
+	dw_pcie_writel_dbi(&p->pci, PCIE_AUX_CLK_FREQ_OFF,
+			   PCIE_AUX_CLK_FREQ_24MHZ);
+	dw_pcie_writel_dbi(&p->pci, PCIE_L1_SUBSTATES_OFF,
+			   PCIE_L1_SUBSTATES_7420_CH1);
+}
+
+static void pro5_pci_clear_and_set_dword(struct pci_dev *dev, int pos,
+					 u32 clear, u32 set)
+{
+	u32 val;
+
+	if (pci_read_config_dword(dev, pos, &val))
+		return;
+	val &= ~clear;
+	val |= set;
+	pci_write_config_dword(dev, pos, val);
+}
+
+static int pro5_pcie_config_l1ss(struct pro5_pcie *p, bool enable)
+{
+	struct pci_dev *rc, *ep;
+	int rc_l1ss, ep_l1ss, ep_ltr;
+	u32 clr_mask;
+
+	mutex_lock(&p->l1ss_lock);
+	rc = p->rc_dev;
+	ep = p->ep_dev;
+	if (!p->powered || !rc || !ep) {
+		mutex_unlock(&p->l1ss_lock);
+		return -ENODEV;
+	}
+
+	rc_l1ss = pci_find_ext_capability(rc, PCI_EXT_CAP_ID_L1SS);
+	ep_l1ss = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_L1SS);
+	ep_ltr = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_LTR);
+	if (!rc_l1ss || !ep_l1ss) {
+		mutex_unlock(&p->l1ss_lock);
+		return -EOPNOTSUPP;
+	}
+
+	pro5_l1_exit_get(p);
+
+	/* Always disable ASPM L1/CLKPM and L1SS first (EP -> RC). */
+	pcie_capability_clear_word(ep, PCI_EXP_LNKCTL,
+				   PCI_EXP_LNKCTL_ASPMC |
+				   PCI_EXP_LNKCTL_CLKREQ_EN);
+	pcie_capability_clear_word(rc, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
+	pro5_pci_clear_and_set_dword(ep, ep_l1ss + PCI_L1SS_CTL1,
+				     PRO5_L1SS_ENABLE_ALL, 0);
+	pro5_pci_clear_and_set_dword(rc, rc_l1ss + PCI_L1SS_CTL1,
+				     PRO5_L1SS_ENABLE_ALL, 0);
+
+	if (!enable) {
+		pro5_l1_exit_put(p);
+		p->l1ss_active = false;
+		mutex_unlock(&p->l1ss_lock);
+		dev_info(p->pci.dev, "disabled ASPM L1/L1SS/CLKPM\n");
+		return 0;
+	}
+
+	pro5_pcie_program_pl_l1ss(p);
+
+	if (ep_ltr)
+		pci_write_config_dword(ep, ep_ltr + PCI_LTR_MAX_SNOOP_LAT,
+				       PRO5_EP_LTR_MAX_LAT);
+
+	/* Enable LTR upstream-then-downstream before enabling L1.2. */
+	pcie_capability_set_word(rc, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_LTR_EN);
+	pcie_capability_set_word(ep, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_LTR_EN);
+
+	pci_write_config_dword(rc, rc_l1ss + PCI_L1SS_CTL2,
+			       PRO5_L1SS_TPOWERON_130US);
+	pci_write_config_dword(ep, ep_l1ss + PCI_L1SS_CTL2,
+			       PRO5_L1SS_TPOWERON_130US);
+
+	clr_mask = PCI_L1SS_CTL1_CM_RESTORE_TIME |
+		   PCI_L1SS_CTL1_LTR_L12_TH_VALUE |
+		   PCI_L1SS_CTL1_LTR_L12_TH_SCALE |
+		   PRO5_L1SS_ENABLE_ALL;
+
+	/* Enable L1SS upstream (RC) then downstream (EP). */
+	pro5_pci_clear_and_set_dword(rc, rc_l1ss + PCI_L1SS_CTL1, clr_mask,
+				     PRO5_L1SS_TCOMMON_32US |
+				     PRO5_L1SS_LTR_TH_172US |
+				     PRO5_L1SS_ENABLE_ALL);
+	pro5_pci_clear_and_set_dword(ep, ep_l1ss + PCI_L1SS_CTL1, clr_mask,
+				     PRO5_L1SS_TCOMMON_10US |
+				     PRO5_L1SS_LTR_TH_172US |
+				     PRO5_L1SS_ENABLE_ALL);
+
+	/* Enable ASPM L1 + CCC on RC, then CLKPM + CCC + ASPM L1 on EP. */
+	pcie_capability_clear_and_set_word(rc, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPMC,
+					   PCI_EXP_LNKCTL_CCC |
+					   PCI_EXP_LNKCTL_ASPM_L1);
+	pcie_capability_clear_and_set_word(ep, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPMC,
+					   PCI_EXP_LNKCTL_CLKREQ_EN |
+					   PCI_EXP_LNKCTL_CCC |
+					   PCI_EXP_LNKCTL_ASPM_L1);
+
+	pro5_l1_exit_put(p);
+	p->l1ss_active = true;
+	mutex_unlock(&p->l1ss_lock);
+	dev_info(p->pci.dev, "enabled ASPM L1 + L1.2 (L1SS) + LTR + CLKPM\n");
+	return 0;
+}
+
+static ssize_t l1ss_enable_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", p->l1ss_active ? 1 : 0);
+}
+
+static ssize_t l1ss_enable_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	l1ss_enable = val;
+	ret = pro5_pcie_config_l1ss(p, val);
+	if (ret)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR_RW(l1ss_enable);
+
+static ssize_t link_debug_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+	u32 ltssm, dstate, aux_clk = 0, pl_l1ss = 0;
+	u16 rc_lnkctl = 0, rc_devctl2 = 0, ep_lnkctl = 0, ep_devctl2 = 0;
+	u32 rc_ctl1 = 0, rc_ctl2 = 0, ep_ctl1 = 0, ep_ctl2 = 0, ep_ltr_val = 0;
+	int rc_l1ss, ep_l1ss, ep_ltr;
+
+	mutex_lock(&p->l1ss_lock);
+	if (!p->powered) {
+		mutex_unlock(&p->l1ss_lock);
+		return sysfs_emit(buf, "powered=0\n");
+	}
+
+	/* Sample ELBI LTSSM/PM_DSTATE before any DBI/config read wakes L1.2. */
+	ltssm = readl(p->elbi + PCIE_ELBI_RDLH_LINKUP) & PCIE_LTSSM_STATE_MASK;
+	dstate = readl(p->elbi + PCIE_PM_DSTATE) & PCIE_PM_DSTATE_MASK;
+
+	pro5_l1_exit_get(p);
+	aux_clk = dw_pcie_readl_dbi(&p->pci, PCIE_AUX_CLK_FREQ_OFF);
+	pl_l1ss = dw_pcie_readl_dbi(&p->pci, PCIE_L1_SUBSTATES_OFF);
+	if (p->rc_dev) {
+		pcie_capability_read_word(p->rc_dev, PCI_EXP_LNKCTL, &rc_lnkctl);
+		pcie_capability_read_word(p->rc_dev, PCI_EXP_DEVCTL2, &rc_devctl2);
+		rc_l1ss = pci_find_ext_capability(p->rc_dev, PCI_EXT_CAP_ID_L1SS);
+		if (rc_l1ss) {
+			pci_read_config_dword(p->rc_dev, rc_l1ss + PCI_L1SS_CTL1,
+					      &rc_ctl1);
+			pci_read_config_dword(p->rc_dev, rc_l1ss + PCI_L1SS_CTL2,
+					      &rc_ctl2);
+		}
+	}
+	if (p->ep_dev) {
+		pcie_capability_read_word(p->ep_dev, PCI_EXP_LNKCTL, &ep_lnkctl);
+		pcie_capability_read_word(p->ep_dev, PCI_EXP_DEVCTL2, &ep_devctl2);
+		ep_ltr = pci_find_ext_capability(p->ep_dev, PCI_EXT_CAP_ID_LTR);
+		if (ep_ltr)
+			pci_read_config_dword(p->ep_dev,
+					      ep_ltr + PCI_LTR_MAX_SNOOP_LAT,
+					      &ep_ltr_val);
+		ep_l1ss = pci_find_ext_capability(p->ep_dev, PCI_EXT_CAP_ID_L1SS);
+		if (ep_l1ss) {
+			pci_read_config_dword(p->ep_dev, ep_l1ss + PCI_L1SS_CTL1,
+					      &ep_ctl1);
+			pci_read_config_dword(p->ep_dev, ep_l1ss + PCI_L1SS_CTL2,
+					      &ep_ctl2);
+		}
+	}
+	pro5_l1_exit_put(p);
+	mutex_unlock(&p->l1ss_lock);
+
+	return sysfs_emit(buf,
+		"LTSSM=0x%02x DSTATE=D%u l1ss_active=%d\n"
+		"RC: 0xB40=0x%02x 0xB44=0x%02x LNKCTL=0x%04x DEVCTL2=0x%04x L1SS_CTL1=0x%08x L1SS_CTL2=0x%08x\n"
+		"EP: LNKCTL=0x%04x DEVCTL2=0x%04x LTR=0x%08x L1SS_CTL1=0x%08x L1SS_CTL2=0x%08x\n",
+		ltssm, dstate, p->l1ss_active ? 1 : 0,
+		aux_clk, pl_l1ss, rc_lnkctl, rc_devctl2, rc_ctl1, rc_ctl2,
+		ep_lnkctl, ep_devctl2, ep_ltr_val, ep_ctl1, ep_ctl2);
+}
+static DEVICE_ATTR_RO(link_debug);
+
+static struct attribute *pro5_pcie_attrs[] = {
+	&dev_attr_l1ss_enable.attr,
+	&dev_attr_link_debug.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(pro5_pcie);
+
 static int pro5_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -449,6 +683,7 @@ static int pro5_probe(struct platform_device *pdev)
 	p->pci.dev = dev;
 	p->pci.ops = &pro5_ops;
 	p->pci.pp.ops = &pro5_host_ops;
+	mutex_init(&p->l1ss_lock);
 	raw_spin_lock_init(&p->l1_lock);
 	platform_set_drvdata(pdev, p);
 	if (!IS_ENABLED(CONFIG_PCI_MSI))
@@ -572,6 +807,17 @@ static int pro5_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (p->pci.pp.bridge && p->pci.pp.bridge->bus) {
+		p->rc_dev = pci_get_slot(p->pci.pp.bridge->bus, 0);
+		if (p->rc_dev && p->rc_dev->subordinate)
+			p->ep_dev = pci_get_slot(p->rc_dev->subordinate, 0);
+	}
+	if (l1ss_enable && p->rc_dev && p->ep_dev) {
+		ret = pro5_pcie_config_l1ss(p, true);
+		if (ret)
+			dev_warn(dev, "failed to enable ASPM L1/L1SS: %d\n", ret);
+	}
+
 	return 0;
 }
 
@@ -579,6 +825,10 @@ static int pro5_remove(struct platform_device *pdev)
 {
 	struct pro5_pcie *p = platform_get_drvdata(pdev);
 
+	pci_dev_put(p->ep_dev);
+	pci_dev_put(p->rc_dev);
+	p->ep_dev = NULL;
+	p->rc_dev = NULL;
 	dw_pcie_host_deinit(&p->pci.pp);
 	return 0;
 }
@@ -703,6 +953,7 @@ static int pro5_pcie_retrain(struct pro5_pcie *p)
 				 i + 1, ret);
 			continue;
 		}
+		pro5_pcie_program_pl_l1ss(p);
 
 		cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 		if (cap) {
@@ -800,7 +1051,22 @@ static int pro5_pcie_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int pro5_pcie_resume(struct device *dev)
+{
+	struct pro5_pcie *p = dev_get_drvdata(dev);
+
+	if ((l1ss_enable || p->l1ss_active) && pro5_link_up(&p->pci)) {
+		int ret = pro5_pcie_config_l1ss(p, true);
+
+		if (ret)
+			dev_warn(dev, "failed to restore ASPM L1/L1SS after resume: %d\n",
+				 ret);
+	}
+	return 0;
+}
+
 static const struct dev_pm_ops pro5_pcie_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(NULL, pro5_pcie_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(pro5_pcie_suspend_noirq,
 				  pro5_pcie_resume_noirq)
 };
@@ -817,6 +1083,7 @@ static struct platform_driver pro5_driver = {
 		.name = "exynos7420-pro5-pcie-enumeration",
 		.of_match_table = pro5_match,
 		.pm = &pro5_pcie_pm_ops,
+		.dev_groups = pro5_pcie_groups,
 	},
 };
 static void quirk_pro5_bcm43455_skip_bus_pm(struct pci_dev *pdev)
