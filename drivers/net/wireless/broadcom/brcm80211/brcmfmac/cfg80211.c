@@ -87,8 +87,23 @@
 
 #define BRCMF_ND_INFO_TIMEOUT		msecs_to_jiffies(2000)
 
+#define BRCMF_PS_MIN_TIMEOUT_MS		10
+#define BRCMF_PS_DEFAULT_TIMEOUT_MS	100
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
 #define BRCMF_PM_SYNC_DELAY_MS		8000
+
+static unsigned int brcmf_pm2_sleep_ret = BRCMF_PS_DEFAULT_TIMEOUT_MS;
+module_param_named(pm2_sleep_ret, brcmf_pm2_sleep_ret, uint, 0644);
+MODULE_PARM_DESC(pm2_sleep_ret,
+		 "PM2 (PM_FAST) return-to-sleep timeout in ms (10..2000)");
+
+static u32 brcmf_clamp_pm2_sleep_ret(s32 timeout)
+{
+	u32 val = timeout < 0 ? brcmf_pm2_sleep_ret : (u32)timeout;
+
+	return clamp_t(u32, val, BRCMF_PS_MIN_TIMEOUT_MS,
+		       BRCMF_PS_MAX_TIMEOUT_MS);
+}
 
 /* Dump obss definitions */
 #define ACS_MSRMNT_DELAY		80
@@ -3408,7 +3423,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	}
 
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
-				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
+				      brcmf_clamp_pm2_sleep_ret(timeout));
 	if (err)
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
 
@@ -3444,6 +3459,14 @@ static void brcmf_cfg80211_pm_sync_work(struct work_struct *work)
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm);
 	if (err)
 		bphy_err(cfg->pub, "post-join PM sync error (%d)\n", err);
+	else if (pm == PM_FAST) {
+		err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+					      brcmf_clamp_pm2_sleep_ret(-1));
+		if (err)
+			bphy_err(cfg->pub,
+				 "post-join pm2_sleep_ret sync error (%d)\n",
+				 err);
+	}
 }
 
 static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
@@ -4323,6 +4346,103 @@ static int brcmf_suspend_pkt_filter(struct brcmf_if *ifp, bool enable)
 					BRCMF_SUSPEND_PKT_FILTER_ID);
 	return err;
 }
+
+static struct brcmf_if *
+brcmf_pm_get_ifp(struct device *dev, struct brcmf_cfg80211_info **out_cfg)
+{
+	struct wiphy *wiphy = container_of(dev, struct wiphy, dev);
+	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+	struct brcmf_if *ifp;
+
+	if (!cfg || !cfg->pub || !cfg->pub->bus_if ||
+	    cfg->pub->bus_if->state != BRCMF_BUS_UP)
+		return NULL;
+	ifp = brcmf_get_ifp(cfg->pub, 0);
+	if (!ifp)
+		return NULL;
+	if (out_cfg)
+		*out_cfg = cfg;
+	return ifp;
+}
+
+static int brcmf_pm_fmt_cmd(char *buf, int len, struct brcmf_if *ifp,
+			    const char *label, u32 cmd)
+{
+	u32 val = 0;
+	bool old_fwerr = ifp->fwil_fwerr;
+	int err;
+
+	ifp->fwil_fwerr = true;
+	err = brcmf_fil_cmd_int_get(ifp, cmd, &val);
+	ifp->fwil_fwerr = old_fwerr;
+	if (err)
+		return sysfs_emit_at(buf, len, "%s=err(%d)\n", label, err);
+	return sysfs_emit_at(buf, len, "%s=%u\n", label, val);
+}
+
+static int brcmf_pm_fmt_iovar(char *buf, int len, struct brcmf_if *ifp,
+			      const char *name)
+{
+	u32 val = 0;
+	bool old_fwerr = ifp->fwil_fwerr;
+	int err;
+
+	ifp->fwil_fwerr = true;
+	err = brcmf_fil_iovar_int_get(ifp, name, &val);
+	ifp->fwil_fwerr = old_fwerr;
+	if (err)
+		return sysfs_emit_at(buf, len, "%s=err(%d)\n", name, err);
+	return sysfs_emit_at(buf, len, "%s=%u\n", name, val);
+}
+
+static ssize_t pm_debug_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_if *ifp;
+	int len = 0;
+
+	ifp = brcmf_pm_get_ifp(dev, &cfg);
+	if (!ifp)
+		return sysfs_emit(buf, "bus_up=0\n");
+
+	mutex_lock(&cfg->usr_sync);
+	if (cfg->pub->bus_if->state != BRCMF_BUS_UP) {
+		mutex_unlock(&cfg->usr_sync);
+		return sysfs_emit(buf, "bus_up=0\n");
+	}
+	len += sysfs_emit_at(buf, len, "pwr_save=%d dongle_up=%d default_pm2_sleep_ret=%u\n",
+			     cfg->pwr_save ? 1 : 0, cfg->dongle_up ? 1 : 0,
+			     brcmf_pm2_sleep_ret);
+	len += brcmf_pm_fmt_cmd(buf, len, ifp, "pm", BRCMF_C_GET_PM);
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "pm2_sleep_ret");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "mpc");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "lpc");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "bcn_li_dtim");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "bcn_li_bcn");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "assoc_listen");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "roam_off");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "arp_ol");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "arpoe");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "ndoe");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "nd_ra_filter_enable");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "pkt_filter_mode");
+	len += brcmf_pm_fmt_iovar(buf, len, ifp, "allmulti");
+	len += brcmf_pm_fmt_cmd(buf, len, ifp, "bcn_prd", BRCMF_C_GET_BCNPRD);
+	len += brcmf_pm_fmt_cmd(buf, len, ifp, "dtim_prd", BRCMF_C_GET_DTIMPRD);
+	mutex_unlock(&cfg->usr_sync);
+	return len;
+}
+static DEVICE_ATTR_RO(pm_debug);
+
+static struct attribute *brcmf_pm_attrs[] = {
+	&dev_attr_pm_debug.attr,
+	NULL,
+};
+
+static const struct attribute_group brcmf_pm_attr_group = {
+	.attrs = brcmf_pm_attrs,
+};
 
 /* Listen to one beacon in up to 900 ms instead of every DTIM beacon while the
  * host sleeps, within the listen interval the association announced (the
@@ -8069,6 +8189,13 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, power_mode);
 	if (err)
 		goto default_conf_out;
+	if (power_mode == PM_FAST) {
+		int pm2_err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+						      brcmf_clamp_pm2_sleep_ret(-1));
+		if (pm2_err)
+			brcmf_dbg(INFO, "unable to set default pm2_sleep_ret (%d)\n",
+				  pm2_err);
+	}
 	brcmf_dbg(INFO, "power save set to %s\n",
 		  (power_mode ? "enabled" : "disabled"));
 
@@ -8683,6 +8810,8 @@ struct brcmf_cfg80211_info *brcmf_cfg80211_attach(struct brcmf_pub *drvr,
 		bphy_err(drvr, "Could not register wiphy device (%d)\n", err);
 		goto priv_out;
 	}
+	if (sysfs_create_group(&wiphy->dev.kobj, &brcmf_pm_attr_group))
+		bphy_err(drvr, "Could not create PM sysfs group\n");
 	brcmf_wowl_set_default(cfg);
 
 	err = brcmf_setup_wiphybands(cfg);
@@ -8763,6 +8892,7 @@ detach:
 	brcmf_btcoex_detach(cfg);
 	brcmf_p2p_detach(&cfg->p2p);
 wiphy_unreg_out:
+	sysfs_remove_group(&cfg->wiphy->dev.kobj, &brcmf_pm_attr_group);
 	wiphy_unregister(cfg->wiphy);
 priv_out:
 	wl_deinit_priv(cfg);
@@ -8781,6 +8911,7 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_pno_detach(cfg);
 	brcmf_btcoex_detach(cfg);
+	sysfs_remove_group(&cfg->wiphy->dev.kobj, &brcmf_pm_attr_group);
 	wiphy_unregister(cfg->wiphy);
 	wl_deinit_priv(cfg);
 	cancel_work_sync(&cfg->escan_timeout_work);
