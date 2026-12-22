@@ -91,6 +91,16 @@ struct drm_gem_shmem_object {
 	 * @map_wc: map object write-combined (instead of using shmem defaults).
 	 */
 	bool map_wc : 1;
+
+	/**
+	 * @pool_backed: backing pages come from the pre-zeroed shmem page pool.
+	 */
+	bool pool_backed : 1;
+
+	/**
+	 * @pool_precleaned: all pooled pages were pre-cleaned to PoC for DMA.
+	 */
+	bool pool_precleaned : 1;
 };
 
 #define to_drm_gem_shmem_obj(obj) \

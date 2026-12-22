@@ -3,14 +3,20 @@
  * Copyright 2018 Noralf Trønnes
  */
 
+#include <linux/atomic.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/export.h>
+#include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/shmem_fs.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/vmalloc.h>
-#include <linux/module.h>
+#include <linux/workqueue.h>
 
 #ifdef CONFIG_X86
 #include <asm/set_memory.h>
@@ -48,6 +54,178 @@ static const struct drm_gem_object_funcs drm_gem_shmem_funcs = {
 	.mmap = drm_gem_shmem_object_mmap,
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
+
+/*
+ * Shrinker-backed pre-zeroed & pre-cache-cleaned page pool (64 MiB cap, 32 MiB
+ * post-boot prewarm) for large (>= 128 KiB) GPU renderable / swapchain BOs.
+ * Eliminates ~25-45 ms per-buffer synchronous shmem page allocation, zeroing,
+ * and dc-civac cache-flush stalls during CreateSwapchainKHR / allocateBuffers.
+ */
+#define DRM_SHMEM_POOL_MIN_BYTES	SZ_128K
+#define DRM_SHMEM_POOL_CAP_PAGES	((64UL * SZ_1M) >> PAGE_SHIFT)
+#define DRM_SHMEM_POOL_PREWARM_PAGES	((32UL * SZ_1M) >> PAGE_SHIFT)
+
+struct drm_shmem_page_pool {
+	spinlock_t lock;
+	struct list_head ready;
+	struct list_head dirty;
+	unsigned long total_pages;
+	unsigned long ready_pages;
+	struct device *dma_dev;
+	struct work_struct zero_work;
+	struct delayed_work prewarm_work;
+	struct shrinker shrinker;
+	bool initialized;
+};
+
+static struct drm_shmem_page_pool shmem_pool;
+
+static bool drm_shmem_pool_clean_page(struct page *page, struct device *dev)
+{
+	dma_addr_t addr;
+
+	if (!dev)
+		return false;
+
+	addr = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	if (unlikely(dma_mapping_error(dev, addr)))
+		return false;
+	dma_unmap_page(dev, addr, PAGE_SIZE, DMA_BIDIRECTIONAL);
+	return true;
+}
+
+static void drm_shmem_pool_zero_work_fn(struct work_struct *work)
+{
+	unsigned long processed = 0;
+
+	for (;;) {
+		struct page *page = NULL;
+		struct device *dev;
+		bool cleaned;
+
+		spin_lock(&shmem_pool.lock);
+		if (!list_empty(&shmem_pool.dirty)) {
+			page = list_first_entry(&shmem_pool.dirty,
+						struct page, lru);
+			list_del(&page->lru);
+		}
+		dev = shmem_pool.dma_dev;
+		spin_unlock(&shmem_pool.lock);
+
+		if (!page)
+			break;
+
+		clear_highpage(page);
+		cleaned = drm_shmem_pool_clean_page(page, dev);
+		set_page_private(page, cleaned ? (unsigned long)dev : 0UL);
+
+		spin_lock(&shmem_pool.lock);
+		if (shmem_pool.total_pages > DRM_SHMEM_POOL_CAP_PAGES) {
+			shmem_pool.total_pages--;
+			spin_unlock(&shmem_pool.lock);
+			set_page_private(page, 0);
+			__free_page(page);
+		} else {
+			list_add(&page->lru, &shmem_pool.ready);
+			shmem_pool.ready_pages++;
+			spin_unlock(&shmem_pool.lock);
+		}
+
+		if ((++processed & 255UL) == 0)
+			cond_resched();
+	}
+}
+
+static void drm_shmem_pool_prewarm_work_fn(struct work_struct *work)
+{
+	gfp_t gfp = (GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN) & ~__GFP_RECLAIM;
+	unsigned long added = 0;
+
+	while (READ_ONCE(shmem_pool.total_pages) < DRM_SHMEM_POOL_PREWARM_PAGES) {
+		struct page *page = alloc_page(gfp);
+		struct device *dev;
+		bool cleaned;
+
+		if (!page)
+			break;
+
+		dev = READ_ONCE(shmem_pool.dma_dev);
+		cleaned = drm_shmem_pool_clean_page(page, dev);
+		set_page_private(page, cleaned ? (unsigned long)dev : 0UL);
+
+		spin_lock(&shmem_pool.lock);
+		if (shmem_pool.total_pages + 1 > DRM_SHMEM_POOL_CAP_PAGES) {
+			spin_unlock(&shmem_pool.lock);
+			set_page_private(page, 0);
+			__free_page(page);
+			break;
+		}
+		shmem_pool.total_pages++;
+		shmem_pool.ready_pages++;
+		list_add_tail(&page->lru, &shmem_pool.ready);
+		spin_unlock(&shmem_pool.lock);
+
+		if ((++added & 255UL) == 0)
+			cond_resched();
+	}
+}
+
+static unsigned long
+drm_shmem_pool_shrink_count(struct shrinker *shrinker, struct shrink_control *sc)
+{
+	return READ_ONCE(shmem_pool.ready_pages);
+}
+
+static unsigned long
+drm_shmem_pool_shrink_scan(struct shrinker *shrinker, struct shrink_control *sc)
+{
+	unsigned long freed = 0;
+
+	while (freed < sc->nr_to_scan) {
+		struct page *page = NULL;
+
+		spin_lock(&shmem_pool.lock);
+		if (!list_empty(&shmem_pool.ready)) {
+			page = list_first_entry(&shmem_pool.ready,
+						struct page, lru);
+			list_del(&page->lru);
+			shmem_pool.ready_pages--;
+			shmem_pool.total_pages--;
+		}
+		spin_unlock(&shmem_pool.lock);
+
+		if (!page)
+			break;
+
+		set_page_private(page, 0);
+		__free_page(page);
+		freed++;
+	}
+
+	return freed ? freed : SHRINK_STOP;
+}
+
+static int __init drm_shmem_pool_init(void)
+{
+	spin_lock_init(&shmem_pool.lock);
+	INIT_LIST_HEAD(&shmem_pool.ready);
+	INIT_LIST_HEAD(&shmem_pool.dirty);
+	INIT_WORK(&shmem_pool.zero_work, drm_shmem_pool_zero_work_fn);
+	INIT_DELAYED_WORK(&shmem_pool.prewarm_work,
+			  drm_shmem_pool_prewarm_work_fn);
+
+	shmem_pool.shrinker.count_objects = drm_shmem_pool_shrink_count;
+	shmem_pool.shrinker.scan_objects = drm_shmem_pool_shrink_scan;
+	shmem_pool.shrinker.seeks = DEFAULT_SEEKS;
+	if (register_shrinker(&shmem_pool.shrinker, "drm-shmem-pool") == 0) {
+		shmem_pool.initialized = true;
+		queue_delayed_work(system_unbound_wq,
+				   &shmem_pool.prewarm_work,
+				   msecs_to_jiffies(4500));
+	}
+	return 0;
+}
+late_initcall(drm_shmem_pool_init);
 
 static struct drm_gem_shmem_object *
 __drm_gem_shmem_create(struct drm_device *dev, size_t size, bool private)
@@ -89,6 +267,13 @@ __drm_gem_shmem_create(struct drm_device *dev, size_t size, bool private)
 		goto err_release;
 
 	INIT_LIST_HEAD(&shmem->madv_list);
+
+	if (!private && dev && dev->dev && !READ_ONCE(shmem_pool.dma_dev)) {
+		spin_lock(&shmem_pool.lock);
+		if (!shmem_pool.dma_dev)
+			shmem_pool.dma_dev = dev->dev;
+		spin_unlock(&shmem_pool.lock);
+	}
 
 	if (!private) {
 		/*
@@ -147,8 +332,10 @@ void drm_gem_shmem_free(struct drm_gem_shmem_object *shmem)
 		drm_WARN_ON(obj->dev, shmem->vmap_use_count);
 
 		if (shmem->sgt) {
+			unsigned long attrs = shmem->pool_backed ?
+					      DMA_ATTR_SKIP_CPU_SYNC : 0;
 			dma_unmap_sgtable(obj->dev->dev, shmem->sgt,
-					  DMA_BIDIRECTIONAL, 0);
+					  DMA_BIDIRECTIONAL, attrs);
 			sg_free_table(shmem->sgt);
 			kfree(shmem->sgt);
 		}
@@ -175,6 +362,61 @@ static int drm_gem_shmem_get_pages(struct drm_gem_shmem_object *shmem)
 	if (shmem->pages_use_count++ > 0)
 		return 0;
 
+	if (shmem_pool.initialized && !obj->import_attach &&
+	    obj->size >= DRM_SHMEM_POOL_MIN_BYTES) {
+		size_t npages = obj->size >> PAGE_SHIFT;
+		struct device *dev = obj->dev ? obj->dev->dev : NULL;
+		size_t got = 0, i;
+		bool all_clean = (dev != NULL);
+
+		if (dev && !READ_ONCE(shmem_pool.dma_dev)) {
+			spin_lock(&shmem_pool.lock);
+			if (!shmem_pool.dma_dev)
+				shmem_pool.dma_dev = dev;
+			spin_unlock(&shmem_pool.lock);
+		}
+
+		pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+		if (pages) {
+			spin_lock(&shmem_pool.lock);
+			while (got < npages && !list_empty(&shmem_pool.ready)) {
+				struct page *p = list_first_entry(
+					&shmem_pool.ready, struct page, lru);
+				list_del(&p->lru);
+				shmem_pool.ready_pages--;
+				shmem_pool.total_pages--;
+				if (page_private(p) != (unsigned long)dev)
+					all_clean = false;
+				set_page_private(p, 0);
+				pages[got++] = p;
+			}
+			spin_unlock(&shmem_pool.lock);
+
+			if (got < npages)
+				all_clean = false;
+
+			for (i = got; i < npages; i++) {
+				struct page *p = alloc_page(
+					GFP_HIGHUSER | __GFP_ZERO |
+					__GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+				if (unlikely(!p))
+					break;
+				pages[i] = p;
+			}
+
+			if (likely(i == npages)) {
+				shmem->pages = pages;
+				shmem->pool_backed = true;
+				shmem->pool_precleaned = all_clean;
+				return 0;
+			}
+
+			while (i > 0)
+				__free_page(pages[--i]);
+			kvfree(pages);
+		}
+	}
+
 	pages = drm_gem_get_pages(obj);
 	if (IS_ERR(pages)) {
 		drm_dbg_kms(obj->dev, "Failed to get pages (%ld)\n",
@@ -194,6 +436,8 @@ static int drm_gem_shmem_get_pages(struct drm_gem_shmem_object *shmem)
 #endif
 
 	shmem->pages = pages;
+	shmem->pool_backed = false;
+	shmem->pool_precleaned = false;
 
 	return 0;
 }
@@ -220,6 +464,38 @@ void drm_gem_shmem_put_pages(struct drm_gem_shmem_object *shmem)
 	if (shmem->map_wc)
 		set_pages_array_wb(shmem->pages, obj->size >> PAGE_SHIFT);
 #endif
+
+	if (shmem->pool_backed) {
+		size_t npages = obj->size >> PAGE_SHIFT;
+		size_t i = 0;
+		bool kick_zero = false;
+
+		spin_lock(&shmem_pool.lock);
+		while (i < npages &&
+		       shmem_pool.total_pages < DRM_SHMEM_POOL_CAP_PAGES) {
+			struct page *p = shmem->pages[i++];
+			set_page_private(p, 0);
+			list_add_tail(&p->lru, &shmem_pool.dirty);
+			shmem_pool.total_pages++;
+			kick_zero = true;
+		}
+		spin_unlock(&shmem_pool.lock);
+
+		while (i < npages) {
+			struct page *p = shmem->pages[i++];
+			set_page_private(p, 0);
+			__free_page(p);
+		}
+
+		if (kick_zero)
+			queue_work(system_unbound_wq, &shmem_pool.zero_work);
+
+		kvfree(shmem->pages);
+		shmem->pages = NULL;
+		shmem->pool_backed = false;
+		shmem->pool_precleaned = false;
+		return;
+	}
 
 	drm_gem_put_pages(obj, shmem->pages,
 			  shmem->pages_mark_dirty_on_put,
@@ -446,10 +722,19 @@ void drm_gem_shmem_purge(struct drm_gem_shmem_object *shmem)
 
 	drm_WARN_ON(obj->dev, !drm_gem_shmem_is_purgeable(shmem));
 
-	dma_unmap_sgtable(dev->dev, shmem->sgt, DMA_BIDIRECTIONAL, 0);
+	dma_unmap_sgtable(dev->dev, shmem->sgt, DMA_BIDIRECTIONAL,
+			  shmem->pool_backed ? DMA_ATTR_SKIP_CPU_SYNC : 0);
 	sg_free_table(shmem->sgt);
 	kfree(shmem->sgt);
 	shmem->sgt = NULL;
+
+	if (shmem->pool_backed) {
+		drm_gem_shmem_put_pages(shmem);
+		shmem->madv = -1;
+		drm_vma_node_unmap(&obj->vma_node, dev->anon_inode->i_mapping);
+		drm_gem_free_mmap_offset(obj);
+		return;
+	}
 
 	drm_gem_shmem_put_pages(shmem);
 
@@ -692,7 +977,10 @@ static struct sg_table *drm_gem_shmem_get_pages_sgt_locked(struct drm_gem_shmem_
 		goto err_put_pages;
 	}
 	/* Map the pages for use by the h/w. */
-	ret = dma_map_sgtable(obj->dev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	ret = dma_map_sgtable(obj->dev->dev, sgt, DMA_BIDIRECTIONAL,
+			      (shmem->pool_backed && shmem->pool_precleaned &&
+			       !obj->dev->dev->iommu_group) ?
+			      DMA_ATTR_SKIP_CPU_SYNC : 0);
 	if (ret)
 		goto err_free_sgt;
 
