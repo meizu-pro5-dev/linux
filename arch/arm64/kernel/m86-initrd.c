@@ -19,18 +19,27 @@
  */
 #define pr_fmt(fmt) "PRO5-INITRD-r3: " fmt
 
+#include <linux/async.h>
+#include <linux/blkdev.h>
+#include <linux/ctype.h>
+#include <linux/delay.h>
+#include <linux/device/driver.h>
 #include <linux/errno.h>
+#include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/libfdt.h>
 #include <linux/mm.h>
+#include <linux/pagemap.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <asm/m86-initrd.h>
 #include <asm/page.h>
 #include <asm/setup.h>
+#include <asm/unaligned.h>
 
 /* The conservative 3 GiB low map and 1 GiB high bank on 4 GiB SKUs. */
 #define M86_DRAM_START         0x40000000ULL
@@ -695,4 +704,144 @@ reject:
 		early_memunmap((void *)firmware, total);
 	pr_err("reject: %s; initrd disabled\n", reason);
 	return -EINVAL;
+}
+
+#define M86_PRIV_SLOT0_SIZE	0x400
+#define M86_PRIV_SN_LEN_OFF	0x100
+#define M86_PRIV_SN_DATA_OFF	0x102
+#define M86_PRIV_SN_MIN		4
+#define M86_PRIV_SN_MAX		64
+#define M86_PRIV_WAIT_MS	3000
+#define M86_PRIV_POLL_MS	25
+
+static bool __init m86_cmdline_has_key(const char *cmdline, const char *key)
+{
+	size_t klen = strlen(key);
+	const char *p = cmdline;
+
+	while ((p = strstr(p, key)) != NULL) {
+		if (p == cmdline || isspace((unsigned char)p[-1])) {
+			const char *val = p + klen;
+
+			if (*val && !isspace((unsigned char)*val))
+				return true;
+		}
+		p += klen;
+	}
+	return false;
+}
+
+static bool __init m86_parse_private_slot0_serial(const u8 *slot0, size_t len,
+						  char *out, size_t out_sz)
+{
+	u16 sn_len;
+	size_t i;
+
+	if (!slot0 || len < M86_PRIV_SN_DATA_OFF + M86_PRIV_SN_MIN)
+		return false;
+
+	sn_len = get_unaligned_le16(slot0 + M86_PRIV_SN_LEN_OFF);
+	if (sn_len < M86_PRIV_SN_MIN || sn_len > M86_PRIV_SN_MAX)
+		return false;
+	if (M86_PRIV_SN_DATA_OFF + sn_len > len || sn_len >= out_sz)
+		return false;
+
+	for (i = 0; i < sn_len; i++) {
+		unsigned char c = slot0[M86_PRIV_SN_DATA_OFF + i];
+
+		if (!isascii(c) || !isalnum(c))
+			return false;
+		out[i] = (char)c;
+	}
+	out[sn_len] = '\0';
+	return true;
+}
+
+static bool __init m86_read_private_serial(char *out, size_t out_sz)
+{
+	struct block_device *bdev;
+	struct page *page;
+	const void *ptr;
+	dev_t devt = 0;
+	u8 *buf;
+	int elapsed;
+	bool ok = false;
+
+	wait_for_device_probe();
+	async_synchronize_full();
+
+	for (elapsed = 0; elapsed <= M86_PRIV_WAIT_MS;
+	     elapsed += M86_PRIV_POLL_MS) {
+		if (!early_lookup_bdev("PARTLABEL=private", &devt))
+			break;
+		msleep(M86_PRIV_POLL_MS);
+	}
+	if (!devt) {
+		pr_warn("PARTLABEL=private not found after %d ms\n",
+			M86_PRIV_WAIT_MS);
+		return false;
+	}
+
+	bdev = blkdev_get_by_dev(devt, BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(bdev)) {
+		pr_warn("failed to open private bdev (%ld)\n", PTR_ERR(bdev));
+		return false;
+	}
+
+	buf = kmalloc(M86_PRIV_SLOT0_SIZE, GFP_KERNEL);
+	if (!buf) {
+		blkdev_put(bdev, NULL);
+		return false;
+	}
+
+	page = read_mapping_page(bdev->bd_inode->i_mapping, 0, NULL);
+	if (IS_ERR(page)) {
+		pr_warn("failed to read private page 0 (%ld)\n", PTR_ERR(page));
+		goto out_free;
+	}
+
+	ptr = kmap_local_page(page);
+	memcpy(buf, ptr, M86_PRIV_SLOT0_SIZE);
+	kunmap_local(ptr);
+	put_page(page);
+
+	ok = m86_parse_private_slot0_serial(buf, M86_PRIV_SLOT0_SIZE,
+					    out, out_sz);
+	if (!ok)
+		pr_warn("private slot 0 serial validation failed\n");
+
+out_free:
+	kfree(buf);
+	blkdev_put(bdev, NULL);
+	return ok;
+}
+
+void __init m86_inject_serialno_cmdline(void)
+{
+	char serial[M86_PRIV_SN_MAX + 1];
+	const char *src = "private-slot0";
+	char *new_cmdline;
+
+	if (!saved_command_line ||
+	    m86_cmdline_has_key(saved_command_line, "androidboot.serialno="))
+		return;
+
+	if (!m86_read_private_serial(serial, sizeof(serial))) {
+		strscpy(serial, "m86-android", sizeof(serial));
+		src = "fallback-default";
+	}
+
+	new_cmdline = kasprintf(GFP_KERNEL, "%s androidboot.serialno=%s",
+				saved_command_line, serial);
+	if (!new_cmdline) {
+		pr_warn("failed to allocate cmdline for androidboot.serialno\n");
+		return;
+	}
+
+	saved_command_line = new_cmdline;
+	saved_command_line_len = strlen(new_cmdline);
+	proc_cmdline_update_size();
+
+	pr_notice("injected androidboot.serialno (src=%s, len=%zu)\n",
+		  src, strlen(serial));
 }

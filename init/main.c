@@ -107,6 +107,9 @@
 #include <asm/setup.h>
 #include <asm/sections.h>
 #include <asm/cacheflush.h>
+#ifdef CONFIG_M86_BUILTIN_DTB
+#include <asm/m86-initrd.h>
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/initcall.h>
@@ -1693,6 +1696,10 @@ static noinline void __init kernel_init_freeable(void)
 
 	wait_for_initramfs();
 	console_on_rootfs();
+
+#ifdef CONFIG_M86_BUILTIN_DTB
+	m86_inject_serialno_cmdline();
+#endif
 
 	/*
 	 * check if there is an early userspace init.  If yes, let it do all
