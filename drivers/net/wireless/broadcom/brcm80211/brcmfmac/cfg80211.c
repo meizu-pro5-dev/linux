@@ -4322,8 +4322,10 @@ static int brcmf_suspend_pkt_filter(struct brcmf_if *ifp, bool enable)
 	int err;
 
 	if (!enable) {
-		brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
-					 sizeof(en));
+		err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
+					       sizeof(en));
+		if (err == -EIO || err == -ETIMEDOUT || err == -ENODEV)
+			return err;
 		return brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
 					       BRCMF_SUSPEND_PKT_FILTER_ID);
 	}
@@ -4466,33 +4468,61 @@ static u32 brcmf_suspend_bcn_li_dtim(struct brcmf_if *ifp)
 	return n > 1 ? n : 0;
 }
 
+static bool brcmf_resume_cmd_fatal(int err)
+{
+	return err == -EIO || err == -ETIMEDOUT || err == -ENODEV;
+}
+
 static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct net_device *ndev = cfg_to_ndev(cfg);
 	struct brcmf_if *ifp = netdev_priv(ndev);
+	struct brcmf_pub *drvr = cfg->pub;
+	int err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (cfg->wowl.keep_link) {
 		if (cfg->wowl.pkt_filter)
-			brcmf_suspend_pkt_filter(ifp, false);
+			err = brcmf_suspend_pkt_filter(ifp, false);
 		cfg->wowl.pkt_filter = false;
-		brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", 0);
-		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
-				      cfg->wowl.pre_pmmode);
+		if (!brcmf_resume_cmd_fatal(err))
+			err = brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", 0);
+		if (!brcmf_resume_cmd_fatal(err))
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
+						    cfg->wowl.pre_pmmode);
 		cfg->wowl.keep_link = false;
+		if (brcmf_resume_cmd_fatal(err)) {
+			bphy_err(drvr,
+				 "resume dcmd failed (%d), requesting fw reset\n",
+				 err);
+			brcmf_fw_crashed(drvr->bus_if->dev);
+			return 0;
+		}
 	}
 
 	if (cfg->wowl.active) {
 		brcmf_report_wowl_wakeind(wiphy, ifp);
-		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
-		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
-		if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND))
+		err = brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
+		if (!brcmf_resume_cmd_fatal(err))
+			err = brcmf_config_wowl_pattern(ifp, "clr", NULL, 0,
+							NULL, 0);
+		if (!brcmf_resume_cmd_fatal(err) &&
+		    !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND))
 			brcmf_configure_arp_nd_offload(ifp, true);
-		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
-				      cfg->wowl.pre_pmmode);
+		if (!brcmf_resume_cmd_fatal(err))
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM,
+						    cfg->wowl.pre_pmmode);
 		cfg->wowl.active = false;
+		if (brcmf_resume_cmd_fatal(err)) {
+			cfg->wowl.nd_enabled = false;
+			bphy_err(drvr,
+				 "resume dcmd failed (%d), requesting fw reset\n",
+				 err);
+			brcmf_fw_crashed(drvr->bus_if->dev);
+			return 0;
+		}
 		if (cfg->wowl.nd_enabled) {
 			brcmf_cfg80211_sched_scan_stop(cfg->wiphy, ifp->ndev, 0);
 			brcmf_fweh_unregister(cfg->pub, BRCMF_E_PFN_NET_FOUND);
