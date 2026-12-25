@@ -29,9 +29,11 @@
 #include <asm/unaligned.h>
 
 #include <linux/iio/buffer.h>
+#include <linux/iio/events.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
 #include <linux/iio/sysfs.h>
+#include <linux/pm_wakeup.h>
 
 /* CWMCU Registers */
 #define CWMCU_REG_SET_ENABLE		0x01
@@ -43,6 +45,8 @@
 #define CWMCU_REG_INT_STATUS		0x0f
 #define CWMCU_REG_STREAM_COUNT		0x20
 #define CWMCU_REG_STREAM_EVENT		0x21
+#define CWMCU_REG_GESTURE_COUNT		0x24
+#define CWMCU_REG_GESTURE_EVENT		0x25
 #define CWMCU_REG_HOST_STATUS		0x5b
 #define CWMCU_REG_READ_ACCEL		0x60
 #define CWMCU_REG_READ_MAG		0x61
@@ -61,6 +65,7 @@
 #define CWMCU_INT_INFO			BIT(5)
 #define CWMCU_INT_ERROR			BIT(7)
 #define CWMCU_INT_DATA_READY		BIT(1)
+#define CWMCU_INT_GESTURE		BIT(2)
 #define CWMCU_INT_BATCH_TIMEOUT		BIT(3)
 #define CWMCU_INT_BATCH_FULL		BIT(4)
 
@@ -69,6 +74,7 @@
 #define CWMCU_ID_MAG			1
 #define CWMCU_ID_GYRO			2
 #define CWMCU_ID_STEP_COUNTER		15
+#define CWMCU_ID_SIGNIFICANT_MOTION	16
 #define CWMCU_MAX_SENSORS		32
 
 /* Vendor 3.10 mx-hub.c active_set() defaults to 200ms (5 Hz) report period;
@@ -156,6 +162,8 @@ struct m86_cwmcu_data {
 	u32 mcu_error;
 	bool suspended;
 	bool stopping;
+	bool smd_enabled;
+	bool smd_irq_wake;
 	u16 sample[CWMCU_MAX_SENSORS][3];
 	u32 steps;
 	struct iio_mount_matrix orientation;
@@ -264,8 +272,9 @@ static int m86_cwmcu_end(struct m86_cwmcu_data *data, int ret)
 
 static int m86_cwmcu_enable(struct m86_cwmcu_data *data, u8 id)
 {
-	u8 rate_ms = (id == CWMCU_ID_STEP_COUNTER) ? CWMCU_DEFAULT_RATE_MS :
-						     data->rate_ms;
+	u8 rate_ms = (id == CWMCU_ID_STEP_COUNTER ||
+		      id == CWMCU_ID_SIGNIFICANT_MOTION) ?
+		     CWMCU_DEFAULT_RATE_MS : data->rate_ms;
 	u8 cmd[5] = { 0, id, rate_ms, 0, 0 };
 	bool was_enabled = !!(data->enabled_mask & BIT(id));
 	u8 list[8];
@@ -333,6 +342,53 @@ static int m86_cwmcu_disable_stream_sensors(struct m86_cwmcu_data *data)
 	return ret;
 }
 
+static void m86_cwmcu_set_smd_wake(struct m86_cwmcu_data *data, bool enable)
+{
+	if (data->client->irq <= 0 || data->smd_irq_wake == enable)
+		return;
+
+	if (enable) {
+		if (!enable_irq_wake(data->client->irq))
+			data->smd_irq_wake = true;
+		else
+			dev_warn(&data->client->dev,
+				 "failed to enable wake on irq %d\n",
+				 data->client->irq);
+	} else {
+		disable_irq_wake(data->client->irq);
+		data->smd_irq_wake = false;
+	}
+}
+
+static int m86_cwmcu_drain_gestures(struct m86_cwmcu_data *data)
+{
+	u8 count = 0, buf[9];
+	int i, ret;
+
+	ret = m86_cwmcu_read(data, CWMCU_REG_GESTURE_COUNT, &count, 1);
+	if (ret || count == 0xff)
+		return ret;
+
+	for (i = 0; i < min_t(int, count, 16); i++) {
+		ret = m86_cwmcu_read(data, CWMCU_REG_GESTURE_EVENT, buf, 9);
+		if (ret)
+			return ret;
+		if (buf[0] == CWMCU_ID_SIGNIFICANT_MOTION && data->smd_enabled) {
+			iio_push_event(data->indio_dev,
+				       IIO_UNMOD_EVENT_CODE(IIO_ACTIVITY, 0,
+							    IIO_EV_TYPE_THRESH,
+							    IIO_EV_DIR_RISING),
+				       iio_get_time_ns(data->indio_dev));
+			pm_wakeup_event(&data->client->dev, 500);
+			/* One-shot disarm matching Flyme sensors.m86.so. */
+			m86_cwmcu_disable(data, CWMCU_ID_SIGNIFICANT_MOTION);
+			data->smd_enabled = false;
+			m86_cwmcu_set_smd_wake(data, false);
+		}
+	}
+	return 0;
+}
+
 static int m86_cwmcu_status(struct m86_cwmcu_data *data)
 {
 	u8 buf[30], count;
@@ -347,6 +403,16 @@ static int m86_cwmcu_status(struct m86_cwmcu_data *data)
 		m86_cwmcu_invalidate(data);
 		data->reset_count++;
 		ret = m86_cwmcu_host_status(data, CWMCU_HOST_STATUS_RESUME);
+		if (ret)
+			return ret;
+		if (data->smd_enabled) {
+			ret = m86_cwmcu_enable(data, CWMCU_ID_SIGNIFICANT_MOTION);
+			if (ret)
+				return ret;
+		}
+	}
+	if (status & CWMCU_INT_GESTURE) {
+		ret = m86_cwmcu_drain_gestures(data);
 		if (ret)
 			return ret;
 	}
@@ -833,9 +899,10 @@ static ssize_t health_show(struct device *dev, struct device_attribute *attr,
 	ssize_t ret;
 
 	mutex_lock(&data->lock);
-	ret = sysfs_emit(buf, "enabled=%#x valid=%#x error=%d resets=%u mcu_error=%#x irq=%d\n",
+	ret = sysfs_emit(buf, "enabled=%#x valid=%#x error=%d resets=%u mcu_error=%#x irq=%d smd=%d\n",
 			 data->enabled_mask, data->valid_mask, data->last_error,
-			 data->reset_count, data->mcu_error, data->client->irq);
+			 data->reset_count, data->mcu_error, data->client->irq,
+			 data->smd_enabled ? 1 : 0);
 	mutex_unlock(&data->lock);
 	return ret;
 }
@@ -922,6 +989,14 @@ static const struct iio_chan_spec_ext_info m86_cwmcu_ext_info[] = {
 	.ext_info = m86_cwmcu_ext_info, \
 }
 
+static const struct iio_event_spec m86_cwmcu_smd_events[] = {
+	{
+		.type = IIO_EV_TYPE_THRESH,
+		.dir = IIO_EV_DIR_RISING,
+		.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+	},
+};
+
 static const struct iio_chan_spec m86_cwmcu_channels[] = {
 	CWMCU_CHANNEL_ACCEL(X, IIO_MOD_X, CWMCU_SCAN_ACCEL_X),
 	CWMCU_CHANNEL_ACCEL(Y, IIO_MOD_Y, CWMCU_SCAN_ACCEL_Y),
@@ -938,8 +1013,70 @@ static const struct iio_chan_spec m86_cwmcu_channels[] = {
 		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) | BIT(IIO_CHAN_INFO_RAW),
 		.scan_index = -1,
 	},
+	{
+		.type = IIO_ACTIVITY,
+		.address = CWMCU_ID_SIGNIFICANT_MOTION,
+		.event_spec = m86_cwmcu_smd_events,
+		.num_event_specs = ARRAY_SIZE(m86_cwmcu_smd_events),
+		.scan_index = -1,
+	},
 	IIO_CHAN_SOFT_TIMESTAMP(CWMCU_SCAN_TIMESTAMP),
 };
+
+static int m86_cwmcu_read_event_config(struct iio_dev *indio_dev,
+				       const struct iio_chan_spec *chan,
+				       enum iio_event_type type,
+				       enum iio_event_direction dir)
+{
+	struct m86_cwmcu_data *data = iio_priv(indio_dev);
+	int ret;
+
+	if (chan->type != IIO_ACTIVITY || type != IIO_EV_TYPE_THRESH ||
+	    dir != IIO_EV_DIR_RISING)
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	ret = data->smd_enabled ? 1 : 0;
+	mutex_unlock(&data->lock);
+	return ret;
+}
+
+static int m86_cwmcu_write_event_config(struct iio_dev *indio_dev,
+					const struct iio_chan_spec *chan,
+					enum iio_event_type type,
+					enum iio_event_direction dir,
+					int state)
+{
+	struct m86_cwmcu_data *data = iio_priv(indio_dev);
+	int ret = 0;
+
+	if (chan->type != IIO_ACTIVITY || type != IIO_EV_TYPE_THRESH ||
+	    dir != IIO_EV_DIR_RISING)
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	if (!!state == data->smd_enabled) {
+		mutex_unlock(&data->lock);
+		return 0;
+	}
+	ret = m86_cwmcu_begin(data);
+	if (!ret) {
+		if (state) {
+			ret = m86_cwmcu_enable(data, CWMCU_ID_SIGNIFICANT_MOTION);
+			if (!ret) {
+				data->smd_enabled = true;
+				m86_cwmcu_set_smd_wake(data, true);
+			}
+		} else {
+			ret = m86_cwmcu_disable(data, CWMCU_ID_SIGNIFICANT_MOTION);
+			data->smd_enabled = false;
+			m86_cwmcu_set_smd_wake(data, false);
+		}
+	}
+	ret = m86_cwmcu_end(data, ret);
+	mutex_unlock(&data->lock);
+	return ret;
+}
 
 static int m86_cwmcu_buffer_postenable(struct iio_dev *indio_dev)
 {
@@ -1061,6 +1198,8 @@ static const struct iio_info m86_cwmcu_info = {
 	.read_raw = m86_cwmcu_read_raw,
 	.write_raw = m86_cwmcu_write_raw,
 	.read_avail = m86_cwmcu_read_avail,
+	.read_event_config = m86_cwmcu_read_event_config,
+	.write_event_config = m86_cwmcu_write_event_config,
 	.debugfs_reg_access = m86_cwmcu_reg_access,
 	.attrs = &m86_cwmcu_attribute_group,
 };
@@ -1176,6 +1315,7 @@ init_done:
 		dev_warn(&client->dev, "Failed to set BOOTTIME clock: %d\n", ret);
 
 	/* Threaded IRQ for MCU status and streaming events */
+	device_init_wakeup(&client->dev, true);
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
 						NULL, m86_cwmcu_irq_thread,
@@ -1207,8 +1347,13 @@ static void m86_cwmcu_remove(struct i2c_client *client)
 	mutex_lock(&data->lock);
 	if (!m86_cwmcu_wake_mcu(data)) {
 		m86_cwmcu_disable_stream_sensors(data);
+		if (data->smd_enabled) {
+			m86_cwmcu_disable(data, CWMCU_ID_SIGNIFICANT_MOTION);
+			data->smd_enabled = false;
+		}
 		m86_cwmcu_host_status(data, CWMCU_HOST_STATUS_SHUTDOWN);
 	}
+	m86_cwmcu_set_smd_wake(data, false);
 	m86_cwmcu_sleep_mcu(data);
 	mutex_unlock(&data->lock);
 }
