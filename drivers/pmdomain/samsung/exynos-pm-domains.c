@@ -24,6 +24,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/soc/samsung/exynos-pm-domains.h>
 #include <linux/soc/samsung/exynos7420-tmu.h>
+#include <linux/soc/samsung/exynos7420-asv.h>
 
 struct exynos_pm_domain_config {
 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
@@ -683,12 +684,24 @@ static int exynos7420_g3d_tmu_power_on(void)
 static int exynos7420_g3d_restore_ema(void)
 {
 	void __iomem *sysreg_page = exynos7420_cached_page(0x10051224);
+	struct m86_asv_cal_info cal;
+	u32 ema = 0x11;
 
 	if (!sysreg_page)
 		return -ENOMEM;
 
-	writel_relaxed(0x31, sysreg_page + 0x224);
-	if (readl_relaxed(sysreg_page + 0x224) != 0x31)
+	/*
+	 * All G3D OPPs stay >= 700 mV on m86; program the eFuse >= 700 mV
+	 * G3D MCS/EMA code (default 0x11) instead of the < 700 mV 0x31 code.
+	 */
+	if (IS_ENABLED(CONFIG_EXYNOS_CHIPID) && !exynos7420_asv_get_cal(&cal)) {
+		ema = m86_asv_get_g3d_mcs_reg(&cal, 700000U);
+		pr_info_once("exynos-pd: pd-g3d EMA from eFuse (>=700mV) = %#x\n",
+			     ema);
+	}
+
+	writel_relaxed(ema, sysreg_page + 0x224);
+	if (readl_relaxed(sysreg_page + 0x224) != ema)
 		return -EIO;
 	return 0;
 }
