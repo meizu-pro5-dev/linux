@@ -104,6 +104,7 @@ struct es9018k2m_priv {
 	bool invert_mute_sel;
 
 	struct delayed_work discharge_work;
+	struct delayed_work poweroff_work;
 	bool discharge_pending;
 	unsigned long discharge_until;
 	bool jack_removed;
@@ -111,6 +112,7 @@ struct es9018k2m_priv {
 
 #define ES9018K2M_MUTE_VER2		5
 #define ES9018K2M_OPA_DISCHARGE_MS	300
+#define ES9018K2M_IDLE_POWEROFF_MS	1500
 #define ES9018K2M_HPDET_SETTLE_MS	100
 
 static void es9018k2m_set_mute(struct es9018k2m_priv *priv, bool muted)
@@ -403,6 +405,19 @@ static void es9018k2m_discharge_work(struct work_struct *work)
 	mutex_unlock(&priv->lock);
 }
 
+static int es9018k2m_hw_power_locked(struct es9018k2m_priv *priv, bool enable);
+
+static void es9018k2m_poweroff_work(struct work_struct *work)
+{
+	struct es9018k2m_priv *priv = container_of(work, struct es9018k2m_priv,
+						   poweroff_work.work);
+
+	mutex_lock(&priv->lock);
+	if (!priv->stream_active && !priv->manual_power && priv->power_state)
+		es9018k2m_hw_power_locked(priv, false);
+	mutex_unlock(&priv->lock);
+}
+
 /*
  * Must be called with priv->lock held.
  * Performs pop-free power-up / power-down of ES9018K2M + TI OPA1612.
@@ -560,6 +575,7 @@ static int es9018k2m_power_switch_put(struct snd_kcontrol *kcontrol,
 	bool changed = false;
 	int ret = 0;
 
+	cancel_delayed_work_sync(&priv->poweroff_work);
 	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	priv->manual_power = enable;
@@ -601,10 +617,21 @@ static int es9018k2m_path_put(struct snd_kcontrol *kcontrol,
 	bool val = !!ucontrol->value.enumerated.item[0];
 	bool changed = false;
 
+	cancel_delayed_work_sync(&priv->poweroff_work);
 	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
-	if (priv->discharge_pending)
-		es9018k2m_finish_discharge_locked(priv, !val);
+	if (val) {
+		/* Returning to Hi-Fi: cancel pending discharge without 300ms stall. */
+		priv->discharge_pending = false;
+	} else if (priv->power_state && !priv->stream_active && !priv->manual_power) {
+		/* Leaving Hi-Fi: power off and discharge asynchronously. */
+		es9018k2m_hw_power_locked(priv, false);
+		changed = true;
+	} else if (priv->discharge_pending) {
+		unsigned long rem = time_before(jiffies, priv->discharge_until) ?
+				    priv->discharge_until - jiffies : 0;
+		mod_delayed_work(system_wq, &priv->discharge_work, rem);
+	}
 	if (val != priv->out_select) {
 		es9018k2m_select_output_locked(priv, val);
 		changed = true;
@@ -733,6 +760,7 @@ static int es9018k2m_dai_startup(struct snd_pcm_substream *substream,
 	struct es9018k2m_priv *priv = snd_soc_component_get_drvdata(comp);
 	int ret = 0;
 
+	cancel_delayed_work_sync(&priv->poweroff_work);
 	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	priv->stream_active = true;
@@ -752,10 +780,18 @@ static void es9018k2m_dai_shutdown(struct snd_pcm_substream *substream,
 
 	mutex_lock(&priv->lock);
 	priv->stream_active = false;
-	if (!priv->manual_power)
-		es9018k2m_hw_power_locked(priv, false);
-	else
+	if (priv->power_state)
+		regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET,
+				   0x03, 0x03);
+	if (!priv->manual_power) {
+		if (priv->jack_removed)
+			es9018k2m_hw_power_locked(priv, false);
+		else if (priv->power_state)
+			mod_delayed_work(system_wq, &priv->poweroff_work,
+					 msecs_to_jiffies(ES9018K2M_IDLE_POWEROFF_MS));
+	} else {
 		es9018k2m_select_output_locked(priv, false);
+	}
 	mutex_unlock(&priv->lock);
 }
 
@@ -993,8 +1029,12 @@ void es9018k2m_jack_notify(struct snd_soc_component *comp,
 	if (!priv)
 		return;
 
+	cancel_delayed_work_sync(&priv->poweroff_work);
 	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
+
+	if (priv->power_state && !priv->stream_active && !priv->manual_power)
+		es9018k2m_hw_power_locked(priv, false);
 
 	switch (event) {
 	case ES9018K2M_JACK_PRE_HPDET:
@@ -1053,6 +1093,7 @@ static int es9018k2m_i2c_probe(struct i2c_client *i2c)
 	priv->dev = dev;
 	mutex_init(&priv->lock);
 	INIT_DELAYED_WORK(&priv->discharge_work, es9018k2m_discharge_work);
+	INIT_DELAYED_WORK(&priv->poweroff_work, es9018k2m_poweroff_work);
 	priv->filter_mode = 3; /* Default to Meizu Custom FIR */
 	priv->sysclk = 49152000;
 	priv->master = true;
@@ -1157,6 +1198,7 @@ static void es9018k2m_i2c_remove(struct i2c_client *i2c)
 {
 	struct es9018k2m_priv *priv = i2c_get_clientdata(i2c);
 
+	cancel_delayed_work_sync(&priv->poweroff_work);
 	cancel_delayed_work_sync(&priv->discharge_work);
 	mutex_lock(&priv->lock);
 	if (priv->power_state)
@@ -1169,6 +1211,20 @@ static void es9018k2m_i2c_remove(struct i2c_client *i2c)
 	usleep_range(1000, 1500);
 	es9018k2m_set_mute(priv, false);
 }
+
+static int es9018k2m_suspend(struct device *dev)
+{
+	struct es9018k2m_priv *priv = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&priv->poweroff_work);
+	mutex_lock(&priv->lock);
+	if (priv->power_state && !priv->stream_active && !priv->manual_power)
+		es9018k2m_hw_power_locked(priv, false);
+	mutex_unlock(&priv->lock);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(es9018k2m_pm_ops, es9018k2m_suspend, NULL);
 
 static const struct of_device_id es9018k2m_of_match[] = {
 	{ .compatible = "ess,ess9018k2m" },
@@ -1186,6 +1242,7 @@ static struct i2c_driver es9018k2m_i2c_driver = {
 	.driver = {
 		.name = "ess9018k2m",
 		.of_match_table = es9018k2m_of_match,
+		.pm = pm_sleep_ptr(&es9018k2m_pm_ops),
 	},
 	.probe = es9018k2m_i2c_probe,
 	.remove = es9018k2m_i2c_remove,

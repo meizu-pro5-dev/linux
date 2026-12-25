@@ -88,6 +88,9 @@ struct m86_machine_priv {
 	struct device *bus_dev;
 	struct dev_pm_qos_request bus_qos_req;
 	bool bus_qos_active;
+	struct device *bus_int_dev;
+	struct dev_pm_qos_request bus_int_qos_req;
+	bool bus_int_qos_active;
 	atomic_t active_streams;
 	struct mutex qos_lock; /* Protects CPU/MIF QoS request updates */
 	/* 3.5 mm jack, detected by the WM8998 JD1/MICDET accessory logic */
@@ -437,7 +440,7 @@ static void m86_audio_pm_qos_start(struct m86_machine_priv *priv)
 			priv->cpu_latency_active = true;
 		}
 
-		/* Floor bus-mif >= 416 MHz for multi-master DMA traffic. */
+		/* Floor bus-mif >= 416 MHz and bus-int >= 200 MHz for LPASS/ADMA traffic. */
 		if (!priv->bus_dev)
 			priv->bus_dev = exynos_bus_get_dev("bus-mif");
 		if (priv->bus_dev && !priv->bus_qos_active) {
@@ -447,8 +450,17 @@ static void m86_audio_pm_qos_start(struct m86_machine_priv *priv)
 			if (ret >= 0)
 				priv->bus_qos_active = true;
 		}
+		if (!priv->bus_int_dev)
+			priv->bus_int_dev = exynos_bus_get_dev("bus-int");
+		if (priv->bus_int_dev && !priv->bus_int_qos_active) {
+			int ret = exynos_bus_qos_add_request(priv->bus_int_dev,
+							     &priv->bus_int_qos_req,
+							     200000);
+			if (ret >= 0)
+				priv->bus_int_qos_active = true;
+		}
 		mutex_unlock(&priv->qos_lock);
-		pr_info("m86-audio: locked PM QoS (CPU latency 50us, bus-mif 416MHz)\n");
+		pr_info("m86-audio: locked PM QoS (CPU latency 50us, bus-mif 416MHz, bus-int 200MHz)\n");
 	}
 }
 
@@ -458,6 +470,10 @@ static void m86_audio_pm_qos_stop(struct m86_machine_priv *priv)
 
 	if (active == 0) {
 		mutex_lock(&priv->qos_lock);
+		if (priv->bus_int_qos_active) {
+			exynos_bus_qos_remove_request(&priv->bus_int_qos_req);
+			priv->bus_int_qos_active = false;
+		}
 		if (priv->bus_qos_active) {
 			exynos_bus_qos_remove_request(&priv->bus_qos_req);
 			priv->bus_qos_active = false;
@@ -1559,6 +1575,7 @@ static int m86_audio_probe(struct platform_device *pdev)
 	priv->bus_dev = exynos_bus_get_dev("bus-mif");
 	if (!priv->bus_dev)
 		priv->bus_dev = exynos_bus_get_dev(NULL);
+	priv->bus_int_dev = exynos_bus_get_dev("bus-int");
 
 	priv->cpu_np = of_parse_phandle(dev->of_node, "i2s-controller", 0);
 	if (!priv->cpu_np)
