@@ -7,6 +7,7 @@
 #include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/sysfs.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
 struct m86_gauge {
@@ -14,6 +15,11 @@ struct m86_gauge {
 	struct power_supply *psy;
 	struct delayed_work poll;
 	const char *manufacturer;
+	time64_t last_report_sec;
+	int last_cap;
+	int last_status;
+	int last_health;
+	bool has_snapshot;
 	bool suspended;
 };
 
@@ -171,11 +177,41 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 static void gauge_poll(struct work_struct *work)
 {
 	struct m86_gauge *g = container_of(to_delayed_work(work), struct m86_gauge, poll);
+	union power_supply_propval cap = {}, status = {}, health = {};
+	time64_t now;
+	bool changed = false;
+	int ret;
 
 	if (READ_ONCE(g->suspended))
 		return;
 
-	power_supply_changed(g->psy);
+	ret = m86_get(g->psy, POWER_SUPPLY_PROP_CAPACITY, &cap);
+	if (!ret)
+		ret = m86_get(g->psy, POWER_SUPPLY_PROP_STATUS, &status);
+	if (!ret)
+		ret = m86_get(g->psy, POWER_SUPPLY_PROP_HEALTH, &health);
+
+	if (READ_ONCE(g->suspended))
+		return;
+
+	now = ktime_get_boottime_seconds();
+	if (ret || !READ_ONCE(g->has_snapshot) ||
+	    cap.intval != g->last_cap ||
+	    status.intval != g->last_status ||
+	    health.intval != g->last_health ||
+	    (now - g->last_report_sec) >= 60)
+		changed = true;
+
+	if (changed) {
+		if (!ret) {
+			g->last_cap = cap.intval;
+			g->last_status = status.intval;
+			g->last_health = health.intval;
+			g->last_report_sec = now;
+			WRITE_ONCE(g->has_snapshot, true);
+		}
+		power_supply_changed(g->psy);
+	}
 	queue_delayed_work(system_power_efficient_wq, &g->poll, 5 * HZ);
 }
 
@@ -183,6 +219,7 @@ static void gauge_changed(struct power_supply *psy)
 {
 	struct m86_gauge *g = power_supply_get_drvdata(psy);
 
+	WRITE_ONCE(g->has_snapshot, false);
 	if (!READ_ONCE(g->suspended))
 		mod_delayed_work(system_power_efficient_wq, &g->poll, 0);
 }
@@ -294,9 +331,11 @@ static int m86_gauge_suspend(struct device *dev)
 static int m86_gauge_resume(struct device *dev)
 {
 	struct m86_gauge *g = dev_get_drvdata(dev);
+	bool stale = !READ_ONCE(g->has_snapshot) ||
+		     (ktime_get_boottime_seconds() - g->last_report_sec) >= 60;
 
 	WRITE_ONCE(g->suspended, false);
-	mod_delayed_work(system_power_efficient_wq, &g->poll, 0);
+	mod_delayed_work(system_power_efficient_wq, &g->poll, stale ? 0 : 5 * HZ);
 	return 0;
 }
 

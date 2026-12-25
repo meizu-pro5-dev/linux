@@ -2289,14 +2289,32 @@ static int bq25890_resume(struct device *dev)
 {
 	int ret;
 	struct bq25890_device *bq = dev_get_drvdata(dev);
+	struct bq25890_state old_state;
+	bool was_applied, state_changed, need_immediate;
 
 	mutex_lock(&bq->lock);
 
-	bq->m86_applied = false;
+	old_state = bq->state;
+	was_applied = bq->m86_applied;
 	bq->m86_suspended = false;
 	ret = bq25890_get_chip_state(bq, &bq->state);
-	if (ret < 0)
+	if (ret < 0) {
+		bq->m86_applied = false;
+		need_immediate = true;
 		goto unlock;
+	}
+
+	state_changed = !!memcmp(&old_state, &bq->state, sizeof(old_state));
+	need_immediate = !bq->m86 || state_changed || !bq->m86_applied ||
+			 !was_applied || bq->state.online ||
+			 bq->otg_vbus_enabled || bq->m86_charge_enabled;
+
+	if (bq->m86) {
+		if (need_immediate)
+			bq->m86_applied = false;
+	} else {
+		bq->m86_applied = false;
+	}
 
 	/* Re-enable ADC only if charger is plugged in (m86 uses one-shot ADC). */
 	if (!bq->m86 && bq->state.online) {
@@ -2305,14 +2323,16 @@ static int bq25890_resume(struct device *dev)
 			goto unlock;
 	}
 
-	/* signal userspace, maybe state changed while suspended */
-	power_supply_changed(bq->charger);
+	/* Skip redundant wake/uevent broadcasts when m86 resumes unchanged. */
+	if (!bq->m86 || state_changed)
+		power_supply_changed(bq->charger);
 
 unlock:
 	mutex_unlock(&bq->lock);
 
 	if (bq->m86 && !bq->m86_secondary)
-		queue_delayed_work(system_power_efficient_wq, &bq->m86_work, 0);
+		queue_delayed_work(system_power_efficient_wq, &bq->m86_work,
+				   need_immediate ? 0 : 5 * HZ);
 
 	return ret;
 }
