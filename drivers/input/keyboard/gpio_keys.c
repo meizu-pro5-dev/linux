@@ -50,6 +50,7 @@ struct gpio_button_data {
 	bool disabled;
 	bool key_pressed;
 	bool suspended;
+	atomic_t wakeup_pending;
 	bool debounce_use_hrtimer;
 };
 
@@ -135,6 +136,7 @@ static void gpio_keys_quiesce_key(void *data)
 		hrtimer_cancel(&bdata->debounce_timer);
 	else
 		cancel_delayed_work_sync(&bdata->work);
+	atomic_set(&bdata->wakeup_pending, 0);
 }
 
 /**
@@ -389,11 +391,16 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 
 static void gpio_keys_debounce_event(struct gpio_button_data *bdata)
 {
+	bool wakeup_pending = atomic_xchg(&bdata->wakeup_pending, 0) != 0;
+
 	gpio_keys_gpio_report_event(bdata);
 	input_sync(bdata->input);
 
-	if (bdata->button->wakeup)
+	if (bdata->button->wakeup) {
 		pm_relax(bdata->input->dev.parent);
+		if (wakeup_pending)
+			pm_wakeup_event(bdata->input->dev.parent, 500);
+	}
 }
 
 static void gpio_keys_gpio_work_func(struct work_struct *work)
@@ -431,7 +438,9 @@ static irqreturn_t gpio_keys_gpio_isr(int irq, void *dev_id)
 			 * already released by the time we got interrupt
 			 * handler to run.
 			 */
-			input_report_key(bdata->input, button->code, 1);
+			atomic_set(&bdata->wakeup_pending, 1);
+			input_report_key(bdata->input, *bdata->code, 1);
+			input_sync(bdata->input);
 		}
 	}
 
@@ -684,7 +693,7 @@ static void gpio_keys_report_state(struct gpio_keys_drvdata *ddata)
 
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
-		if (bdata->gpiod)
+		if (bdata->gpiod && !atomic_read(&bdata->wakeup_pending))
 			gpio_keys_gpio_report_event(bdata);
 	}
 	input_sync(input);

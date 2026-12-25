@@ -154,8 +154,9 @@
 			label = "Power";
 			linux,code = <KEY_POWER>;
 			gpios = <&gpa2 4 GPIO_ACTIVE_LOW>;
-			debounce-interval = <25>;
+			debounce-interval = <10>;
 			wakeup-source;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
 		};
 		key-volume-down {
 			label = "Volume down";
@@ -175,6 +176,7 @@
 			gpios = <&gpa3 2 GPIO_ACTIVE_LOW>;
 			debounce-interval = <10>;
 			wakeup-source;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
 		};
 		switch-lid {
 			label = "Hall Sensor";
