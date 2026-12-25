@@ -652,14 +652,30 @@ static int m86_policy_init(struct cpufreq_policy *policy)
 		 * temperature error or coordinator fault by clamping thermal cap to
 		 * the lowest safe OPP (c->opp[0].khz) instead of aborting.
 		 */
-		r = temperature(coordinator, &t, true);
-		if (coordinator->faulted || r || t >= 85000) {
-			dev_warn(coordinator->dev,
-				"cluster%u policy_init throttled: faulted=%d temp_ret=%d temp=%d mC; clamping to safe %u kHz\n",
-				i, coordinator->faulted, r, t, c->opp[0].khz);
-			c->thermal_cap = c->opp[0].khz;
+		if (READ_ONCE(coordinator->suspending)) {
+			/*
+			 * During S2R resume, pm_sleep_enable_secondary_cpus() runs
+			 * before dpm_resume() re-enables Exynos TMU banks. Use the
+			 * cached sample here; m86_pm_notify(PM_POST_SUSPEND) takes
+			 * a fresh hardware reading before clearing suspending.
+			 */
+			if (coordinator->faulted) {
+				c->thermal_cap = c->opp[0].khz;
+			} else {
+				r = m86_tmu_get_cached_temp(&t);
+				c->thermal_cap = (!r && t >= -20000 && t <= 125000) ?
+					cap_for_temp(c, i, t) : c->max_khz;
+			}
 		} else {
-			c->thermal_cap = cap_for_temp(c, i, t);
+			r = temperature(coordinator, &t, true);
+			if (coordinator->faulted || r || t >= 85000) {
+				dev_warn(coordinator->dev,
+					"cluster%u policy_init throttled: faulted=%d temp_ret=%d temp=%d mC; clamping to safe %u kHz\n",
+					i, coordinator->faulted, r, t, c->opp[0].khz);
+				c->thermal_cap = c->opp[0].khz;
+			} else {
+				c->thermal_cap = cap_for_temp(c, i, t);
+			}
 		}
 		r = verify_ema(coordinator, i, uv);
 		if (r)
@@ -1114,12 +1130,48 @@ static int m86_pm_notify(struct notifier_block *nb, unsigned long event,
 	case PM_POST_SUSPEND:
 		exynos7420_cpu_clk_invalidate();
 		if (!READ_ONCE(d->faulted)) {
+			int temp = 0;
+			unsigned int caps[2];
+			bool have_temp;
+
 			for (ci = 0; ci < 2; ci++) {
 				ret = m86_pm_call_cluster(d, ci, true);
 				if (ret && ret != -EHOSTDOWN)
 					dev_err(d->dev, "S2R resume resync failed cluster=%s ret=%d\n",
 						ci ? "apollo" : "atlas", ret);
 			}
+			/*
+			 * dpm_resume() has now re-enabled all TMU banks. Refresh
+			 * the thermal cap directly from live hardware before
+			 * lifting d->suspending so no stale 8 C hysteresis clamp
+			 * persists across resume.
+			 */
+			have_temp = (temperature(d, &temp, true) == 0);
+			mutex_lock(&d->lock);
+			for (ci = 0; ci < 2; ci++) {
+				struct m86_cluster *c = &d->cluster[ci];
+
+				caps[ci] = have_temp ? cap_for_temp(c, ci, temp)
+						     : c->thermal_cap;
+				c->thermal_cap = caps[ci];
+			}
+			mutex_unlock(&d->lock);
+			cpus_read_lock();
+			for (ci = 0; ci < 2; ci++) {
+				struct m86_cluster *c = &d->cluster[ci];
+
+				if (!c->qos_live)
+					continue;
+				arch_update_thermal_pressure(&c->cpus, caps[ci]);
+				ret = freq_qos_update_request(&c->qos, caps[ci]);
+				if (ret < 0) {
+					mutex_lock(&d->lock);
+					fail_closed(d, ret);
+					mutex_unlock(&d->lock);
+					break;
+				}
+			}
+			cpus_read_unlock();
 		}
 		WRITE_ONCE(d->suspending, false);
 		cpus_read_lock();
