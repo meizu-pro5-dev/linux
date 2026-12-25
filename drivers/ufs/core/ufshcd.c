@@ -5865,19 +5865,22 @@ out:
  * as well. This function would change the auto-bkops state based on
  * UFSHCD_CAP_KEEP_AUTO_BKOPS_ENABLED_EXCEPT_SUSPEND.
  */
-static void ufshcd_force_reset_auto_bkops(struct ufs_hba *hba)
+static int ufshcd_force_reset_auto_bkops(struct ufs_hba *hba)
 {
+	int err;
+
 	if (ufshcd_keep_autobkops_enabled_except_suspend(hba)) {
 		hba->auto_bkops_enabled = false;
 		hba->ee_ctrl_mask |= MASK_EE_URGENT_BKOPS;
-		ufshcd_enable_auto_bkops(hba);
+		err = ufshcd_enable_auto_bkops(hba);
 	} else {
 		hba->auto_bkops_enabled = true;
 		hba->ee_ctrl_mask &= ~MASK_EE_URGENT_BKOPS;
-		ufshcd_disable_auto_bkops(hba);
+		err = ufshcd_disable_auto_bkops(hba);
 	}
 	hba->urgent_bkops_lvl = BKOPS_STATUS_PERF_IMPACT;
 	hba->is_urgent_bkops_lvl_checked = false;
+	return err;
 }
 
 static inline int ufshcd_get_bkops_status(struct ufs_hba *hba, u32 *status)
@@ -8945,7 +8948,12 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 
 	/* UFS device is also active now */
 	ufshcd_set_ufs_dev_active(hba);
-	ufshcd_force_reset_auto_bkops(hba);
+	ret = ufshcd_force_reset_auto_bkops(hba);
+	if (ret == -EAGAIN || ret == -ETIMEDOUT) {
+		dev_err(hba->dev, "%s: auto bkops reset timed out (%d), retrying reset\n",
+			__func__, ret);
+		return ret;
+	}
 
 	ufshcd_set_timestamp_attr(hba);
 

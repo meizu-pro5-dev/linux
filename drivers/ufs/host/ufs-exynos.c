@@ -1307,8 +1307,12 @@ static void exynos_ufs_dev_hw_reset(struct ufs_hba *hba)
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 
 	hci_writel(ufs, 0 << 0, HCI_GPIO_OUT);
-	udelay(5);
+	(void)hci_readl(ufs, HCI_GPIO_OUT);
+	udelay(10);
 	hci_writel(ufs, 1 << 0, HCI_GPIO_OUT);
+	(void)hci_readl(ufs, HCI_GPIO_OUT);
+	/* Wait for device internal reset settle (tRST_R) before link startup. */
+	usleep_range(1000, 1100);
 }
 
 static void exynos_ufs_pre_hibern8(struct ufs_hba *hba, enum uic_cmd_dme cmd)
@@ -1669,6 +1673,21 @@ static int fsd_ufs_pre_pwr_change(struct exynos_ufs *ufs,
 	return 0;
 }
 
+static void exynos_ufs_fixup_dev_quirks(struct ufs_hba *hba)
+{
+	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+
+	/*
+	 * EXYNOS_UFS_OPT_USE_SW_HIBERN8_TIMER requires HW PA_HIBERN8TIME to
+	 * stay 0 (bypassing the broken Exynos 7420 HW Hibern8 timer while the
+	 * 3.2 ms wait is enforced in exynos_ufs_pre_hibern8()). Prevent the
+	 * generic Samsung UFS quirk from incrementing PA_HIBERN8TIME back to 1
+	 * on every boot and S2R resume.
+	 */
+	if (ufs->opts & EXYNOS_UFS_OPT_USE_SW_HIBERN8_TIMER)
+		hba->dev_quirks &= ~UFS_DEVICE_QUIRK_PA_HIBER8TIME;
+}
+
 static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
 	.name				= "exynos_ufs",
 	.init				= exynos_ufs_init,
@@ -1679,6 +1698,7 @@ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
 	.setup_xfer_req			= exynos_ufs_specify_nexus_t_xfer_req,
 	.setup_task_mgmt		= exynos_ufs_specify_nexus_t_tm_req,
 	.hibern8_notify			= exynos_ufs_hibern8_notify,
+	.fixup_dev_quirks		= exynos_ufs_fixup_dev_quirks,
 	.suspend			= exynos_ufs_suspend,
 	.resume				= exynos_ufs_resume,
 	.config_scsi_dev		= exynos_ufs_config_scsi_dev,
