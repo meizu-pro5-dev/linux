@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 /* Copyright 2019 Collabora ltd. */
+#include <linux/clk.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -1003,6 +1004,14 @@ static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
 		job_read(pfdev, JS_HEAD_LO(js)),
 		job_read(pfdev, JS_TAIL_LO(js)),
 		sched_job);
+	dev_err(pfdev->dev,
+		"gpu timeout state: clk=%lu cur_freq=%lu gpu_status=0x%x l2=0x%x shader=0x%x tiler=0x%x\n",
+		clk_get_rate(pfdev->clock),
+		READ_ONCE(pfdev->pfdevfreq.current_frequency),
+		gpu_read(pfdev, GPU_STATUS),
+		gpu_read(pfdev, L2_READY_LO),
+		gpu_read(pfdev, SHADER_READY_LO),
+		gpu_read(pfdev, TILER_READY_LO));
 
 	/* The timeout callback retains the job until reset/cleanup completes. */
 	panfrost_job_log_fault_context(pfdev, job, js);

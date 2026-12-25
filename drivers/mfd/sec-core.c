@@ -454,6 +454,24 @@ static void sec_pmic_shutdown(struct i2c_client *i2c)
 	regmap_update_bits(sec_pmic->regmap_pmic, reg, mask, 0);
 }
 
+static int sec_pmic_resume_early(struct device *dev)
+{
+	struct i2c_client *i2c = to_i2c_client(dev);
+	struct sec_pmic_dev *sec_pmic = i2c_get_clientdata(i2c);
+
+	/*
+	 * SYS_SLEEP drops PWREN and BL2/WRSTBI may reprogram S2MPS15 buck/LDO
+	 * registers before Linux resumes. Drop the sparse maple cache in
+	 * resume_early (pure RAM operation, no I2C) so every subsequent read
+	 * or update fetches real post-sleep hardware state.
+	 */
+	if (sec_pmic->device_type == S2MPS15X && sec_pmic->regmap_pmic)
+		regcache_drop_region(sec_pmic->regmap_pmic, 0,
+				     s2mps15_regmap_config.max_register);
+
+	return 0;
+}
+
 static int sec_pmic_suspend(struct device *dev)
 {
 	struct i2c_client *i2c = to_i2c_client(dev);
@@ -487,8 +505,10 @@ static int sec_pmic_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(sec_pmic_pm_ops,
-				sec_pmic_suspend, sec_pmic_resume);
+static const struct dev_pm_ops sec_pmic_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(sec_pmic_suspend, sec_pmic_resume)
+	.resume_early = pm_sleep_ptr(sec_pmic_resume_early),
+};
 
 static struct i2c_driver sec_pmic_driver = {
 	.driver = {

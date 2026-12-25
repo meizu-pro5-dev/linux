@@ -6,6 +6,7 @@
 #include <linux/bug.h>
 #include <linux/delay.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
 #include <linux/sched.h>
@@ -29,13 +30,16 @@
 
 /* The highest number of possible regulators for supported devices. */
 #define S2MPS_REGULATOR_MAX		S2MPS13_REGULATOR_MAX
+struct m86_cpu_rail_context;
 struct s2mps11_info {
 	struct mutex m86_cpu_lock;
 	u32 m86_cpu_ctrl[2];
+	struct m86_cpu_rail_context *m86_cpu_ctx[2];
 	bool m86_cpu_faulted;
 	int buck1_sel_cache;
 	int buck4_sel_cache;
 	int buck6_sel_cache;
+	int buck6_pre_sleep_sel;
 	int ldo8_ctrl_cache;
 	unsigned int buck6_ramp_delay;
 	bool buck6_normal_on;
@@ -1468,6 +1472,7 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 	s2mps11->buck1_sel_cache = -1;
 	s2mps11->buck4_sel_cache = -1;
 	s2mps11->buck6_sel_cache = -1;
+	s2mps11->buck6_pre_sleep_sel = -1;
 	s2mps11->ldo8_ctrl_cache = -1;
 	s2mps11->dev_type = platform_get_device_id(pdev)->driver_data;
 	switch (s2mps11->dev_type) {
@@ -1680,6 +1685,7 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 				ctx->info = s2mps11;
 				ctx->index = idx;
 				config.driver_data = ctx;
+				s2mps11->m86_cpu_ctx[idx] = ctx;
 				s2mps11->m86_cpu_ctrl[idx] = ctrl;
 				cpu_desc->ops = &m86_cpu_buck_active_ops;
 				dev_info(&pdev->dev,
@@ -1730,6 +1736,120 @@ out:
 
 	return ret;
 }
+
+static int s2mps11_pmic_suspend(struct device *dev)
+{
+	struct s2mps11_info *s2mps11 = dev_get_drvdata(dev);
+
+	if (s2mps11 && s2mps11->dev_type == S2MPS15X)
+		s2mps11->buck6_pre_sleep_sel =
+			READ_ONCE(s2mps11->buck6_sel_cache);
+
+	return 0;
+}
+
+static int s2mps11_pmic_resume_early(struct device *dev)
+{
+	struct s2mps11_info *s2mps11 = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (!s2mps11 || s2mps11->dev_type != S2MPS15X)
+		return 0;
+
+	WRITE_ONCE(s2mps11->buck1_sel_cache, -1);
+	WRITE_ONCE(s2mps11->buck4_sel_cache, -1);
+	WRITE_ONCE(s2mps11->buck6_sel_cache, -1);
+	WRITE_ONCE(s2mps11->ldo8_ctrl_cache, -1);
+
+	mutex_lock(&s2mps11->m86_cpu_lock);
+	for (i = 0; i < 2; i++) {
+		if (s2mps11->m86_cpu_ctx[i])
+			s2mps11->m86_cpu_ctx[i]->state_valid = false;
+	}
+	mutex_unlock(&s2mps11->m86_cpu_lock);
+
+	return 0;
+}
+
+static int s2mps11_pmic_resume(struct device *dev)
+{
+	struct sec_pmic_dev *iodev = dev_get_drvdata(dev->parent);
+	struct s2mps11_info *s2mps11 = dev_get_drvdata(dev);
+	unsigned int ctrl1, ctrl2, ldo10, sync, hw_sel;
+	int ret;
+
+	if (!s2mps11 || !iodev || s2mps11->dev_type != S2MPS15X ||
+	    !s2mps11->buck6_normal_on)
+		return 0;
+
+	ret = regmap_read(iodev->regmap_pmic, S2MPS15_REG_B6CTRL1, &ctrl1);
+	if (!ret)
+		ret = regmap_read(iodev->regmap_pmic, S2MPS15_REG_B6CTRL2,
+				  &ctrl2);
+	if (!ret)
+		ret = regmap_read(iodev->regmap_pmic, S2MPS15_REG_L10CTRL,
+				  &ldo10);
+	if (!ret)
+		ret = regmap_read(iodev->regmap_pmic, S2MPS15_REG_LDODSCH4,
+				  &sync);
+	if (ret) {
+		dev_warn(dev, "S2R post-sleep GPU rail read failed: %d\n", ret);
+		return 0;
+	}
+
+	hw_sel = ctrl2 & S2MPS15_BUCK_VSEL_MASK;
+	dev_info_once(dev,
+		      "S2R post-sleep GPU rails: B6CTRL1=%#x B6CTRL2=%#x (pre=%#x) L10CTRL=%#x LDODSCH4=%#x\n",
+		      ctrl1, ctrl2, s2mps11->buck6_pre_sleep_sel, ldo10, sync);
+
+	if (s2mps11->buck6_pre_sleep_sel >= 0 &&
+	    hw_sel != (unsigned int)s2mps11->buck6_pre_sleep_sel)
+		dev_info_ratelimited(dev,
+				     "S2R post-sleep BUCK6 selector drifted %#x -> %#x; cache invalidated\n",
+				     s2mps11->buck6_pre_sleep_sel, hw_sel);
+
+	if ((sync & BIT(6)) ||
+	    ((ctrl1 & 0xfe) != 0xf8 && (ctrl1 & 0xfe) != 0x78) ||
+	    (ldo10 != 0xd4 && ldo10 != 0x54)) {
+		unsigned int ldo10_mode =
+			test_bit(S2MPS15_LDO10, s2mps11->suspend_state) ?
+			S2MPS15_ENABLE_SUSPEND : S2MPS15_ENABLE_MASK;
+		unsigned int buck6_mode =
+			test_bit(S2MPS15_BUCK6, s2mps11->suspend_state) ?
+			S2MPS15_ENABLE_SUSPEND : S2MPS15_ENABLE_MASK;
+
+		dev_warn(dev,
+			 "S2R post-sleep GPU rail drift: B6CTRL1=%#x L10CTRL=%#x LDODSCH4=%#x; restoring Normal/Standby-ON\n",
+			 ctrl1, ldo10, sync);
+
+		ret = regmap_update_bits(iodev->regmap_pmic,
+					 S2MPS15_REG_L10CTRL,
+					 S2MPS15_ENABLE_MASK, ldo10_mode);
+		if (ret)
+			dev_warn(dev, "S2R LDO10 restore failed: %d\n", ret);
+		usleep_range(200, 300);
+
+		ret = regmap_update_bits(iodev->regmap_pmic,
+					 S2MPS15_REG_B6CTRL1,
+					 S2MPS15_ENABLE_MASK, buck6_mode);
+		if (ret)
+			dev_warn(dev, "S2R BUCK6 restore failed: %d\n", ret);
+		usleep_range(200, 300);
+
+		ret = regmap_update_bits(iodev->regmap_pmic,
+					 S2MPS15_REG_LDODSCH4, BIT(6), 0);
+		if (ret)
+			dev_warn(dev, "S2R LDODSCH4 restore failed: %d\n", ret);
+		usleep_range(200, 300);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops s2mps11_pmic_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(s2mps11_pmic_suspend, s2mps11_pmic_resume)
+	.resume_early = pm_sleep_ptr(s2mps11_pmic_resume_early),
+};
 
 static void s2mps11_pmic_shutdown(struct platform_device *pdev)
 {
@@ -1803,6 +1923,7 @@ MODULE_DEVICE_TABLE(platform, s2mps11_pmic_id);
 static struct platform_driver s2mps11_pmic_driver = {
 	.driver = {
 		.name = "s2mps11-pmic",
+		.pm = pm_sleep_ptr(&s2mps11_pmic_pm_ops),
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s2mps11_pmic_probe,
