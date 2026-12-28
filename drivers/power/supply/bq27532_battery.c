@@ -122,6 +122,26 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		if (v > 100)
 			return -ERANGE;
+		if (v == 0) {
+			int volt = m86_read(g, 0x08);
+			int nac = m86_read(g, 0x0c);
+			int fac = m86_read(g, 0x0e);
+			int curr = m86_read(g, 0x14);
+			int chg_ma = (curr >= 0 && (s16)curr > 0) ? (s16)curr : 0;
+			int ocv_est = volt - (chg_ma * 150) / 1000;
+
+			/*
+			 * Aged high-resistance cells can make BQ27532 collapse
+			 * RC/FCC to 0% while OCV is still well above empty.
+			 */
+			if (volt >= 3600 && ocv_est >= 3550 &&
+			    nac > 0 && fac > 0 && nac <= fac) {
+				v = clamp(nac * 100 / fac, 1, 99);
+				dev_warn_ratelimited(&g->client->dev,
+						     "BQ27532 SOC=0 lockup detected (vbat=%dmV ocv_est=%dmV nac=%d fac=%d); reporting %d%%\n",
+						     volt, ocv_est, nac, fac, v);
+			}
+		}
 		val->intval = v;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -157,13 +177,15 @@ static int m86_get(struct power_supply *psy, enum power_supply_property prop,
 		supplied = power_supply_am_i_supplied(psy);
 		if (supplied < 0)
 			supplied = 0;
-		/* Net battery current matters: USB online can still discharge. */
-		if (battery_current < -20)
-			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else if (supplied && (v & BIT(9)))
+		/* Net battery current matters, except do not flap to
+		 * Discharging while externally supplied with low-SOC flags
+		 * (SOCF/SOC1) during early boot peak draw. */
+		if (supplied && (v & BIT(9)))
 			val->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (battery_current > 20)
+		else if (battery_current > 20 || (supplied && (v & (BIT(1) | BIT(2)))))
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else if (battery_current < -20)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else
 			val->intval = supplied ? POWER_SUPPLY_STATUS_NOT_CHARGING :
 						 POWER_SUPPLY_STATUS_DISCHARGING;

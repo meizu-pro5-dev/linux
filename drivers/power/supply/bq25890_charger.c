@@ -1185,7 +1185,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 
 	mutex_lock(&bq->lock);
 	mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
-	if (bq->m86_suspended)
+	if (bq->m86_suspended || aux->m86_suspended)
 		goto out;
 	if (bq->otg_vbus_enabled) {
 		bq25890_m86_apply(aux, false, 100000, 450000, false);
@@ -1221,6 +1221,30 @@ static void bq25890_m86_poll(struct work_struct *work)
 	 * leaves the temperature hysteresis untouched. */
 	ret = bat_ret ?: src_ret;
 	if (ret) {
+		if (!src_ret && online.intval && !bq->m86_inhibit_charge && bat_ret) {
+			/*
+			 * Deep over-discharge can temporarily brown out the
+			 * fuel gauge (I2C NACK). Keep primary charging in safe
+			 * low-current mode so hardware IPRECHG (128 mA) can
+			 * revive the pack while keeping aux isolated in HiZ.
+			 */
+			if (bq->m86_ico_stage != 0)
+				bq25890_field_write(bq, F_ICO_EN, 0);
+			bq->m86_ico_stage = 0;
+			bq->m86_source_type = -1;
+			bq->m86_source_max = 0;
+			bq->m86_source_voltage = 0;
+			bq->m86_budget = 500000;
+			enable = true;
+			terminate = true;
+			charge = 450000;
+			budget = 500000;
+			aux_input = 0;
+			dev_warn_ratelimited(bq->dev,
+					     "m86 deep-discharge/gauge-unavailable fallback (bat=%d, vbat=%d): safe 500mA/450mA precharge\n",
+					     bat_ret, voltage.intval);
+			goto apply;
+		}
 		dev_warn_ratelimited(bq->dev, "m86 telemetry unavailable (battery %d, source %d); charging off\n",
 				     bat_ret, src_ret);
 	} else {
@@ -1233,7 +1257,27 @@ static void bq25890_m86_poll(struct work_struct *work)
 		} else if (temp.intval > 450) {
 			bq->m86_temp_tripped = true;
 		}
-		terminate = capacity.intval >= 100;
+		if (present.intval && online.intval && !bq->m86_inhibit_charge &&
+		    temp.intval >= 0 && !bq->m86_temp_tripped &&
+		    voltage.intval < 2500000) {
+			if (bq->m86_ico_stage != 0)
+				bq25890_field_write(bq, F_ICO_EN, 0);
+			bq->m86_ico_stage = 0;
+			bq->m86_source_type = -1;
+			bq->m86_source_max = 0;
+			bq->m86_source_voltage = 0;
+			bq->m86_budget = 500000;
+			enable = true;
+			terminate = true;
+			charge = 450000;
+			budget = 500000;
+			aux_input = 0;
+			dev_warn_ratelimited(bq->dev,
+					     "m86 deep-discharge/gauge-unavailable fallback (bat=%d, vbat=%d): safe 500mA/450mA precharge\n",
+					     bat_ret, voltage.intval);
+			goto apply;
+		}
+		terminate = capacity.intval >= 100 || voltage.intval >= 4300000;
 		enable = present.intval && online.intval && temp.intval >= 0 && !bq->m86_temp_tripped &&
 			 voltage.intval >= 2500000 && voltage.intval <= 4500000 &&
 			 !bq->m86_inhibit_charge;
@@ -2226,11 +2270,44 @@ static void bq25890_remove(struct i2c_client *client)
 	}
 }
 
+static void bq25890_m86_shutdown(struct bq25890_device *bq)
+{
+	mutex_lock(&bq->lock);
+	bq->m86_suspended = true;
+	mutex_unlock(&bq->lock);
+
+	if (!bq->m86_secondary)
+		cancel_delayed_work_sync(&bq->m86_work);
+
+	mutex_lock(&bq->lock);
+	if (bq->otg_vbus_enabled) {
+		bq25890_set_otg_cfg(bq, 0);
+		bq->otg_vbus_enabled = false;
+	}
+	/*
+	 * Match stock Flyme bq2589x_shutdown(): reset both BQ25892 chips back
+	 * to POR defaults instead of latching CHG_CFG=0 + WD=0 across poweroff.
+	 * Keep secondary isolated in HiZ, and keep primary /CE asserted so
+	 * hardware autonomous charging works even from a 0% dead battery.
+	 */
+	bq25890_chip_reset(bq);
+	if (bq->m86_secondary) {
+		regcache_drop_region(bq->rmap, 0, bq25890_regmap_config.max_register);
+		bq25890_field_write(bq, F_CHG_CFG, 0);
+		bq25890_field_write(bq, F_EN_HIZ, 1);
+		bq25890_field_write(bq, F_WD, 0);
+		gpiod_set_value_cansleep(bq->m86_ce, 0);
+	} else {
+		gpiod_set_value_cansleep(bq->m86_ce, 1);
+	}
+	mutex_unlock(&bq->lock);
+}
+
 static void bq25890_shutdown(struct i2c_client *client)
 {
 	struct bq25890_device *bq = i2c_get_clientdata(client);
 
-	if (bq->m86) { bq25890_m86_stop(bq); return; }
+	if (bq->m86) { bq25890_m86_shutdown(bq); return; }
 
 	/*
 	 * TODO this if + return should probably be removed, but that would
