@@ -6,11 +6,14 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pagemap.h>
+#include <linux/pid.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <drm/panfrost_drm.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_syncobj.h>
 #include <drm/drm_utils.h>
@@ -613,6 +616,63 @@ static const struct drm_driver panfrost_drm_driver = {
 #endif
 };
 
+static ssize_t panfrost_meminfo_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	struct drm_device *ddev;
+	struct drm_file *file;
+	ssize_t len = 0;
+
+	if (!pfdev || !pfdev->ddev)
+		return 0;
+
+	ddev = pfdev->ddev;
+	mutex_lock(&ddev->filelist_mutex);
+	list_for_each_entry(file, &ddev->filelist, lhead) {
+		struct drm_gem_object *obj;
+		u64 priv = 0, shared = 0, resident = 0;
+		pid_t pid;
+		int id;
+
+		if (len >= PAGE_SIZE - 64)
+			break;
+
+		rcu_read_lock();
+		pid = pid_nr(rcu_dereference(file->pid));
+		rcu_read_unlock();
+
+		spin_lock(&file->table_lock);
+		idr_for_each_entry(&file->object_idr, obj, id) {
+			if (obj->handle_count > 1)
+				shared += obj->size;
+			else
+				priv += obj->size;
+
+			if (obj->funcs && obj->funcs->status &&
+			    (obj->funcs->status(obj) & DRM_GEM_OBJECT_RESIDENT))
+				resident += obj->size;
+		}
+		spin_unlock(&file->table_lock);
+
+		len += sysfs_emit_at(buf, len, "%d %llu %llu %llu\n",
+				     pid, priv, shared, resident);
+	}
+	mutex_unlock(&ddev->filelist_mutex);
+
+	return len;
+}
+static DEVICE_ATTR_RO(panfrost_meminfo);
+
+static struct attribute *panfrost_meminfo_attrs[] = {
+	&dev_attr_panfrost_meminfo.attr,
+	NULL,
+};
+
+static const struct attribute_group panfrost_meminfo_group = {
+	.attrs = panfrost_meminfo_attrs,
+};
+
 static int panfrost_probe(struct platform_device *pdev)
 {
 	struct panfrost_device *pfdev;
@@ -668,6 +728,10 @@ static int panfrost_probe(struct platform_device *pdev)
 		goto err_out1;
 
 	panfrost_gem_shrinker_init(ddev);
+
+	err = devm_device_add_group(&pdev->dev, &panfrost_meminfo_group);
+	if (err)
+		dev_warn(&pdev->dev, "Failed to register panfrost_meminfo sysfs: %d\n", err);
 
 	return 0;
 
