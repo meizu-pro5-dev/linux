@@ -128,7 +128,7 @@ struct bq25890_device {
 	/* PRO 5 OEM ordinary-5V parallel charging policy. */
 	bool m86, m86_secondary, m86_charge_enabled, otg_vbus_enabled, m86_temp_tripped;
 	bool m86_terminate, m86_conv_rate, m86_applied, m86_wd_enabled, m86_suspended;
-	bool m86_inhibit_charge;
+	bool m86_inhibit_charge, m86_ir_comp;
 	int m86_input_limit, m86_charge_current, m86_source_type, m86_source_max, m86_source_voltage;
 	struct power_supply *m86_source_psy;
 	int m86_ico_stage, m86_budget;
@@ -1026,10 +1026,13 @@ static int bq25890_m86_sync_watchdog(struct bq25890_device *bq, bool enable)
 }
 
 static int bq25890_m86_apply(struct bq25890_device *bq, bool enable,
-			   int input, int charge, bool terminate)
+			   int input, int charge, bool terminate, bool ir_comp)
 {
 	bool conv_rate = enable && !bq->m86_secondary && bq->m86_ico_stage < 2;
+	bool prev_ir = bq->m86_ir_comp;
 	int ret = 0;
+
+	ir_comp = ir_comp && enable;
 
 	/*
 	 * Avoid redundant GPIO-I2C register read-modify-writes and status reads
@@ -1040,7 +1043,8 @@ static int bq25890_m86_apply(struct bq25890_device *bq, bool enable,
 	    input == bq->m86_input_limit &&
 	    charge == bq->m86_charge_current &&
 	    terminate == bq->m86_terminate &&
-	    conv_rate == bq->m86_conv_rate)
+	    conv_rate == bq->m86_conv_rate &&
+	    ir_comp == bq->m86_ir_comp)
 		return 0;
 
 	/* CE is independent of silicon HiZ/CHG_CFG, including failed writes. */
@@ -1050,6 +1054,17 @@ static int bq25890_m86_apply(struct bq25890_device *bq, bool enable,
 		if (!ret) ret = bq25890_field_write(bq, F_FORCE_VINDPM, 1);
 		if (!ret) ret = bq25890_field_write(bq, F_VINDPM, 18);
 		if (!ret) ret = bq25890_field_write(bq, F_VREG, bq->init_data.vreg);
+	}
+	if (!ret && (!bq->m86_applied || ir_comp != bq->m86_ir_comp)) {
+		/*
+		 * Dual-only IR compensation: PRO 5 shared PCB/FPC/connector
+		 * path resistance is ~33 mOhm (~66 mOhm per chip when both
+		 * BQ25892s share current equally). 60 mOhm / 96 mV clamp stays
+		 * safely below VREG at the cell in dual mode and is cleared to
+		 * 0 in single-chip mode and near full (SOC >= 95%).
+		 */
+		ret = bq25890_field_write(bq, F_BATCMP, ir_comp ? 3 : 0);
+		if (!ret) ret = bq25890_field_write(bq, F_VCLAMP, ir_comp ? 3 : 0);
 	}
 	if (!ret) ret = bq25890_field_write(bq, F_IINLIM,
 				bq25890_find_idx(max(input, 100000), TBL_IINLIM));
@@ -1068,13 +1083,14 @@ static int bq25890_m86_apply(struct bq25890_device *bq, bool enable,
 		bq->m86_applied = true;
 		bq->m86_terminate = terminate;
 		bq->m86_conv_rate = conv_rate;
+		bq->m86_ir_comp = ir_comp;
 	}
 	gpiod_set_value_cansleep(bq->m86_ce, enable);
 	bq->force_hiz = bq->m86_secondary && !enable;
 	if (enable != bq->m86_charge_enabled || input != bq->m86_input_limit ||
-	    charge != bq->m86_charge_current) {
-		dev_info(bq->dev, "m86 OEM charge=%d input=%duA ichg=%duA secondary=%d\n",
-			 enable, input, charge, bq->m86_secondary);
+	    charge != bq->m86_charge_current || ir_comp != prev_ir) {
+		dev_info(bq->dev, "m86 OEM charge=%d input=%duA ichg=%duA ir=%d secondary=%d\n",
+			 enable, input, charge, ir_comp, bq->m86_secondary);
 		bq->m86_charge_enabled = enable;
 		bq->m86_input_limit = input;
 		bq->m86_charge_current = charge;
@@ -1108,11 +1124,12 @@ static int bq25890_m86_set_charge_inhibit(struct bq25890_device *bq,
 		if (aux) {
 			bq25890_m86_apply(aux, false, 100000,
 					  aux->m86_charge_current ?: 450000,
-					  false);
+					  false, false);
 			bq25890_m86_sync_watchdog(aux, false);
 		}
 		bq25890_m86_apply(bq, false, max(bq->m86_budget, 500000),
-				  bq->m86_charge_current ?: 450000, false);
+				  bq->m86_charge_current ?: 450000, false,
+				  false);
 		bq25890_m86_sync_watchdog(bq, false);
 	}
 
@@ -1188,7 +1205,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 	if (bq->m86_suspended || aux->m86_suspended)
 		goto out;
 	if (bq->otg_vbus_enabled) {
-		bq25890_m86_apply(aux, false, 100000, 450000, false);
+		bq25890_m86_apply(aux, false, 100000, 450000, false, false);
 		bq25890_m86_sync_watchdog(aux, false);
 		if (bq25890_field_read(bq, F_OTG_CFG) <= 0)
 			bq25890_set_otg_cfg(bq, 1);
@@ -1349,13 +1366,16 @@ static void bq25890_m86_poll(struct work_struct *work)
 		bq->m86_budget = budget;
 		bq->m86_ico_stage = 2;
 
-		if (pd_volt.intval >= 8000000 && budget >= 1000000 &&
-		    capacity.intval < 95 && temp.intval <= 420) {
+		if (capacity.intval < 95 && temp.intval <= 420 &&
+		    ((pd_volt.intval >= 8000000 && budget >= 1000000) ||
+		     budget >= 2400000)) {
 			/*
-			 * Parallel dual charging:
-			 * In OEM 3.10, both Main and Aux run up to 2.0A input limit.
-			 * Split budget evenly between Main and Aux so Main has headroom
-			 * to power VSYS while both chips deliver 2.25A+2.25A into battery.
+			 * PRO 5 PMID-cascade topology: AUX VBUS is fed from
+			 * MAIN PMID (downstream of MAIN's Q1 input-current
+			 * sense FET). MAIN IINLIM therefore limits total cable
+			 * current (I_MAIN + I_AUX), while AUX is capped at
+			 * <= budget / 2 so MAIN always retains >= half the
+			 * budget for VSYS and its own charging loop.
 			 */
 			aux_input = min(budget / 2, 1500000);
 		}
@@ -1378,8 +1398,8 @@ static void bq25890_m86_poll(struct work_struct *work)
 			goto apply;
 		}
 		if (bq->m86_ico_stage == 0 && vbus >= 19 && vbus <= 29) {
-			ret = bq25890_m86_apply(aux, false, 100000, charge, terminate);
-			if (!ret) ret = bq25890_m86_apply(bq, true, min(maximum.intval, 2000000), charge, terminate);
+			ret = bq25890_m86_apply(aux, false, 100000, charge, terminate, false);
+			if (!ret) ret = bq25890_m86_apply(bq, true, min(maximum.intval, 2000000), charge, terminate, false);
 			if (!ret) ret = bq25890_field_write(bq, F_ICO_EN, 1);
 			if (!ret) ret = bq25890_field_write(bq, F_FORCE_ICO, 1);
 			if (ret) { enable = false; goto cancel; }
@@ -1405,7 +1425,7 @@ static void bq25890_m86_poll(struct work_struct *work)
 				bq->m86_budget = 500000;
 				dev_warn(bq->dev, "m86 OEM ICO incomplete/voltage invalid; 500mA fallback\n");
 			} else {
-				if (bq25890_m86_apply(bq, true, min(maximum.intval, 2000000), charge, terminate)) {
+				if (bq25890_m86_apply(bq, true, min(maximum.intval, 2000000), charge, terminate, false)) {
 					enable = false;
 					goto cancel;
 				}
@@ -1423,29 +1443,42 @@ static void bq25890_m86_poll(struct work_struct *work)
 		 * full use main alone so parallel taper cannot mask termination. */
 		if (bq->m86_ico_stage == 2 && budget >= 1200000 &&
 		    capacity.intval < 95 && voltage.intval < 4300000)
-			aux_input = budget - 1000000;
+			aux_input = min(budget - 1000000, budget / 2);
 	} else {
 		bq->m86_ico_stage = 2;
 	}
 apply:
-	/* Quiesce aux before changing main; never exceed the measured total. */
-	if (!enable || !aux_input || aux_input != aux->m86_input_limit)
-		if (bq25890_m86_apply(aux, false, aux_input ?: 100000, charge, terminate)) enable = false;
-	if (bq25890_m86_apply(bq, enable, budget - aux_input, charge, terminate)) enable = false;
-	if (!enable)
-		bq25890_m86_apply(aux, false, 100000, charge, terminate);
-	else if (aux_input && bq25890_m86_apply(aux, true, aux_input, charge, terminate)) {
-		bq25890_m86_apply(aux, false, 100000, charge, terminate);
-		bq25890_m86_apply(bq, false, 500000, charge, terminate);
-		enable = false;
+	{
+		bool dual_ir = enable && is_pd && aux_input >= 800000;
+
+		/*
+		 * Quiesce aux before changing main whenever disabling, changing
+		 * aux's share, or lowering the shared total budget. Because AUX
+		 * VBUS hangs off MAIN PMID, MAIN receives the full total budget
+		 * (not budget - aux).
+		 */
+		if (!enable || !aux_input || aux_input != aux->m86_input_limit ||
+		    budget < bq->m86_input_limit)
+			if (bq25890_m86_apply(aux, false, aux_input ?: 100000, charge, terminate, false))
+				enable = false;
+		if (bq25890_m86_apply(bq, enable, budget, charge, terminate, dual_ir && enable))
+			enable = false;
+		if (!enable)
+			bq25890_m86_apply(aux, false, 100000, charge, terminate, false);
+		else if (aux_input && bq25890_m86_apply(aux, true, aux_input, charge, terminate, dual_ir)) {
+			bq25890_m86_apply(aux, false, 100000, charge, terminate, false);
+			bq25890_m86_apply(bq, false, 500000, charge, terminate, false);
+			enable = false;
+		}
 	}
 	if (bq25890_m86_sync_watchdog(aux, aux->m86_charge_enabled)) {
-		bq25890_m86_apply(aux, false, 100000, charge, terminate);
+		bq25890_m86_apply(aux, false, 100000, charge, terminate, false);
 		bq25890_m86_sync_watchdog(aux, false);
+		bq25890_m86_apply(bq, bq->m86_charge_enabled, budget, charge, terminate, false);
 	}
 	if (bq25890_m86_sync_watchdog(bq, bq->m86_charge_enabled)) {
-		bq25890_m86_apply(aux, false, 100000, charge, terminate);
-		bq25890_m86_apply(bq, false, 500000, charge, terminate);
+		bq25890_m86_apply(aux, false, 100000, charge, terminate, false);
+		bq25890_m86_apply(bq, false, 500000, charge, terminate, false);
 		bq25890_m86_sync_watchdog(aux, false);
 		bq25890_m86_sync_watchdog(bq, false);
 		enable = false;
@@ -1804,12 +1837,12 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 		/* Isolate aux in HIZ before enabling 5V OTG boost on main. */
 		if (aux) {
 			mutex_lock_nested(&aux->lock, SINGLE_DEPTH_NESTING);
-			bq25890_m86_apply(aux, false, 100000, 450000, false);
+			bq25890_m86_apply(aux, false, 100000, 450000, false, false);
 			bq25890_m86_sync_watchdog(aux, false);
 			mutex_unlock(&aux->lock);
 		}
 		if (bq->m86_charge_enabled)
-			bq25890_m86_apply(bq, false, 500000, 450000, false);
+			bq25890_m86_apply(bq, false, 500000, 450000, false, false);
 		bq->otg_vbus_enabled = true;
 		bq->m86_applied = false;
 		ret = bq25890_set_otg_cfg(bq, 1);
