@@ -14,6 +14,7 @@
 
 #include <linux/amba/bus.h>
 #include <linux/clk.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/init.h>
@@ -29,13 +30,25 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <linux/workqueue.h>
 
 /*
- * FPC1150B runs its SPI bus at 4.8 MHz inside TrustZone (0702.tlbin).
- * Exynos 7420 SPI4 has a fixed /2 source divider, so set SCLK_SPI4 to 9.6 MHz.
- * Driving higher clocks (e.g. 16 MHz) causes FPC_ERROR_RESET_HARDWARE.
+ * Match official Flyme 8 SPI4 source clock rate: 10.0 MHz (800 MHz bus0_pll /
+ * 80 -> 5.0 MHz SPI clock after the SPI4 internal /2 prescaler).
  */
-#define FPC_SPI_SRC_CLK_HZ	(4800000UL * 2)
+#define FPC_SPI_SRC_CLK_HZ	10000000UL
+
+/*
+ * Match official Flyme 8 fpc_irq 4-way 500 ms PM QoS boost on lock_freq:
+ * Trustonic MobiCore (mc_fastcall / 0401.tlbin) is pinned to CPU 0 (Apollo
+ * cluster0, policy0), so boosting policy0 to 1.5 GHz directly accelerates
+ * TrustZone capture qualification and template matching alongside MIF/INT.
+ */
+#define FPC_BOOST_CPU0_KHZ	1500000
+#define FPC_BOOST_CPU4_KHZ	1500000
+#define FPC_BOOST_MIF_KHZ	1552000
+#define FPC_BOOST_INT_KHZ	560000
+#define FPC_BOOST_HOLD_MS	500
 
 struct fpc1155_data {
 	struct device *dev;
@@ -55,10 +68,19 @@ struct fpc1155_data {
 	bool mback_input_enable;
 	bool mback_nav_enable;
 
-	/* Bus QoS */
-	struct device *bus_dev;
-	struct dev_pm_qos_request bus_qos_req;
-	bool bus_qos_active;
+	/* 4-way CPU + MIF + INT PM QoS boost (500 ms hold) */
+	struct device *bus_mif_dev;
+	struct device *bus_int_dev;
+	struct dev_pm_qos_request mif_qos_req;
+	struct dev_pm_qos_request int_qos_req;
+	struct freq_qos_request cpu0_qos_req;
+	struct freq_qos_request cpu4_qos_req;
+	bool mif_qos_active;
+	bool int_qos_active;
+	bool cpu0_qos_active;
+	bool cpu4_qos_active;
+	bool lock_freq_state;
+	struct delayed_work boost_work;
 };
 
 static ssize_t irq_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -208,11 +230,97 @@ out:
 }
 static DEVICE_ATTR_RW(clk_enable);
 
+static void fpc1155_boost_release_locked(struct fpc1155_data *fpc)
+{
+	if (fpc->cpu0_qos_active) {
+		freq_qos_remove_request(&fpc->cpu0_qos_req);
+		fpc->cpu0_qos_active = false;
+	}
+	if (fpc->cpu4_qos_active) {
+		freq_qos_remove_request(&fpc->cpu4_qos_req);
+		fpc->cpu4_qos_active = false;
+	}
+	if (fpc->mif_qos_active) {
+		exynos_bus_qos_remove_request(&fpc->mif_qos_req);
+		fpc->mif_qos_active = false;
+	}
+	if (fpc->int_qos_active) {
+		exynos_bus_qos_remove_request(&fpc->int_qos_req);
+		fpc->int_qos_active = false;
+	}
+}
+
+static void fpc1155_boost_work_fn(struct work_struct *work)
+{
+	struct fpc1155_data *fpc = container_of(work, struct fpc1155_data,
+						boost_work.work);
+
+	mutex_lock(&fpc->lock);
+	fpc1155_boost_release_locked(fpc);
+	mutex_unlock(&fpc->lock);
+}
+
+static void fpc1155_boost_acquire_locked(struct fpc1155_data *fpc)
+{
+	struct cpufreq_policy *policy;
+	int ret;
+
+	if (!fpc->cpu0_qos_active) {
+		policy = cpufreq_cpu_get(0);
+		if (policy) {
+			ret = freq_qos_add_request(&policy->constraints,
+						   &fpc->cpu0_qos_req,
+						   FREQ_QOS_MIN,
+						   FPC_BOOST_CPU0_KHZ);
+			cpufreq_cpu_put(policy);
+			if (ret >= 0)
+				fpc->cpu0_qos_active = true;
+		}
+	}
+	if (!fpc->cpu4_qos_active) {
+		policy = cpufreq_cpu_get(4);
+		if (policy) {
+			ret = freq_qos_add_request(&policy->constraints,
+						   &fpc->cpu4_qos_req,
+						   FREQ_QOS_MIN,
+						   FPC_BOOST_CPU4_KHZ);
+			cpufreq_cpu_put(policy);
+			if (ret >= 0)
+				fpc->cpu4_qos_active = true;
+		}
+	}
+	if (!fpc->mif_qos_active) {
+		if (!fpc->bus_mif_dev)
+			fpc->bus_mif_dev = exynos_bus_get_dev("bus-mif");
+		if (fpc->bus_mif_dev) {
+			ret = exynos_bus_qos_add_request(fpc->bus_mif_dev,
+							 &fpc->mif_qos_req,
+							 FPC_BOOST_MIF_KHZ);
+			if (ret >= 0)
+				fpc->mif_qos_active = true;
+		}
+	}
+	if (!fpc->int_qos_active) {
+		if (!fpc->bus_int_dev)
+			fpc->bus_int_dev = exynos_bus_get_dev("bus-int");
+		if (fpc->bus_int_dev) {
+			ret = exynos_bus_qos_add_request(fpc->bus_int_dev,
+							 &fpc->int_qos_req,
+							 FPC_BOOST_INT_KHZ);
+			if (ret >= 0)
+				fpc->int_qos_active = true;
+		}
+	}
+
+	mod_delayed_work(system_wq, &fpc->boost_work,
+			 msecs_to_jiffies(FPC_BOOST_HOLD_MS));
+}
+
 static ssize_t lock_freq_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct fpc1155_data *fpc = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", fpc->bus_qos_active ? 1 : 0);
+	return sysfs_emit(buf, "%d\n", fpc->lock_freq_state ? 1 : 0);
 }
 
 static ssize_t lock_freq_store(struct device *dev, struct device_attribute *attr,
@@ -229,18 +337,14 @@ static ssize_t lock_freq_store(struct device *dev, struct device_attribute *attr
 		return -EINVAL;
 
 	mutex_lock(&fpc->lock);
-	if (lock && !fpc->bus_qos_active) {
-		if (!fpc->bus_dev)
-			fpc->bus_dev = exynos_bus_get_dev("bus-mif");
-		if (fpc->bus_dev) {
-			int ret = exynos_bus_qos_add_request(fpc->bus_dev, &fpc->bus_qos_req, 800000);
-			if (ret >= 0)
-				fpc->bus_qos_active = true;
-		}
-	} else if (!lock && fpc->bus_qos_active) {
-		exynos_bus_qos_remove_request(&fpc->bus_qos_req);
-		fpc->bus_qos_active = false;
-	}
+	fpc->lock_freq_state = lock;
+	if (lock)
+		fpc1155_boost_acquire_locked(fpc);
+	/*
+	 * Match official Flyme 8 fpc_irq: "unlock" only clears lock_freq_state
+	 * and lets the 500 ms hold expire naturally so boost spans capture ->
+	 * identify -> update_template -> display unblank without dipping.
+	 */
 	mutex_unlock(&fpc->lock);
 
 	return count;
@@ -345,6 +449,7 @@ static int fpc1155_probe(struct spi_device *spi)
 
 	fpc->dev = dev;
 	mutex_init(&fpc->lock);
+	INIT_DELAYED_WORK(&fpc->boost_work, fpc1155_boost_work_fn);
 	/*
 	 * Keep raw kernel IRQ-to-KEY_BACK disabled by default once TEE Fingerprint
 	 * HAL owns /dev/uinput mBack navigation so enrollment/auth touches do not
@@ -437,7 +542,7 @@ static int fpc1155_probe(struct spi_device *spi)
 	fpc->wakeup_enabled = true;
 
 	ret = devm_request_threaded_irq(dev, fpc->irq, NULL, fpc1155_irq_thread,
-					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
 					"fpc1155-mback", fpc);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request irq\n");
@@ -451,7 +556,10 @@ static int fpc1155_suspend(struct device *dev)
 {
 	struct fpc1155_data *fpc = dev_get_drvdata(dev);
 
+	cancel_delayed_work_sync(&fpc->boost_work);
+
 	mutex_lock(&fpc->lock);
+	fpc1155_boost_release_locked(fpc);
 	if (fpc->wakeup_enabled && device_may_wakeup(dev) &&
 	    !fpc->irq_wake_enabled) {
 		if (!enable_irq_wake(fpc->irq))
@@ -481,10 +589,11 @@ static void fpc1155_remove(struct spi_device *spi)
 {
 	struct fpc1155_data *fpc = spi_get_drvdata(spi);
 
-	if (fpc->bus_qos_active) {
-		exynos_bus_qos_remove_request(&fpc->bus_qos_req);
-		fpc->bus_qos_active = false;
-	}
+	cancel_delayed_work_sync(&fpc->boost_work);
+
+	mutex_lock(&fpc->lock);
+	fpc1155_boost_release_locked(fpc);
+	mutex_unlock(&fpc->lock);
 
 	if (fpc->irq_wake_enabled) {
 		disable_irq_wake(fpc->irq);
