@@ -348,17 +348,19 @@ static unsigned int cap_for_temp(struct m86_cluster *c, unsigned int ci,
 	unsigned int cap;
 
 	/*
-	 * Gradual OPP steps matching exynos7420-opp.h so sustained camera/4K
-	 * recording steps down smoothly instead of dropping 2.1 -> 1.0 GHz at
-	 * 65 C (which collapsed 4K frame rate and caused 12 C thermal yo-yoing).
+	 * Gradual OPP safety backstop matching exynos7420-opp.h. Leave mild
+	 * warmth (< 72 C) to Pixel Thermal HAL (VIRTUAL-SKIN / cluster1-thermal
+	 * 68 C step) so 1-second burst UI/shade loads do not immediately slam
+	 * A57 to 1.7/1.4 GHz, while preserving monotonic silicon protection
+	 * well below the 85 C hot / 95 C critical hardware trips.
 	 */
-	if (temp >= 85000)
+	if (temp >= 88000)
 		return c->opp[0].khz;
-	if (temp >= 78000)
+	if (temp >= 84000)
 		cap = is_atlas ? 1000000 : 900000;
-	else if (temp >= 72000)
+	else if (temp >= 78000)
 		cap = is_atlas ? 1400000 : 1104000;
-	else if (temp >= 65000)
+	else if (temp >= 72000)
 		cap = is_atlas ? 1704000 : 1296000;
 	else
 		return c->max_khz;
@@ -668,7 +670,7 @@ static int m86_policy_init(struct cpufreq_policy *policy)
 			}
 		} else {
 			r = temperature(coordinator, &t, true);
-			if (coordinator->faulted || r || t >= 85000) {
+			if (coordinator->faulted || r || t >= 88000) {
 				dev_warn(coordinator->dev,
 					"cluster%u policy_init throttled: faulted=%d temp_ret=%d temp=%d mC; clamping to safe %u kHz\n",
 					i, coordinator->faulted, r, t, c->opp[0].khz);

@@ -782,7 +782,8 @@
 		cooling-maps {
 			map0 {
 				trip = <&apollo_alert_1>;
-				cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				/* Cap cross-throttling at state 2 (544 MHz) so CPU-only heat does not crush blurred UI composition. */
+				cooling-device = <&gpu 0 2>;
 			};
 		};
 	};
@@ -854,7 +855,8 @@
 		cooling-maps {
 			map0 {
 				trip = <&isp_alert_1>;
-				cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				/* Cap cross-throttling at state 2 (544 MHz); gpu_thermal retains full authority if GPU itself overheats. */
+				cooling-device = <&gpu 0 2>;
 			};
 		};
 	};
@@ -904,7 +906,8 @@
 	cooling-maps {
 		map0 {
 			trip = <&atlas_alert_1>;
-			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			/* Cap cross-throttling at state 2 (544 MHz) so CPU-only heat does not crush blurred UI composition. */
+			cooling-device = <&gpu 0 2>;
 		};
 	};
 };
