@@ -299,6 +299,13 @@ static int exynos_add_pcie_port(struct exynos_pcie *ep,
 		return ret;
 	}
 
+	/* Offload Wi-Fi PCIe/MSI interrupts off CPU0 onto Cortex-A53 CPU1. */
+	if (cpu_online(1)) {
+		irq_set_affinity(pp->irq, cpumask_of(1));
+		if (pp->msi_irq[0] > 0 && pp->msi_irq[0] != pp->irq)
+			irq_set_affinity(pp->msi_irq[0], cpumask_of(1));
+	}
+
 	return 0;
 }
 

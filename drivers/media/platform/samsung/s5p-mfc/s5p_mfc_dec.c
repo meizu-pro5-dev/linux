@@ -1079,6 +1079,8 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 		if (ctx->state >= MFCINST_HEAD_PARSED) {
 			if (*buf_count < ctx->pb_count)
 				*buf_count = ctx->pb_count;
+			if (*buf_count > ctx->pb_count + MFC_MAX_EXTRA_DPB)
+				*buf_count = ctx->pb_count + MFC_MAX_EXTRA_DPB;
 		} else {
 			if (*buf_count < 1)
 				*buf_count = 1;

@@ -2387,7 +2387,7 @@ static int pl330_get_current_xferred_count(struct dma_pl330_chan *pch,
 	struct pl330_thread *thrd = pch->thread;
 	struct pl330_dmac *pl330 = pch->dmac;
 	void __iomem *regs = thrd->dmac->base;
-	u32 val, addr;
+	u32 val, addr, diff;
 
 	pm_runtime_get_sync(pl330->ddma.dev);
 	val = addr = 0;
@@ -2401,11 +2401,18 @@ static int pl330_get_current_xferred_count(struct dma_pl330_chan *pch,
 	pm_runtime_mark_last_busy(pch->dmac->ddma.dev);
 	pm_runtime_put_autosuspend(pl330->ddma.dev);
 
-	/* If DMAMOV hasn't finished yet, SAR/DAR can be zero */
+	/*
+	 * If DMAMOV hasn't finished yet, SAR/DAR can be zero or still hold
+	 * the previous period's address across a cyclic buffer transition.
+	 */
 	if (!val)
 		return 0;
 
-	return val - addr;
+	diff = val - addr;
+	if (diff > desc->bytes_requested)
+		return 0;
+
+	return diff;
 }
 
 static enum dma_status
@@ -2417,6 +2424,7 @@ pl330_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
 	struct dma_pl330_desc *desc, *running = NULL, *last_enq = NULL;
 	struct dma_pl330_chan *pch = to_pchan(chan);
 	unsigned int transferred, residual = 0;
+	unsigned int prev_cycle_bytes = 0;
 
 	ret = dma_cookie_status(chan, cookie, txstate);
 
@@ -2454,6 +2462,20 @@ pl330_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
 			transferred = 0;
 		residual += desc->bytes_requested - transferred;
 		if (desc->txd.cookie == cookie) {
+			/*
+			 * For cyclic DMA, when the tail descriptor finishes in
+			 * pl330_update() before pl330_tasklet() recycles it to
+			 * the tail of work_list, the channel is still running
+			 * on the new cycle; keep DMA_IN_PROGRESS and fold the
+			 * completed previous-cycle descriptors into the new
+			 * cycle's residual instead of snapping pos to 0.
+			 */
+			if (pch->cyclic && desc->status == DONE) {
+				residual = prev_cycle_bytes +
+					   desc->bytes_requested;
+				ret = DMA_IN_PROGRESS;
+				continue;
+			}
 			switch (desc->status) {
 			case DONE:
 				ret = DMA_COMPLETE;
@@ -2470,8 +2492,11 @@ pl330_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
 			}
 			break;
 		}
-		if (desc->last)
+		prev_cycle_bytes += desc->bytes_requested;
+		if (desc->last) {
 			residual = 0;
+			prev_cycle_bytes = 0;
+		}
 	}
 	spin_unlock(&pch->thread->dmac->lock);
 	spin_unlock_irqrestore(&pch->lock, flags);
@@ -3116,6 +3141,13 @@ pl330_probe(struct amba_device *adev, const struct amba_id *id)
 					       dev_name(&adev->dev), pl330);
 			if (ret)
 				return ret;
+			/*
+			 * Pin LPASS Audio ADMA (0x11420000) off CPU0 onto
+			 * Cortex-A53 CPU2 so audio period IRQs/tasklets avoid
+			 * PMIC I2C, CWMCU, DECON, and Wi-Fi contention.
+			 */
+			if (adev->res.start == 0x11420000 && cpu_online(2))
+				irq_set_affinity(irq, cpumask_of(2));
 		} else {
 			break;
 		}
