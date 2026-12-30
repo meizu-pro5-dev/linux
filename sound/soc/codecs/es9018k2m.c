@@ -902,7 +902,8 @@ static int es9018k2m_set_dai_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 					ES9018K2M_W_MODE_CONTROL;
 
 	mutex_lock(&priv->lock);
-	regmap_update_bits(priv->regmap, mode_reg, 0x80, iface);
+	/* Match vendor es9018k2m.c: write full mode_reg so bits [4:0] clear to 0x00 */
+	regmap_write(priv->regmap, mode_reg, iface);
 	regmap_update_bits(priv->regmap, ES9018K2M_INPUT_CONFIG, 0x30, format);
 	mutex_unlock(&priv->lock);
 
@@ -966,7 +967,7 @@ static int es9018k2m_dai_hw_params(struct snd_pcm_substream *substream,
 	regmap_write(priv->regmap, ES9018K2M_INPUT_CONFIG, iface);
 
 	if (priv->master)
-		regmap_update_bits(priv->regmap, mode_reg, 0xe0, 0x80 | bick);
+		regmap_write(priv->regmap, mode_reg, 0x80 | bick);
 
 	regmap_update_bits(priv->regmap, ES9018K2M_SOFT_START, 0x80, 0x80);
 	regmap_update_bits(priv->regmap, ES9018K2M_GENERAL_SET, 0x03, 0x00);
