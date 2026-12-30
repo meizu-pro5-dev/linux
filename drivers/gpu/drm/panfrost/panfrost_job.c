@@ -445,27 +445,29 @@ panfrost_job_prepare(struct drm_sched_job *sched_job,
 {
 	struct panfrost_job *job = to_panfrost_job(sched_job);
 	struct panfrost_device *pfdev = job->pfdev;
+	int slot = panfrost_job_get_slot(job);
 	struct panfrost_job *cur;
 	struct dma_fence *fence = NULL;
 	bool hi_in_js1 = false;
 	unsigned long flags;
 
-	/* Allow full 2-slot JS0_HEAD_NEXT hardware pipelining for burst passes,
-	 * unless a higher-priority compositor/UI entity is tiling or queued,
-	 * in which case hold JS0 NEXT open for immediate preemption.
+	/* Allow full 2-slot JS0/JS1 HEAD_NEXT hardware pipelining for burst
+	 * passes, unless a higher-priority compositor/UI entity is tiling or
+	 * queued, in which case hold HEAD_NEXT open for immediate preemption.
 	 */
-	if (panfrost_job_get_slot(job) != 0 ||
+	if (slot > 1 ||
 	    s_entity->priority > DRM_SCHED_PRIORITY_NORMAL ||
 	    atomic_read(&pfdev->reset.pending))
 		return NULL;
 
 	spin_lock_irqsave(&pfdev->js->job_lock, flags);
-	cur = pfdev->jobs[0][0];
-	if (cur && cur->done_fence && !pfdev->jobs[0][1]) {
-		hi_in_js1 = (pfdev->jobs[1][0] &&
-			     pfdev->jobs[1][0]->prio > s_entity->priority) ||
-			    (pfdev->jobs[1][1] &&
-			     pfdev->jobs[1][1]->prio > s_entity->priority);
+	cur = pfdev->jobs[slot][0];
+	if (cur && cur->done_fence && !pfdev->jobs[slot][1]) {
+		if (slot == 0)
+			hi_in_js1 = (pfdev->jobs[1][0] &&
+				     pfdev->jobs[1][0]->prio > s_entity->priority) ||
+				    (pfdev->jobs[1][1] &&
+				     pfdev->jobs[1][1]->prio > s_entity->priority);
 		fence = dma_fence_get(cur->done_fence);
 	}
 	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
@@ -1175,19 +1177,23 @@ static enum drm_sched_priority panfrost_select_entity_priority(void)
 
 	/* Display compositor (SurfaceFlinger / RenderEngine) gets top tier;
 	 * SystemUI and active Home/Recents launchers share HIGH tier so
-	 * compositor/navigation updates never starve Recents transitions.
+	 * compositor/navigation/shade updates never starve under heavy GPU load.
 	 * Note: Android prctl(PR_SET_NAME) keeps the trailing 15 chars of
-	 * package names > 15 chars ("org.lineageos.trebuchet" -> "ageos.trebuchet",
-	 * "com.android.launcher3" -> "droid.launcher3").
+	 * package names > 15 chars ("com.android.systemui" -> "ndroid.systemui",
+	 * "org.lineageos.trebuchet" -> "ageos.trebuchet",
+	 * "com.android.launcher3" -> "droid.launcher3"). On AOSP/LineageOS
+	 * SystemUI runs under its own app UID (not uid 1000), so match it
+	 * unconditionally alongside launchers.
 	 */
 	if (uid_eq(uid, KUIDT_INIT(1000))) {
 		if (!strcmp(leader_comm, "surfaceflinger"))
 			return DRM_SCHED_PRIORITY_KERNEL;
-		if (!strcmp(leader_comm, "ndroid.systemui") || rt_task(current))
+		if (rt_task(current))
 			return DRM_SCHED_PRIORITY_HIGH;
 	}
 
-	if (!strcmp(leader_comm, "ageos.trebuchet") ||
+	if (!strcmp(leader_comm, "ndroid.systemui") ||
+	    !strcmp(leader_comm, "ageos.trebuchet") ||
 	    !strcmp(leader_comm, "droid.launcher3") ||
 	    !strcmp(leader_comm, "com.miui.home") ||
 	    !strcmp(current->comm, "1.raster"))
